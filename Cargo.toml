@@ -1,0 +1,68 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/becf-core",
+    "crates/becf-script",
+    "crates/becf-engine",
+    "crates/becf-assets",
+    "crates/becf-json",
+    "crates/modelflowpoint",
+    "crates/renderflow",
+    "crates/becf-gpu",
+    "crates/becf-platform",
+    "crates/mainstream",
+    "crates/secondaryflow",
+    "crates/launcher",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+becf-core = { path = "crates/becf-core" }
+becf-script = { path = "crates/becf-script" }
+becf-engine = { path = "crates/becf-engine" }
+becf-assets = { path = "crates/becf-assets" }
+becf-json = { path = "crates/becf-json" }
+becf-gpu = { path = "crates/becf-gpu" }
+becf-platform = { path = "crates/becf-platform" }
+
+winit = "0.30"
+softbuffer = "0.4"
+fontdue = "0.9"
+
+# 音频（2026-12-11 用户批准最小集）：只静态链进 mainstream.dll，
+# release 增量 >1.5 MB 或编译/启动失败即回滚。
+opus-pure = "0.2.6"
+lewton = "0.10.2"
+cpal = "0.18.2"
+
+# 本仓库只出 Windows 产物；Linux 目标下的音频依赖按 crates.io 正常解析。
+
+[profile.dev]
+opt-level = 1
+debug = 1
+
+[profile.dev.package."*"]
+opt-level = "s"
+
+# 发布：正式包要求“体积优先 + 去构建指纹”：
+# * 首选 opt-level="s"；若目标场景掉出 60fps 才回 3，LTO/strip/panic=abort 不退；
+# * fat LTO + 单 codegen unit + abort + strip=symbols + debug=0；
+# * 不发布任何 .pdb/.ll/.bc/.rmeta/.rlib 等中间产物（打包脚本门禁）。
+# 注意：部分 FFI 模块使用 catch_unwind；abort 下 panic 不会展开到 catch。
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = 0
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+

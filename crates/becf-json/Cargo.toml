@@ -1,0 +1,8 @@
+[package]
+name = "becf-json"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "becf 自有 JSON 解析与序列化（零第三方依赖，带行号错误）"
+
+[dependencies]

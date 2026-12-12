@@ -1,0 +1,15 @@
+[package]
+name = "becf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "becf.exe - tiny loader that boots mainstream.dll"
+
+[[bin]]
+name = "becf"
+path = "src/main.rs"
+
+[dependencies]
+
+[features]
+default = []

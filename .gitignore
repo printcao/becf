@@ -1,0 +1,82 @@
+# 构建与运行产物
+/target/
+/dist/
+/dist_*/
+/_pack_*/
+/_pkgtest/
+/_gate_*/
+/_bake_v2/
+/_compare/
+/_diag_audio/
+/_m_evidence/
+/_recovery/
+/_retired/
+/_run_*/
+/_scratch/
+/_scratch_embed18/
+/_spike/
+/_target_nightly/
+/_tmp/
+/_ui_target/
+/_archive/
+/_locks/
+/logs/
+/state/
+/user/
+/projects/
+
+# 本地资料、参考源码与大体积第三方件（不随公开仓库分发）
+/refs/
+/assets/
+/docs/
+/third_party/python/
+/third_party/pyflow-build/
+/third_party/aot/
+
+# 构建日志与临时文件
+/target_*.log
+/_c18_build.log
+/_gate_build.ps1
+/logs_baseline_*.txt
+/0
+**/node_modules/
+
+# 二进制与媒体产物
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.gif
+*.webp
+*.zip
+*.rar
+*.7z
+*.capture_gl
+*.bf
+*.glb
+*.gltf
+*.exe
+*.dll
+*.pdb
+*.lib
+*.obj
+*.o
+*.rlib
+*.rmeta
+*.ll
+*.bc
+*.wasm
+*.mp3
+*.ogg
+*.wav
+*.bin
+*.dat
+
+# 嵌套 crate 的构建缓存
+/crates/pyflow/target/
+
+# 公开引擎仓库使用空的内嵌库容器；游戏专用库不进入引擎
+!crates/secondaryflow/libs/libs.bin
+
+# 嵌套 crate 的测试临时目录
+/crates/*/target/

@@ -1,0 +1,33 @@
+[package]
+name = "becf-assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "becf 资产层：.bf 私有容器 + GLB/OBJ/FBX 导入 + 纹理解码（无资产数据内置）"
+
+[dependencies]
+becf-core = { workspace = true }
+png = "0.18"
+crc32fast = "1.4"
+flate2 = "1.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+jpeg-decoder = { version = "0.3", default-features = false }
+# Ogg/Opus 解码（2026-12-11）：源音频实测全部是 Opus，lewton 解不了。
+opus-pure = { workspace = true }
+# 195 个源 ogg 里有 1 个是真 Vorbis（sfx_broom_tailwind.ogg），必须两种都解。
+lewton = { workspace = true }
+
+[[bin]]
+# 2026-12-11 改名：这个 bin 是 .bf/GLB 资产业务烘焙器；
+# 原来与 becf-script 的脚本包打包器同名 bfpack，抢同一个 target\release\bfpack.exe。
+name = "bfasset"
+path = "src/bin/bfpack.rs"
+
+[[bin]]
+name = "bfstress"
+path = "src/bin/bfstress.rs"
+
+[[bin]]
+name = "bfpreview"
+path = "src/bin/bfpreview.rs"

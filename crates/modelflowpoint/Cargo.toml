@@ -1,0 +1,13 @@
+[package]
+name = "modelflowpoint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "modelflowpoint.dll - 模型 loader 代码（解析 .bf 模型段并装配网格），不含任何资产数据"
+
+[lib]
+name = "modelflowpoint"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+becf-assets = { workspace = true }

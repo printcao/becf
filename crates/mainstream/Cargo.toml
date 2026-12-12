@@ -1,0 +1,22 @@
+[package]
+name = "mainstream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "mainstream.dll - becf engine runtime"
+
+[lib]
+name = "mainstream"
+crate-type = ["cdylib"]
+
+[dependencies]
+becf-core = { workspace = true }
+becf-script = { workspace = true }
+becf-engine = { workspace = true }
+winit = { workspace = true }
+softbuffer = { workspace = true }
+
+[features]
+default = []
+# 正式版：只保留运行时窗口，不暴露编辑器与项目中心。
+game_only = ["becf-engine/game-only"]

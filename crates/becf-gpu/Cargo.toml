@@ -1,0 +1,20 @@
+[package]
+name = "becf-gpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "becf 的 GPU 渲染层：自建固定管线三角形光栅，Win32 平台层由 becf-platform 提供。"
+
+[features]
+# 默认保留 Vulkan 实验后端；正式包用 default-features = false + "gl-only" 裁剪体积。
+default = ["vk"]
+vk = ["dep:ash", "dep:naga"]
+gl-only = []
+
+[dependencies]
+becf-core = { workspace = true }
+becf-platform = { workspace = true }
+# Vulkan 后端（可选）：ash 原生绑定 + naga 运行时编译 WGSL。
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug"], optional = true }
+naga = { version = "0.20", features = ["wgsl-in", "spv-out"], optional = true }

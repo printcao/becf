@@ -1,0 +1,9 @@
+[package]
+name = "becf-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "becf engine core: math, framebuffer, software rasterizer, text"
+
+[dependencies]
+fontdue = { workspace = true }

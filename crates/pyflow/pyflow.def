@@ -1,0 +1,8 @@
+LIBRARY pyflow.dll
+EXPORTS
+    pyflow_version
+    pyflow_init
+    pyflow_run_source
+    pyflow_run_pybe
+    pyflow_register_host
+    pyflow_shutdown

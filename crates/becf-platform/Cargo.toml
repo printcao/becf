@@ -1,0 +1,9 @@
+[package]
+name = "becf-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "becf 的 Win32 窗口/DC 适配层（引擎自带，无外部私有依赖）"
+
+[dependencies]

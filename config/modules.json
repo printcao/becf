@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "modules": [
+    {
+      "name": "renderflow",
+      "file": "renderflow.dll",
+      "order": 0,
+      "exports": ["rf_"],
+      "bf_segments": [],
+      "role": "C++ 光栅化后端（SSE2 覆盖判定 + 分块多线程 + 深度缓冲/裁剪/纹理采样），Rust 薄壳导出 rf_*",
+      "abi": "extern \"C\"，POD + 裸指针，无 STL 跨边界；异常收敛为错误码"
+    },
+    {
+      "name": "secondaryflow",
+      "file": "Secondaryflow.dll",
+      "order": 1,
+      "exports": ["sf_"],
+      "bf_segments": ["*"],
+      "role": "节点体系 + 私有语句 + 媒体/纹理/物理"
+    },
+    {
+      "name": "modelflowpoint",
+      "file": "modelflowpoint.dll",
+      "order": 2,
+      "exports": ["mfp_"],
+      "bf_segments": ["Model"],
+      "role": "模型段解码与网格装配（不含资产数据）"
+    },
+    {
+      "name": "mainstream",
+      "file": "mainstream.dll",
+      "order": 3,
+      "exports": ["becf_run", "becf_version"],
+      "bf_segments": [],
+      "role": "引擎运行时 + 主机调度"
+    }
+  ]
+}

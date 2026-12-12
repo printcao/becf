@@ -1,0 +1,24 @@
+[package]
+name = "becf-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "becf engine: app loop, scene, input, immediate-mode UI, editor"
+
+[dependencies]
+becf-core = { workspace = true }
+becf-json = { workspace = true }
+becf-script = { workspace = true }
+becf-gpu = { workspace = true }
+# 音频段（AUD1）与 Ogg/Opus 解码的唯一实现在 becf-assets::audio，引擎复用同一份代码。
+becf-assets = { workspace = true }
+winit = { workspace = true }
+softbuffer = { workspace = true }
+# 音频后端（2026-12-11 用户批准，解码器按实测替换）：opus-pure=Ogg/Opus 纯 Rust 解码（源资产实测为 Opus，lewton 解不了），cpal=WASAPI 输出。
+# 两者均静态链入 mainstream.dll，不产生外部 exe/dll，不涉及 pyflow.dll。
+cpal = { workspace = true }
+
+[features]
+default = []
+# 正式版：只编译窗口+帧循环+游戏，物理不含编辑器/项目中心/打包面板。
+game-only = []

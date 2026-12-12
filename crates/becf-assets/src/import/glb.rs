@@ -1,0 +1,1587 @@
+//! glTF 2.0 二进制 GLB 解析（v1 子集）。
+//!
+//! 支持：
+//! - 12B GLB 头 + JSON/BIN chunk；buffer 可为 BIN 或 `data:` URI（base64）；
+//! - bufferView / accessor（componentType 5120/5121/5122/5123/5125/5126，
+//!   SCALAR/VEC2/VEC3/VEC4，byteOffset/byteStride/normalized）；
+//! - mesh/primitive：POSITION/NORMAL/TEXCOORD_0/JOINTS_0/WEIGHTS_0/indices/material；
+//! - 节点 TRS/matrix 与场景层级，只取世界变换矩阵（父矩阵 × 局部矩阵）；
+//! - 材质名。
+//!
+//! 不支持（返回明确 [`AssetError::Unsupported`]，不 panic）：
+//! - 文本 `.gltf`（外部 .bin/纹理）、外部 URI buffer；
+//! - 非三角图元模式（mode != 4）、压缩扩展（KHR_draco/meshopt）、
+//!   骨骼蒙皮计算（JOINTS/WEIGHTS 仅透传，不做 skinning）、动画、 morph target。
+
+use super::asset::{
+    AnimationInfo, EmbeddedImage, GlbImport, MeshBinding, PbrMaterial, SkinInfo,
+};
+use super::{CpuMesh, SkinWeight};
+use crate::{AssetError, Result};
+use becf_core::math::Mat4;
+use serde_json::Value;
+
+const GLB_MAGIC: u32 = 0x4654_6C67;
+const CHUNK_JSON: u32 = 0x4E4F_534A;
+const CHUNK_BIN: u32 = 0x004E_4942;
+
+const CT_BYTE: u32 = 5120;
+const CT_UBYTE: u32 = 5121;
+const CT_SHORT: u32 = 5122;
+const CT_USHORT: u32 = 5123;
+const CT_UINT: u32 = 5125;
+const CT_FLOAT: u32 = 5126;
+
+/// 仅取几何（向后兼容入口）。
+pub fn load_glb(bytes: &[u8]) -> Result<Vec<CpuMesh>> {
+    Ok(parse_glb(bytes)?.meshes)
+}
+
+/// 完整导入：几何 + PBR 材质 + 内嵌图像 + 骨骼/动画元数据。
+pub fn load_glb_full(bytes: &[u8]) -> Result<GlbImport> {
+    parse_glb(bytes)
+}
+
+fn parse_glb(bytes: &[u8]) -> Result<GlbImport> {
+    if bytes.len() < 12 {
+        return Err(AssetError::Format("GLB 不足 12 字节头".into()));
+    }
+    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    if magic != GLB_MAGIC {
+        return Err(AssetError::Format("不是 GLB（magic 错误）".into()));
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if version != 2 {
+        return Err(AssetError::Unsupported(format!(
+            "GLB 版本 {version}，仅支持 glTF 2.0"
+        )));
+    }
+    let total = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    if total > bytes.len() {
+        return Err(AssetError::Format(format!(
+            "GLB 声明长度 {total} 超过实际 {}B",
+            bytes.len()
+        )));
+    }
+
+    let mut json_bytes: Option<&[u8]> = None;
+    let mut bin_bytes: Option<&[u8]> = None;
+    let mut pos = 12;
+    while pos + 8 <= total {
+        let clen = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let ctype = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+        let start = pos + 8;
+        let end = start + clen;
+        if end > total {
+            return Err(AssetError::Format("GLB chunk 越界".into()));
+        }
+        match ctype {
+            CHUNK_JSON => json_bytes = Some(&bytes[start..end]),
+            CHUNK_BIN => bin_bytes = Some(&bytes[start..end]),
+            _ => { /* 未知 chunk 忽略（如 BIN 之外的扩展 chunk） */ }
+        }
+        pos = end;
+    }
+
+    let json_raw = json_bytes.ok_or_else(|| AssetError::Format("GLB 缺少 JSON chunk".into()))?;
+    // JSON chunk 用空格/0 填充，trim 后解析。
+    let json_str = std::str::from_utf8(json_raw)
+        .map_err(|e| AssetError::Format(format!("GLB JSON 非 UTF-8: {e}")))?;
+    let gltf: Value = serde_json::from_str(json_str.trim())
+        .map_err(|e| AssetError::Format(format!("GLB JSON 解析失败: {e}")))?;
+
+    let bin = bin_bytes.unwrap_or(&[]);
+
+    let ctx = GltfCtx {
+        gltf: &gltf,
+        buffers: parse_buffers(&gltf, bin)?,
+    };
+
+    // 内嵌图像（先于材质：baseColorTexture 经 textures.source 指向 images）。
+    let images = parse_images(&ctx)?;
+    // PBR 材质（baseColor/roughness/metallic/贴图绑定）。
+    let pbr_materials = parse_materials(&gltf, &images);
+    // 骨骼与动画元数据（只统计；不做蒙皮/动画播放）。
+    let skins = parse_skins(&gltf);
+    let animations = parse_animations(&gltf);
+
+    // 场景层级：计算每个节点的世界矩阵。
+    let nodes = gltf.get("nodes").and_then(Value::as_array);
+    let mut world = vec![Mat4::identity(); nodes.map(|n| n.len()).unwrap_or(0)];
+    if let Some(nodes) = nodes {
+        let scene_idx = gltf
+            .get("scene")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let roots = gltf
+            .get("scenes")
+            .and_then(|s| s.get(scene_idx))
+            .and_then(|s| s.get("nodes"))
+            .and_then(Value::as_array);
+        if let Some(roots) = roots {
+            for r in roots {
+                if let Some(i) = r.as_u64() {
+                    walk_node(i as usize, &ctx, &Mat4::identity(), &mut world, nodes)?;
+                }
+            }
+        } else {
+            // 无 scenes 时把所有根节点（无 parent）当根。
+            let mut has_parent = vec![false; nodes.len()];
+            for n in nodes {
+                if let Some(children) = n.get("children").and_then(Value::as_array) {
+                    for c in children {
+                        if let Some(ci) = c.as_u64() {
+                            if (ci as usize) < has_parent.len() {
+                                has_parent[ci as usize] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            for (i, _) in nodes.iter().enumerate() {
+                if !has_parent[i] {
+                    walk_node(i, &ctx, &Mat4::identity(), &mut world, nodes)?;
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut bindings: Vec<MeshBinding> = Vec::new();
+    let meshes = gltf.get("meshes").and_then(Value::as_array);
+    let materials = gltf.get("materials").and_then(Value::as_array);
+
+    if let Some(meshes) = meshes {
+        for (mi, mesh) in meshes.iter().enumerate() {
+            let mesh_name = mesh
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let prims = mesh.get("primitives").and_then(Value::as_array);
+            let Some(prims) = prims else { continue };
+
+            for (pi, prim) in prims.iter().enumerate() {
+                let mode = prim.get("mode").and_then(Value::as_u64).unwrap_or(4);
+                if mode != 4 {
+                    return Err(AssetError::Unsupported(format!(
+                        "mesh {mi} primitive {pi} mode={mode}：v1 仅支持三角列表(4)"
+                    )));
+                }
+
+                let attrs = prim.get("attributes").ok_or_else(|| {
+                    AssetError::Format(format!("mesh {mi} primitive {pi} 缺少 attributes"))
+                })?;
+                let pos_acc = attrs
+                    .get("POSITION")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        AssetError::Format(format!(
+                            "mesh {mi} primitive {pi} 缺少 POSITION accessor"
+                        ))
+                    })? as usize;
+
+                let positions = ctx.read_vec3_f32(pos_acc)?;
+                let indices = match prim.get("indices").and_then(Value::as_u64) {
+                    Some(a) => ctx.read_indices(a as usize)?,
+                    None => (0..positions.len() as u32).collect(),
+                };
+                let normals = match attrs.get("NORMAL").and_then(Value::as_u64) {
+                    Some(a) => ctx.read_vec3_f32(a as usize)?,
+                    None => compute_normals(&positions, &indices),
+                };
+                let uvs = match attrs.get("TEXCOORD_0").and_then(Value::as_u64) {
+                    Some(a) => ctx.read_vec2_f32(a as usize)?,
+                    None => vec![[0.0, 0.0]; positions.len()],
+                };
+                let skins = match (
+                    attrs.get("JOINTS_0").and_then(Value::as_u64),
+                    attrs.get("WEIGHTS_0").and_then(Value::as_u64),
+                ) {
+                    (Some(j), Some(w)) => {
+                        let joints = ctx.read_joints(j as usize)?;
+                        let weights = ctx.read_vec4_f32(w as usize)?;
+                        joints
+                            .into_iter()
+                            .zip(weights)
+                            .map(|(j, w)| SkinWeight {
+                                joints: j,
+                                weights: w,
+                            })
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                };
+
+                // 节点世界变换：找到引用该 mesh 的节点（取第一个）。
+                let world_mat = find_mesh_world(&world, nodes, mi);
+                let (positions, normals) = transform_geometry(&positions, &normals, &world_mat);
+
+                let mat_idx = prim
+                    .get("material")
+                    .and_then(Value::as_u64)
+                    .map(|i| i as usize);
+                let mat_value =
+                    mat_idx.and_then(|i| materials.and_then(|ms| ms.get(i)));
+                let material = mat_value
+                    .and_then(|m| m.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                // PBR 贴图绑定来自已解析的材质表（baseColorTexture → image 名）。
+                let base_color_texture = mat_idx
+                    .and_then(|i| pbr_materials.get(i))
+                    .and_then(|p| p.base_color_texture.clone());
+
+                let name = if prims.len() > 1 {
+                    format!("{mesh_name}#p{pi}")
+                } else {
+                    mesh_name.clone()
+                };
+
+                out.push(CpuMesh {
+                    name: name.clone(),
+                    material,
+                    positions,
+                    normals,
+                    uvs,
+                    indices,
+                    skins,
+                });
+                bindings.push(MeshBinding {
+                    mesh_name: name,
+                    material_index: mat_idx,
+                    material_name: mat_value
+                        .and_then(|m| m.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    base_color_texture,
+                });
+            }
+        }
+    }
+
+    if out.is_empty() {
+        return Err(AssetError::Unsupported(
+            "GLB 中没有可烘焙的三角网格（可能是纯动画/空场景）".into(),
+        ));
+    }
+
+    let mut import = GlbImport {
+        meshes: out,
+        materials: pbr_materials,
+        images,
+        skins,
+        animations,
+        bindings,
+        stats: Default::default(),
+    };
+    import.compute_stats();
+    Ok(import)
+}
+
+/// 读取一个 bufferView 的原始字节（内嵌图像用；不做 accessor 步进）。
+fn read_buffer_view_bytes(ctx: &GltfCtx, bv_idx: usize) -> Result<Vec<u8>> {
+    let bv = ctx.buffer_view(bv_idx)?;
+    let buf_idx = bv.get("buffer").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let buf = ctx
+        .buffers
+        .get(buf_idx)
+        .ok_or_else(|| AssetError::Format(format!("image buffer {buf_idx} 不存在")))?;
+    let off = bv.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let len = bv
+        .get("byteLength")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| AssetError::Format("image bufferView 缺 byteLength".into()))?
+        as usize;
+    let end = off
+        .checked_add(len)
+        .ok_or_else(|| AssetError::Format("image bufferView 长度溢出".into()))?;
+    if end > buf.len() {
+        return Err(AssetError::Format(format!(
+            "image bufferView {bv_idx} 越界（off={off}, len={len}, buf={}",
+            buf.len()
+        )));
+    }
+    Ok(buf[off..end].to_vec())
+}
+
+/// 解析 images[]：内嵌 bufferView / data URI；PNG 立即解码，JPEG/WebP 登记缺口。
+fn parse_images(ctx: &GltfCtx) -> Result<Vec<EmbeddedImage>> {
+    let Some(arr) = ctx.gltf.get("images").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, img) in arr.iter().enumerate() {
+        let name = img
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("image_{i}"));
+        let declared_mime = img
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        // 取原始字节：bufferView 优先，其次 data URI。
+        let bytes: Option<Vec<u8>> = if let Some(bv) = img.get("bufferView").and_then(Value::as_u64)
+        {
+            Some(read_buffer_view_bytes(ctx, bv as usize)?)
+        } else if let Some(uri) = img.get("uri").and_then(Value::as_str) {
+            if let Some(data) = uri.strip_prefix("data:") {
+                let comma = data.find(',').ok_or_else(|| {
+                    AssetError::Format(format!("image {i} data URI 缺逗号"))
+                })?;
+                let meta = &data[..comma];
+                let b64 = &data[comma + 1..];
+                if !meta.contains("base64") {
+                    return Err(AssetError::Unsupported(format!(
+                        "image {i} data URI 非 base64"
+                    )));
+                }
+                Some(base64_decode(b64.trim())?)
+            } else {
+                // 外部文件 URI：烘焙器只拿到 GLB 字节，无法解析相对路径。
+                None
+            }
+        } else {
+            None
+        };
+
+        let Some(bytes) = bytes else {
+            out.push(EmbeddedImage {
+                index: i,
+                name,
+                mime: declared_mime,
+                width: 0,
+                height: 0,
+                rgba: None,
+                decode_error: Some(
+                    "外部 URI 图像或无 bufferView：v1 仅支持 GLB 内嵌图像".into(),
+                ),
+            });
+            continue;
+        };
+
+        // 魔数优先（防止导出器把 JPEG 误标成 PNG 或反之），声明 MIME 仅兜底。
+        let is_png = crate::import::png_tex::is_png(&bytes);
+        let is_jpg = crate::import::jpeg_tex::is_jpeg(&bytes);
+        let is_webp = bytes.len() > 12
+            && &bytes[0..4] == b"RIFF"
+            && &bytes[8..12] == b"WEBP";
+        let kind: &str = if is_png {
+            "image/png"
+        } else if is_jpg {
+            "image/jpeg"
+        } else if is_webp {
+            "image/webp"
+        } else if !declared_mime.is_empty() {
+            declared_mime.as_str()
+        } else {
+            "application/octet-stream"
+        };
+        let mime = kind.to_string();
+
+        // 先在 match 借用结束后再 move mime/name，避免 E0505。
+        let decoded: (u32, u32, Option<Vec<u8>>, Option<String>) = match kind {
+            "image/png" => match crate::import::png_tex::decode_png(&bytes, &name) {
+                Ok(t) => (t.width, t.height, Some(t.rgba), None),
+                Err(e) => (0, 0, None, Some(format!("PNG 解码失败：{e}"))),
+            },
+            "image/jpeg" => match crate::import::jpeg_tex::decode_jpeg(&bytes, &name) {
+                Ok(t) => (t.width, t.height, Some(t.rgba), None),
+                Err(e) => (0, 0, None, Some(e.to_string())),
+            },
+            "image/webp" => (
+                0,
+                0,
+                None,
+                Some("WebP 内嵌图解码未接入（v1 仅 PNG/JPEG；烘焙回退占位纹理）".into()),
+            ),
+            other => (
+                0,
+                0,
+                None,
+                Some(format!("不支持的图像格式 {other}（v1 仅 PNG/JPEG）")),
+            ),
+        };
+        let (width, height, rgba, decode_error) = decoded;
+        out.push(EmbeddedImage {
+            index: i,
+            name,
+            mime,
+            width,
+            height,
+            rgba,
+            decode_error,
+        });
+    }
+    Ok(out)
+}
+
+/// 解析 materials[]：PBR 三参数 + baseColorTexture→image 名。
+fn parse_materials(gltf: &Value, images: &[EmbeddedImage]) -> Vec<PbrMaterial> {
+    let Some(arr) = gltf.get("materials").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    // textures[].source 是 image 索引。
+    let textures = gltf.get("textures").and_then(Value::as_array);
+    let image_name = |tex_idx: u64| -> Option<String> {
+        let src = textures?
+            .get(tex_idx as usize)?
+            .get("source")
+            .and_then(Value::as_u64)? as usize;
+        images.get(src).map(|im| im.name.clone())
+    };
+
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, m) in arr.iter().enumerate() {
+        let name = m
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let pbr = m.get("pbrMetallicRoughness");
+        let base_color = pbr
+            .and_then(|p| p.get("baseColorFactor"))
+            .and_then(|f| f.as_array())
+            .map(|a| {
+                let mut c = [1.0f32; 4];
+                for k in 0..4 {
+                    c[k] = a.get(k).and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                }
+                c
+            })
+            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+        let metallic = pbr
+            .and_then(|p| p.get("metallicFactor"))
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0) as f32;
+        let roughness = pbr
+            .and_then(|p| p.get("roughnessFactor"))
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0) as f32;
+        let base_color_texture = pbr
+            .and_then(|p| p.get("baseColorTexture"))
+            .and_then(|t| t.get("index"))
+            .and_then(Value::as_u64)
+            .and_then(image_name);
+        let double_sided = m
+            .get("doubleSided")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        out.push(PbrMaterial {
+            index: i,
+            name,
+            base_color,
+            metallic,
+            roughness,
+            base_color_texture,
+            double_sided,
+        });
+    }
+    out
+}
+
+fn parse_skins(gltf: &Value) -> Vec<SkinInfo> {
+    let Some(arr) = gltf.get("skins").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .enumerate()
+        .map(|(i, s)| SkinInfo {
+            index: i,
+            name: s.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+            joint_count: s
+                .get("joints")
+                .and_then(Value::as_array)
+                .map(|j| j.len())
+                .unwrap_or(0),
+            has_inverse_bind_matrices: s.get("inverseBindMatrices").is_some(),
+        })
+        .collect()
+}
+
+fn parse_animations(gltf: &Value) -> Vec<AnimationInfo> {
+    let Some(arr) = gltf.get("animations").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .enumerate()
+        .map(|(i, a)| AnimationInfo {
+            index: i,
+            name: a.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+            channel_count: a.get("channels").and_then(Value::as_array).map(|c| c.len()).unwrap_or(0),
+            sampler_count: a.get("samplers").and_then(Value::as_array).map(|s| s.len()).unwrap_or(0),
+        })
+        .collect()
+}
+
+// ---------------- 真骨骼/动画解析（SKN1/ANM1 烘焙） ----------------
+
+use std::collections::HashMap;
+
+use crate::rig::{AnimChannel, AnimClip, AnimPath, Interpolation, Joint, Rig};
+
+/// 拆出 GLB 的 JSON 与 BIN chunk（不做几何解析）。
+fn split_glb_chunks(bytes: &[u8]) -> Result<(Value, Vec<u8>)> {
+    if bytes.len() < 12 || u32::from_le_bytes(bytes[0..4].try_into().unwrap()) != GLB_MAGIC {
+        return Err(AssetError::Format("不是合法 GLB（magic/长度）".into()));
+    }
+    let total = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    if total > bytes.len() {
+        return Err(AssetError::Format("GLB 声明长度超过实际字节".into()));
+    }
+    let mut json_bytes: Option<&[u8]> = None;
+    let mut bin_bytes: Option<&[u8]> = None;
+    let mut pos = 12;
+    while pos + 8 <= total {
+        let clen = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let ctype = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+        let start = pos + 8;
+        let end = start + clen;
+        if end > total {
+            return Err(AssetError::Format("GLB chunk 越界".into()));
+        }
+        match ctype {
+            CHUNK_JSON => json_bytes = Some(&bytes[start..end]),
+            CHUNK_BIN => bin_bytes = Some(&bytes[start..end]),
+            _ => {}
+        }
+        pos = end;
+    }
+    let json_raw = json_bytes.ok_or_else(|| AssetError::Format("GLB 缺 JSON chunk".into()))?;
+    let gltf: Value = serde_json::from_str(
+        std::str::from_utf8(json_raw)
+            .map_err(|e| AssetError::Format(format!("GLB JSON 非 UTF-8: {e}")))?
+            .trim(),
+    )
+    .map_err(|e| AssetError::Format(format!("GLB JSON 解析失败: {e}")))?;
+    Ok((gltf, bin_bytes.unwrap_or(&[]).to_vec()))
+}
+
+fn node_name(nodes: &[Value], i: usize) -> String {
+    nodes
+        .get(i)
+        .and_then(|n| n.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("node{i}"))
+}
+
+/// 解析第一个 skin 的关节层级、局部 TRS 与 IBM，得到可烘焙的 [`Rig`]。
+/// 无 skin 时返回空 Rig（调用方据此判定“无骨骼”）。
+pub fn parse_glb_rig(bytes: &[u8]) -> Result<Rig> {
+    let (gltf, bin) = split_glb_chunks(bytes)?;
+    let ctx = GltfCtx {
+        gltf: &gltf,
+        buffers: parse_buffers(&gltf, &bin)?,
+    };
+    let Some(skins) = gltf.get("skins").and_then(Value::as_array) else {
+        return Ok(Rig::default());
+    };
+    let Some(skin) = skins.first() else {
+        return Ok(Rig::default());
+    };
+    let nodes = gltf.get("nodes").and_then(Value::as_array).ok_or_else(|| {
+        AssetError::Format("skin 存在但 GLB 无 nodes".into())
+    })?;
+    let joint_nodes: Vec<usize> = skin
+        .get("joints")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_u64)
+                .map(|i| i as usize)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 父节点映射。
+    let mut parent_of = vec![-1i32; nodes.len()];
+    for (i, n) in nodes.iter().enumerate() {
+        if let Some(children) = n.get("children").and_then(Value::as_array) {
+            for c in children.iter().filter_map(Value::as_u64) {
+                if (c as usize) < parent_of.len() {
+                    parent_of[c as usize] = i as i32;
+                }
+            }
+        }
+    }
+
+    // 节点下标 → 关节数组下标（skin.joints 的位置）。父节点若不是关节
+    // （如场景根/网格节点），在蒙皮空间里按单位根处理（这些节点在 akari 为单位变换）。
+    let mut node_to_joint: HashMap<usize, usize> = HashMap::new();
+    for (ji, &ni) in joint_nodes.iter().enumerate() {
+        node_to_joint.insert(ni, ji);
+    }
+
+    // IBM（缺失则单位阵）。
+    let ibms: Vec<[f32; 16]> = match skin.get("inverseBindMatrices").and_then(Value::as_u64) {
+        Some(acc) => {
+            let m = ctx.read_mat4_f32(acc as usize)?;
+            if m.len() != joint_nodes.len() {
+                return Err(AssetError::Format(format!(
+                    "IBM 数量 {} 与 joints {} 不符",
+                    m.len(),
+                    joint_nodes.len()
+                )));
+            }
+            m
+        }
+        None => vec![crate::rig::Joint::default().ibm; joint_nodes.len()],
+    };
+
+    let mut joints = Vec::with_capacity(joint_nodes.len());
+    for (ji, &ni) in joint_nodes.iter().enumerate() {
+        let node = nodes.get(ni).ok_or_else(|| {
+            AssetError::Format(format!("skin joint {ji} 指向不存在的 node {ni}"))
+        })?;
+        if node.get("matrix").is_some() {
+            return Err(AssetError::Unsupported(format!(
+                "关节 `{}` 使用 matrix 而非 TRS；当前烘焙器仅支持 TRS",
+                node_name(nodes, ni)
+            )));
+        }
+        let translation = node
+            .get("translation")
+            .and_then(Value::as_array)
+            .map(|a| {
+                let mut v = [0.0f32; 3];
+                for (k, x) in a.iter().take(3).enumerate() {
+                    v[k] = x.as_f64().unwrap_or(0.0) as f32;
+                }
+                v
+            })
+            .unwrap_or([0.0; 3]);
+        let rotation = node
+            .get("rotation")
+            .and_then(Value::as_array)
+            .map(|a| {
+                let mut v = [0.0f32, 0.0, 0.0, 1.0];
+                for (k, x) in a.iter().take(4).enumerate() {
+                    v[k] = x.as_f64().unwrap_or(if k == 3 { 1.0 } else { 0.0 }) as f32;
+                }
+                v
+            })
+            .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let scale = node
+            .get("scale")
+            .and_then(Value::as_array)
+            .map(|a| {
+                let mut v = [1.0f32; 3];
+                for (k, x) in a.iter().take(3).enumerate() {
+                    v[k] = x.as_f64().unwrap_or(1.0) as f32;
+                }
+                v
+            })
+            .unwrap_or([1.0; 3]);
+        let parent_node = parent_of[ni];
+        // 仅当父节点本身也是 skin 关节时才建立关节父子关系；否则 -1（蒙皮根）。
+        let parent_joint = if parent_node >= 0 {
+            node_to_joint
+                .get(&(parent_node as usize))
+                .copied()
+                .map(|p| p as i32)
+                .unwrap_or(-1)
+        } else {
+            -1
+        };
+        joints.push(Joint {
+            name: node_name(nodes, ni),
+            parent: parent_joint,
+            translation,
+            rotation,
+            scale,
+            ibm: ibms[ji],
+        });
+    }
+    Ok(Rig { joints })
+}
+
+/// 解析动画剪辑，并把通道目标节点按**骨名**重映射到目标骨架的关节下标。
+///
+/// `name_to_joint` 来自角色骨架（如 char_akari）。动画库（anim_ual/anim_miko）
+/// 自身无 skin，其通道目标是它自己的节点；同名即同一 VRoid 骨。
+/// 任一通道目标骨在目标骨架中缺失时返回错误（不静默丢弃）。
+pub fn parse_glb_clips_mapped(
+    bytes: &[u8],
+    name_to_joint: &HashMap<String, u32>,
+    only: Option<&[String]>,
+) -> Result<Vec<AnimClip>> {
+    let (gltf, bin) = split_glb_chunks(bytes)?;
+    let ctx = GltfCtx {
+        gltf: &gltf,
+        buffers: parse_buffers(&gltf, &bin)?,
+    };
+    let nodes = gltf.get("nodes").and_then(Value::as_array);
+    let Some(anims) = gltf.get("animations").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+
+    for anim in anims {
+        let name = anim
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if let Some(want) = only {
+            if !want.iter().any(|w| w == &name) {
+                continue;
+            }
+        }
+        let samplers = anim
+            .get("samplers")
+            .and_then(Value::as_array)
+            .ok_or_else(|| AssetError::Format(format!("clip `{name}` 缺 samplers")))?;
+        let channels = anim
+            .get("channels")
+            .and_then(Value::as_array)
+            .ok_or_else(|| AssetError::Format(format!("clip `{name}` 缺 channels")))?;
+
+        let mut duration = 0.0f32;
+        let mut parsed_channels = Vec::new();
+        for ch in channels {
+            let target = ch.get("target").ok_or_else(|| {
+                AssetError::Format(format!("clip `{name}` channel 缺 target"))
+            })?;
+            let node_idx = target
+                .get("node")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    AssetError::Format(format!("clip `{name}` channel target 缺 node"))
+                })? as usize;
+            let path_str = target
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let path = match path_str {
+                "translation" => AnimPath::Translation,
+                "rotation" => AnimPath::Rotation,
+                "scale" => AnimPath::Scale,
+                other => {
+                    return Err(AssetError::Unsupported(format!(
+                        "clip `{name}` 不支持的动画 path `{other}`"
+                    )))
+                }
+            };
+            let node_name = nodes
+                .and_then(|ns| ns.get(node_idx))
+                .and_then(|n| n.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let Some(&joint) = name_to_joint.get(&node_name) else {
+                return Err(AssetError::Format(format!(
+                    "clip `{name}` 目标骨 `{node_name}`(node {node_idx}) 不在目标骨架中；拒绝静默丢弃"
+                )));
+            };
+
+            let sampler_idx = ch
+                .get("sampler")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| AssetError::Format(format!("clip `{name}` channel 缺 sampler")))?
+                as usize;
+            let sampler = samplers
+                .get(sampler_idx)
+                .ok_or_else(|| AssetError::Format("sampler 下标越界".to_string()))?;
+            let interp_str = sampler
+                .get("interpolation")
+                .and_then(Value::as_str)
+                .unwrap_or("LINEAR");
+            let interpolation = match interp_str {
+                "LINEAR" => Interpolation::Linear,
+                "STEP" => Interpolation::Step,
+                "CUBICSPLINE" => {
+                    return Err(AssetError::Unsupported(format!(
+                        "clip `{name}` 使用 CUBICSPLINE，当前烘焙器不支持（实测动画库均为 LINEAR）"
+                    )))
+                }
+                other => {
+                    return Err(AssetError::Unsupported(format!(
+                        "clip `{name}` 未知 interpolation `{other}`"
+                    )))
+                }
+            };
+            let input_acc = sampler
+                .get("input")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| AssetError::Format("sampler 缺 input".to_string()))? as usize;
+            let output_acc = sampler
+                .get("output")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| AssetError::Format("sampler 缺 output".to_string()))? as usize;
+
+            let times = ctx.read_scalar_f32(input_acc)?;
+            if let Some(last) = times.last() {
+                duration = duration.max(*last);
+            }
+            let values: Vec<f32> = match path {
+                AnimPath::Translation | AnimPath::Scale => ctx
+                    .read_vec3_f32(output_acc)?
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+                AnimPath::Rotation => ctx
+                    .read_vec4_f32(output_acc)?
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+            };
+            parsed_channels.push(AnimChannel {
+                joint,
+                path,
+                interpolation,
+                times,
+                values,
+            });
+        }
+
+        out.push(AnimClip {
+            name,
+            duration,
+            channels: parsed_channels,
+        });
+    }
+    Ok(out)
+}
+
+struct GltfCtx<'a> {
+    gltf: &'a Value,
+    buffers: Vec<Vec<u8>>,
+}
+
+impl<'a> GltfCtx<'a> {
+    fn accessor(&self, idx: usize) -> Result<&Value> {
+        self.gltf
+            .get("accessors")
+            .and_then(|a| a.get(idx))
+            .ok_or_else(|| AssetError::Format(format!("accessor {idx} 不存在")))
+    }
+
+    fn buffer_view(&self, idx: usize) -> Result<&Value> {
+        self.gltf
+            .get("bufferViews")
+            .and_then(|a| a.get(idx))
+            .ok_or_else(|| AssetError::Format(format!("bufferView {idx} 不存在")))
+    }
+
+    /// 取 accessor 原始字节切片（已处理 bufferView 偏移/步长）。
+    fn accessor_bytes(&self, acc_idx: usize) -> Result<(Vec<u8>, usize, usize, u32, bool)> {
+        let acc = self.accessor(acc_idx)?;
+        let bv_idx = acc
+            .get("bufferView")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| AssetError::Unsupported("accessor 无 bufferView（sparse 不支持）".into()))?
+            as usize;
+        let bv = self.buffer_view(bv_idx)?;
+        let buf_idx = bv.get("buffer").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let buf = self
+            .buffers
+            .get(buf_idx)
+            .ok_or_else(|| AssetError::Format(format!("buffer {buf_idx} 不存在")))?;
+
+        let bv_off = bv.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let bv_len = bv.get("byteLength").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let acc_off = acc.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let count = acc
+            .get("count")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| AssetError::Format("accessor 缺 count".into()))? as usize;
+        let comp_type = acc
+            .get("componentType")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| AssetError::Format("accessor 缺 componentType".into()))? as u32;
+        let type_str = acc
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AssetError::Format("accessor 缺 type".into()))?;
+        let comps = type_components(type_str)?;
+        let comp_size = component_size(comp_type)?;
+        let stride = bv
+            .get("byteStride")
+            .and_then(Value::as_u64)
+            .map(|s| s as usize)
+            .unwrap_or(comp_size * comps);
+        let normalized = acc
+            .get("normalized")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let elem = comp_size
+            .checked_mul(comps)
+            .ok_or_else(|| AssetError::Format("accessor 组件尺寸溢出".into()))?;
+        if stride < elem {
+            return Err(AssetError::Format(format!(
+                "accessor {acc_idx} byteStride={stride} 小于元素大小 {elem}"
+            )));
+        }
+        // 末元素不需要尾部 stride 填充：实际占用跨度 = (count-1)*stride + elem。
+        let span = if count == 0 {
+            0
+        } else {
+            (count - 1)
+                .checked_mul(stride)
+                .and_then(|v| v.checked_add(elem))
+                .ok_or_else(|| AssetError::Format("accessor 跨度溢出".into()))?
+        };
+        let base = bv_off + acc_off;
+        if base + span > buf.len() || acc_off + span > bv_len {
+            return Err(AssetError::Format(format!(
+                "accessor {acc_idx} 数据越界（base={base}, span={span}, buf={}, bv_len={bv_len}, acc_off={acc_off}）",
+                buf.len()
+            )));
+        }
+        // 拷贝成紧凑的逐元素字节，避免 stride 干扰。
+        let mut compact = Vec::with_capacity(count * comp_size * comps);
+        for i in 0..count {
+            let s = base + i * stride;
+            compact.extend_from_slice(&buf[s..s + comp_size * comps]);
+        }
+        Ok((compact, count, comps, comp_type, normalized))
+    }
+
+    fn read_vec3_f32(&self, acc_idx: usize) -> Result<Vec<[f32; 3]>> {
+        let (bytes, count, comps, ct, norm) = self.accessor_bytes(acc_idx)?;
+        if comps != 3 {
+            return Err(AssetError::Unsupported(format!(
+                "VEC3 accessor {acc_idx} 实际组件数 {comps}"
+            )));
+        }
+        let esize = component_size(ct)?;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let base = i * 3 * esize;
+            out.push([
+                read_f32(&bytes, base, ct, norm)?,
+                read_f32(&bytes, base + esize, ct, norm)?,
+                read_f32(&bytes, base + 2 * esize, ct, norm)?,
+            ]);
+        }
+        Ok(out)
+    }
+
+    fn read_vec2_f32(&self, acc_idx: usize) -> Result<Vec<[f32; 2]>> {
+        let (bytes, count, comps, ct, norm) = self.accessor_bytes(acc_idx)?;
+        if comps != 2 {
+            return Err(AssetError::Unsupported(format!(
+                "VEC2 accessor {acc_idx} 实际组件数 {comps}"
+            )));
+        }
+        let esize = component_size(ct)?;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let base = i * 2 * esize;
+            out.push([
+                read_f32(&bytes, base, ct, norm)?,
+                read_f32(&bytes, base + esize, ct, norm)?,
+            ]);
+        }
+        Ok(out)
+    }
+
+    fn read_vec4_f32(&self, acc_idx: usize) -> Result<Vec<[f32; 4]>> {
+        let (bytes, count, comps, ct, norm) = self.accessor_bytes(acc_idx)?;
+        if comps != 4 {
+            return Err(AssetError::Unsupported(format!(
+                "VEC4 accessor {acc_idx} 实际组件数 {comps}"
+            )));
+        }
+        let esize = component_size(ct)?;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let base = i * 4 * esize;
+            out.push([
+                read_f32(&bytes, base, ct, norm)?,
+                read_f32(&bytes, base + esize, ct, norm)?,
+                read_f32(&bytes, base + 2 * esize, ct, norm)?,
+                read_f32(&bytes, base + 3 * esize, ct, norm)?,
+            ]);
+        }
+        Ok(out)
+    }
+
+    fn read_scalar_f32(&self, acc_idx: usize) -> Result<Vec<f32>> {
+        let (bytes, count, comps, ct, norm) = self.accessor_bytes(acc_idx)?;
+        if comps != 1 {
+            return Err(AssetError::Unsupported(format!(
+                "SCALAR accessor {acc_idx} 实际组件数 {comps}"
+            )));
+        }
+        let esize = component_size(ct)?;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            out.push(read_f32(&bytes, i * esize, ct, norm)?);
+        }
+        Ok(out)
+    }
+
+    /// 读取 MAT4（16 f32，列主序）。
+    fn read_mat4_f32(&self, acc_idx: usize) -> Result<Vec<[f32; 16]>> {
+        let (bytes, count, comps, ct, norm) = self.accessor_bytes(acc_idx)?;
+        if comps != 16 {
+            return Err(AssetError::Unsupported(format!(
+                "MAT4 accessor {acc_idx} 实际组件数 {comps}"
+            )));
+        }
+        let esize = component_size(ct)?;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut m = [0.0f32; 16];
+            for k in 0..16 {
+                m[k] = read_f32(&bytes, i * 16 * esize + k * esize, ct, norm)?;
+            }
+            out.push(m);
+        }
+        Ok(out)
+    }
+
+    fn read_indices(&self, acc_idx: usize) -> Result<Vec<u32>> {
+        let (bytes, count, comps, ct, _norm) = self.accessor_bytes(acc_idx)?;
+        if comps != 1 {
+            return Err(AssetError::Unsupported("indices 必须是 SCALAR".into()));
+        }
+        let esize = match ct {
+            CT_UBYTE => 1usize,
+            CT_USHORT => 2,
+            CT_UINT => 4,
+            _ => {
+                return Err(AssetError::Unsupported(format!(
+                    "indices componentType {ct} 不支持"
+                )))
+            }
+        };
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let o = i * esize;
+            let v = match ct {
+                CT_UBYTE => bytes[o] as u32,
+                CT_USHORT => u16::from_le_bytes([bytes[o], bytes[o + 1]]) as u32,
+                CT_UINT => u32::from_le_bytes([
+                    bytes[o],
+                    bytes[o + 1],
+                    bytes[o + 2],
+                    bytes[o + 3],
+                ]),
+                _ => unreachable!(),
+            };
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    fn read_joints(&self, acc_idx: usize) -> Result<Vec<[u16; 4]>> {
+        let (bytes, count, comps, ct, _norm) = self.accessor_bytes(acc_idx)?;
+        if comps != 4 {
+            return Err(AssetError::Unsupported("JOINTS_0 必须是 VEC4".into()));
+        }
+        let esize = component_size(ct)?;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut j = [0u16; 4];
+            for k in 0..4 {
+                let o = i * 4 * esize + k * esize;
+                j[k] = match ct {
+                    CT_UBYTE => bytes[o] as u16,
+                    CT_USHORT => u16::from_le_bytes([bytes[o], bytes[o + 1]]),
+                    _ => {
+                        return Err(AssetError::Unsupported(format!(
+                            "JOINTS componentType {ct} 不支持"
+                        )))
+                    }
+                };
+            }
+            out.push(j);
+        }
+        Ok(out)
+    }
+}
+
+fn component_size(ct: u32) -> Result<usize> {
+    match ct {
+        CT_BYTE | CT_UBYTE => Ok(1),
+        CT_SHORT | CT_USHORT => Ok(2),
+        CT_UINT | CT_FLOAT => Ok(4),
+        _ => Err(AssetError::Unsupported(format!(
+            "未知 componentType {ct}"
+        ))),
+    }
+}
+
+fn type_components(t: &str) -> Result<usize> {
+    Ok(match t {
+        "SCALAR" => 1,
+        "VEC2" => 2,
+        "VEC3" => 3,
+        "VEC4" => 4,
+        "MAT2" => 4,
+        "MAT3" => 9,
+        "MAT4" => 16,
+        _ => {
+            return Err(AssetError::Unsupported(format!("未知 accessor type {t}")));
+        }
+    })
+}
+
+fn read_f32(bytes: &[u8], o: usize, ct: u32, normalized: bool) -> Result<f32> {
+    let v = match ct {
+        CT_FLOAT => f32::from_le_bytes([
+            bytes[o],
+            bytes[o + 1],
+            bytes[o + 2],
+            bytes[o + 3],
+        ]),
+        CT_UBYTE => {
+            let x = bytes[o] as f32;
+            if normalized {
+                x / 255.0
+            } else {
+                x
+            }
+        }
+        CT_BYTE => {
+            let x = bytes[o] as i8 as f32;
+            if normalized {
+                x / 127.0
+            } else {
+                x
+            }
+        }
+        CT_USHORT => {
+            let x = u16::from_le_bytes([bytes[o], bytes[o + 1]]) as f32;
+            if normalized {
+                x / 65535.0
+            } else {
+                x
+            }
+        }
+        CT_SHORT => {
+            let x = i16::from_le_bytes([bytes[o], bytes[o + 1]]) as f32;
+            if normalized {
+                x / 32767.0
+            } else {
+                x
+            }
+        }
+        _ => {
+            return Err(AssetError::Unsupported(format!(
+                "浮点属性 componentType {ct} 不支持"
+            )))
+        }
+    };
+    Ok(v)
+}
+
+fn parse_buffers(gltf: &Value, bin: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let Some(buffers) = gltf.get("buffers").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(buffers.len());
+    for (i, b) in buffers.iter().enumerate() {
+        let len = b
+            .get("byteLength")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| AssetError::Format(format!("buffer {i} 缺 byteLength")))?
+            as usize;
+        if let Some(uri) = b.get("uri").and_then(Value::as_str) {
+            if let Some(data) = uri.strip_prefix("data:") {
+                let comma = data.find(',').ok_or_else(|| {
+                    AssetError::Format(format!("buffer {i} data URI 缺少逗号"))
+                })?;
+                let meta = &data[..comma];
+                let b64 = &data[comma + 1..];
+                if !meta.contains("base64") {
+                    return Err(AssetError::Unsupported(format!(
+                        "buffer {i} data URI 非 base64"
+                    )));
+                }
+                let decoded = base64_decode(b64.trim())?;
+                if decoded.len() < len {
+                    return Err(AssetError::Format(format!(
+                        "buffer {i} data URI 解码长度不足"
+                    )));
+                }
+                out.push(decoded);
+            } else {
+                return Err(AssetError::Unsupported(format!(
+                    "buffer {i} 使用外部 URI {uri}，v1 不支持（请把 .bin 内嵌进 GLB）"
+                )));
+            }
+        } else {
+            // 无 uri：默认指向 GLB BIN chunk。
+            if bin.len() < len {
+                return Err(AssetError::Format(format!(
+                    "buffer {i} BIN 长度不足（{len} > {}）",
+                    bin.len()
+                )));
+            }
+            out.push(bin[..len].to_vec());
+        }
+    }
+    Ok(out)
+}
+
+/// 极简标准 base64 解码（data URI 用）。
+fn base64_decode(s: &str) -> Result<Vec<u8>> {
+    let table = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let clean: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    let mut chunk = [0u8; 4];
+    let mut n = 0;
+    for &c in &clean {
+        if c == b'=' {
+            break;
+        }
+        let v = table(c).ok_or_else(|| AssetError::Format("base64 含非法字符".into()))?;
+        chunk[n] = v;
+        n += 1;
+        if n == 4 {
+            out.push((chunk[0] << 2) | (chunk[1] >> 4));
+            out.push((chunk[1] << 4) | (chunk[2] >> 2));
+            out.push((chunk[2] << 6) | chunk[3]);
+            n = 0;
+        }
+    }
+    if n >= 2 {
+        out.push((chunk[0] << 2) | (chunk[1] >> 4));
+    }
+    if n == 3 {
+        out.push((chunk[1] << 4) | (chunk[2] >> 2));
+    }
+    Ok(out)
+}
+
+/// 递归计算节点世界矩阵。
+fn walk_node(
+    idx: usize,
+    ctx: &GltfCtx,
+    parent: &Mat4,
+    world: &mut [Mat4],
+    nodes: &[Value],
+) -> Result<()> {
+    let node = &nodes[idx];
+    let local = node_matrix(node)?;
+    let w = parent.mul(&local);
+    world[idx] = w;
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for c in children {
+            if let Some(ci) = c.as_u64() {
+                let ci = ci as usize;
+                if ci < nodes.len() {
+                    walk_node(ci, ctx, &w, world, nodes)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn node_matrix(node: &Value) -> Result<Mat4> {
+    if let Some(m) = node.get("matrix").and_then(Value::as_array) {
+        if m.len() != 16 {
+            return Err(AssetError::Format("node matrix 必须 16 个元素".into()));
+        }
+        let mut arr = [0.0f32; 16];
+        for (i, v) in m.iter().enumerate() {
+            arr[i] = v.as_f64().ok_or_else(|| {
+                AssetError::Format("node matrix 含非数值".into())
+            })? as f32;
+        }
+        // glTF 列主序 → becf m[col][row]
+        let mut mat = Mat4::identity();
+        for col in 0..4 {
+            for row in 0..4 {
+                mat.m[col][row] = arr[col * 4 + row];
+            }
+        }
+        return Ok(mat);
+    }
+
+    let t = node
+        .get("translation")
+        .and_then(|v| vec3(v))
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let r = node
+        .get("rotation")
+        .and_then(|v| vec4(v))
+        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+    let s = node
+        .get("scale")
+        .and_then(|v| vec3(v))
+        .unwrap_or([1.0, 1.0, 1.0]);
+
+    // T * R * S
+    let rot = quat_to_mat4(r);
+    let mut m = Mat4::translation(becf_core::math::Vec3::new(t[0], t[1], t[2]));
+    m = m.mul(&rot);
+    m = m.mul(&Mat4::scale(becf_core::math::Vec3::new(s[0], s[1], s[2])));
+    Ok(m)
+}
+
+fn vec3(v: &Value) -> Option<[f32; 3]> {
+    let a = v.as_array()?;
+    if a.len() < 3 {
+        return None;
+    }
+    Some([
+        a[0].as_f64()? as f32,
+        a[1].as_f64()? as f32,
+        a[2].as_f64()? as f32,
+    ])
+}
+
+fn vec4(v: &Value) -> Option<[f32; 4]> {
+    let a = v.as_array()?;
+    if a.len() < 4 {
+        return None;
+    }
+    Some([
+        a[0].as_f64()? as f32,
+        a[1].as_f64()? as f32,
+        a[2].as_f64()? as f32,
+        a[3].as_f64()? as f32,
+    ])
+}
+
+fn quat_to_mat4(q: [f32; 4]) -> Mat4 {
+    let [x, y, z, w] = q;
+    let x2 = x + x;
+    let y2 = y + y;
+    let z2 = z + z;
+    let xx = x * x2;
+    let xy = x * y2;
+    let xz = x * z2;
+    let yy = y * y2;
+    let yz = y * z2;
+    let zz = z * z2;
+    let wx = w * x2;
+    let wy = w * y2;
+    let wz = w * z2;
+    let mut m = Mat4::identity();
+    m.m[0][0] = 1.0 - (yy + zz);
+    m.m[0][1] = xy + wz;
+    m.m[0][2] = xz - wy;
+    m.m[1][0] = xy - wz;
+    m.m[1][1] = 1.0 - (xx + zz);
+    m.m[1][2] = yz + wx;
+    m.m[2][0] = xz + wy;
+    m.m[2][1] = yz - wx;
+    m.m[2][2] = 1.0 - (xx + yy);
+    m
+}
+
+/// 找到引用指定 mesh 的第一个节点的世界矩阵；找不到则单位矩阵。
+fn find_mesh_world(world: &[Mat4], nodes: Option<&Vec<Value>>, mesh_idx: usize) -> Mat4 {
+    let Some(nodes) = nodes else { return Mat4::identity() };
+    for (i, n) in nodes.iter().enumerate() {
+        if n.get("mesh").and_then(Value::as_u64) == Some(mesh_idx as u64) {
+            if let Some(w) = world.get(i) {
+                return *w;
+            }
+        }
+    }
+    Mat4::identity()
+}
+
+/// 把位置变换到世界空间，法线用逆转置 3x3 变换。
+fn transform_geometry(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    world: &Mat4,
+) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
+    use becf_core::math::Vec3;
+    let mut out_p = Vec::with_capacity(positions.len());
+    for p in positions {
+        let v = world.transform_point(Vec3::new(p[0], p[1], p[2]));
+        out_p.push([v.x, v.y, v.z]);
+    }
+
+    // 逆转置（3x3）
+    let nmat = inverse_transpose_3x3(world);
+    let mut out_n = Vec::with_capacity(normals.len());
+    for n in normals {
+        let x = nmat[0][0] * n[0] + nmat[0][1] * n[1] + nmat[0][2] * n[2];
+        let y = nmat[1][0] * n[0] + nmat[1][1] * n[1] + nmat[1][2] * n[2];
+        let z = nmat[2][0] * n[0] + nmat[2][1] * n[1] + nmat[2][2] * n[2];
+        let len = (x * x + y * y + z * z).sqrt();
+        if len > 1e-8 {
+            out_n.push([x / len, y / len, z / len]);
+        } else {
+            out_n.push([0.0, 1.0, 0.0]);
+        }
+    }
+    (out_p, out_n)
+}
+
+/// 3x3 逆转置（列主序 Mat4 取左上 3x3）。
+fn inverse_transpose_3x3(m: &Mat4) -> [[f32; 3]; 3] {
+    let a = [
+        [m.m[0][0], m.m[1][0], m.m[2][0]],
+        [m.m[0][1], m.m[1][1], m.m[2][1]],
+        [m.m[0][2], m.m[1][2], m.m[2][2]],
+    ];
+    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    if det.abs() < 1e-12 {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let inv = 1.0 / det;
+    // 逆矩阵（行主序公式），再转置得到法线矩阵。
+    let i00 = (a[1][1] * a[2][2] - a[1][2] * a[2][1]) * inv;
+    let i01 = (a[0][2] * a[2][1] - a[0][1] * a[2][2]) * inv;
+    let i02 = (a[0][1] * a[1][2] - a[0][2] * a[1][1]) * inv;
+    let i10 = (a[1][2] * a[2][0] - a[1][0] * a[2][2]) * inv;
+    let i11 = (a[0][0] * a[2][2] - a[0][2] * a[2][0]) * inv;
+    let i12 = (a[0][2] * a[1][0] - a[0][0] * a[1][2]) * inv;
+    let i20 = (a[1][0] * a[2][1] - a[1][1] * a[2][0]) * inv;
+    let i21 = (a[0][1] * a[2][0] - a[0][0] * a[2][1]) * inv;
+    let i22 = (a[0][0] * a[1][1] - a[0][1] * a[1][0]) * inv;
+    // 转置
+    [
+        [i00, i10, i20],
+        [i01, i11, i21],
+        [i02, i12, i22],
+    ]
+}
+
+/// 缺少 NORMAL 时按三角形累加平滑法线。
+fn compute_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
+    let mut normals = vec![[0.0f32; 3]; positions.len()];
+    let tri_count = if indices.is_empty() {
+        positions.len() / 3
+    } else {
+        indices.len() / 3
+    };
+    for t in 0..tri_count {
+        let (ia, ib, ic) = if indices.is_empty() {
+            (t as u32 * 3, t as u32 * 3 + 1, t as u32 * 3 + 2)
+        } else {
+            (indices[t * 3], indices[t * 3 + 1], indices[t * 3 + 2])
+        };
+        let (Some(a), Some(b), Some(c)) = (
+            positions.get(ia as usize),
+            positions.get(ib as usize),
+            positions.get(ic as usize),
+        ) else {
+            continue;
+        };
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let n = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        for &i in &[ia, ib, ic] {
+            if let Some(slot) = normals.get_mut(i as usize) {
+                slot[0] += n[0];
+                slot[1] += n[1];
+                slot[2] += n[2];
+            }
+        }
+    }
+    for n in &mut normals {
+        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if l > 1e-8 {
+            n[0] /= l;
+            n[1] /= l;
+            n[2] /= l;
+        } else {
+            *n = [0.0, 1.0, 0.0];
+        }
+    }
+    normals
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 构造一个最小合法 GLB：一个三角形，POSITION + indices，带材质名。
+    fn minimal_glb() -> Vec<u8> {
+        // BIN: positions 3*3 f32 = 36B; indices 3*u16 = 6B；对齐到 4 → 44B
+        let mut bin = Vec::new();
+        for p in [[0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        for i in [0u16, 1, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+
+        let json = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": bin.len()}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 6, "target": 34963}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                 "min": [0.0,0.0,0.0], "max": [1.0,1.0,0.0]},
+                {"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"}
+            ],
+            "materials": [{"name": "test_mat"}],
+            "meshes": [{"name": "tri", "primitives": [{
+                "attributes": {"POSITION": 0}, "indices": 1, "material": 0, "mode": 4
+            }]}],
+            "nodes": [{"mesh": 0}],
+            "scenes": [{"nodes": [0]}]
+        });
+        let mut json_bytes = serde_json::to_vec(&json).unwrap();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+        out.extend_from_slice(&json_bytes);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+        out.extend_from_slice(&bin);
+        out
+    }
+
+    #[test]
+    fn parse_minimal_glb() {
+        let meshes = load_glb(&minimal_glb()).unwrap();
+        assert_eq!(meshes.len(), 1);
+        let m = &meshes[0];
+        assert_eq!(m.name, "tri");
+        assert_eq!(m.material, "test_mat");
+        assert_eq!(m.positions.len(), 3);
+        assert_eq!(m.indices, vec![0, 1, 2]);
+        assert_eq!(m.normals.len(), 3); // 缺失法线自动计算
+        assert_eq!(m.uvs.len(), 3);
+        assert_eq!(m.triangle_count(), 1);
+    }
+
+    #[test]
+    fn rejects_bad_magic() {
+        assert!(load_glb(b"not a glb file at all").is_err());
+    }
+}

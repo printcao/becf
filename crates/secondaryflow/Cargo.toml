@@ -1,0 +1,13 @@
+[package]
+name = "secondaryflow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Secondaryflow.dll - game driver (level / rules / AI), hot-reloadable"
+
+[lib]
+name = "Secondaryflow"
+crate-type = ["cdylib"]
+
+[dependencies]
+becf-json = { workspace = true }
