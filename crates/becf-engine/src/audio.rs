@@ -41,9 +41,51 @@ pub fn decode_ogg(path: &Path) -> Result<Clip, String> {
     decode_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// 从内存解码 Ogg/Opus（`.bf` 的 `AUD1` 段走这里）。
+/// 从内存解码 WAV/Ogg（`.bf` 的 `AUD1` 段、bundle PCM 之外的旧路径都走这里）。
 pub fn decode_bytes(bytes: &[u8]) -> Result<Clip, String> {
-    becf_assets::audio::decode_ogg_bytes(bytes)
+    // WAV/OGG 分派与 WAV 解码已下沉到 becf-assets：打包器（bundle-audio）与
+    // 运行期共用同一份实现，避免"工具能解、引擎不能解"的漂移。
+    becf_assets::audio::decode_any_audio(bytes)
+}
+
+/// 从磁盘解码：按魔数自动选 WAV 或 Ogg/Opus（引擎全部入口共用）。
+pub fn decode_file(path: &Path) -> Result<Clip, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("读取失败 {}: {e}", path.display()))?;
+    decode_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// 最小 WAV 解码：PCM u8 / PCM i16 / IEEE float32。
+///
+/// 实现已下沉到 [`becf_assets::audio::decode_wav_bytes`]（打包期 bundle-audio
+/// 与运行期共用）；这里保留引擎侧 pub 签名，旧调用方/单测无需改动。
+pub fn decode_wav_bytes(bytes: &[u8]) -> Result<Clip, String> {
+    becf_assets::audio::decode_wav_bytes(bytes)
+}
+
+/// 写 16-bit PCM 单声道 WAV（离线复听 / 测试证据）。
+pub fn write_wav_mono(path: &Path, samples: &[f32], sr: u32) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let data_len = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&sr.to_le_bytes());
+    out.extend_from_slice(&(sr * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(path, &out).map_err(|e| format!("写 WAV 失败 {}: {e}", path.display()))
 }
 // ── 混音状态（音频线程与主线程共享） ────────────────────────────────────────
 
@@ -283,6 +325,47 @@ impl AudioEngine {
         Ok(())
     }
 
+    /// 把任意 PCM（自带采样率/声道数）塞进设备混音器：`declared_rate` 填“有效采样率”
+    /// （`源采样率×pitch`），conform 会按它重采样，从而得到 pitch 变速；loop 由混音器保持。
+    pub fn enqueue_pcm(
+        &self,
+        samples: Vec<f32>,
+        channels: u16,
+        declared_rate: u32,
+        volume: f32,
+        looped: bool,
+    ) -> Result<(), String> {
+        if samples.is_empty() {
+            return Err("片段为空（0 样本）".to_string());
+        }
+        let ch = channels.max(1);
+        let clip = Clip {
+            codec: 0,
+            sample_rate: declared_rate.max(1),
+            channels: ch,
+            source_rate: declared_rate.max(1),
+            pre_skip: 0,
+            frames: (samples.len() / ch as usize) as u64,
+            granule_frames: None,
+            packets: 1,
+            peak: 0.0,
+            rms: 0.0,
+            samples,
+        };
+        let data = conform(&clip, self.out_rate, self.out_channels);
+        if data.is_empty() {
+            return Err("重采样后为空".to_string());
+        }
+        let mut s = self.state.lock().map_err(|_| "混音器锁中毒".to_string())?;
+        s.voices.push(Voice {
+            data,
+            pos: 0,
+            volume: volume.clamp(0.0, 4.0),
+            looped,
+            finished: false,
+        });
+        Ok(())
+    }
     pub fn set_master(&self, v: f32) {
         if let Ok(mut s) = self.state.lock() {
             s.master = v.clamp(0.0, 4.0);
@@ -438,6 +521,171 @@ pub fn audio_root() -> PathBuf {
         .find(|p| p.is_dir())
         .cloned()
         .unwrap_or_else(|| PathBuf::from("assets/audio"))
+}
+
+// ── 单文件音频包 BECFAST1（assets） ─────────────────────────────────────────
+//
+// 正式包口径：全部音频在打包期解码成 s16le 并编译进**单个无扩展名文件 `assets`**
+// （容器见 `becf_assets::audio_bundle`）。运行期优先按项目相对路径 / asset_id /
+// stem 双键取 PCM，命中即不再解码；找不到才回落开发态 `assets/audio` 目录与
+// asset.json 清单。
+
+struct BundleEntry {
+    bundle: becf_assets::audio_bundle::AudioBundle,
+    /// path_key → 已转 f32 的片段缓存（同一音效每次开火不重复转换）。
+    clips: Mutex<HashMap<String, Arc<Clip>>>,
+}
+
+static BUNDLE_STORE: OnceLock<Mutex<HashMap<PathBuf, Arc<BundleEntry>>>> = OnceLock::new();
+/// 坏包路径只告警一次，避免每帧刷错误日志。
+static BUNDLE_BAD_LOGGED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+
+/// 音频包候选位置：`BECF_AUDIO_BUNDLE` 显式指定 > 项目根/exe/cwd 下的
+/// `assets`（文件）与 `assets/assets`（assets 仍是模型目录时的放置位）。
+fn bundle_candidate_files(project: &Path) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    roots.push(project.to_path_buf());
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            roots.push(d.to_path_buf());
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    let mut out = Vec::new();
+    if let Some(p) = std::env::var_os("BECF_AUDIO_BUNDLE") {
+        out.push(PathBuf::from(p));
+    }
+    for r in roots {
+        out.push(r.join("assets"));
+        out.push(r.join("assets").join("assets"));
+    }
+    out
+}
+
+/// 打开并缓存第一个可用的音频包；坏包告警一次后继续找下一个候选。
+fn find_bundle(project: &Path) -> Option<Arc<BundleEntry>> {
+    let store = BUNDLE_STORE.get_or_init(|| Mutex::new(HashMap::new()));
+    let bad_logged = BUNDLE_BAD_LOGGED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+
+    for cand in bundle_candidate_files(project) {
+        if !cand.is_file() {
+            continue;
+        }
+        if let Ok(map) = store.lock() {
+            if let Some(e) = map.get(&cand) {
+                return Some(e.clone());
+            }
+        }
+        let bytes = match std::fs::read(&cand) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[audio] 音频包读取失败 {}: {e}", cand.display());
+                continue;
+            }
+        };
+        match becf_assets::audio_bundle::AudioBundle::open(bytes) {
+            Ok(bundle) => {
+                let n = bundle.clips().len();
+                eprintln!(
+                    "[audio] bundle loaded path={} clips={n}",
+                    cand.display()
+                );
+                let entry = Arc::new(BundleEntry {
+                    bundle,
+                    clips: Mutex::new(HashMap::new()),
+                });
+                if let Ok(mut map) = store.lock() {
+                    map.insert(cand, entry.clone());
+                }
+                return Some(entry);
+            }
+            Err(e) => {
+                let already = bad_logged
+                    .lock()
+                    .map(|mut s| !s.insert(cand.clone()))
+                    .unwrap_or(false);
+                if !already {
+                    eprintln!(
+                        "[audio] 音频包解析失败 {}: {e}（回落开发态目录）",
+                        cand.display()
+                    );
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 只查 bundle（不做目录回退）。命中返回缓存的 f32 片段。
+pub fn try_bundle_clip(project: &Path, query: &str) -> Option<Arc<Clip>> {
+    let entry = find_bundle(project)?;
+    let idx = entry.bundle.resolve_index(query)?;
+    let key = entry.bundle.meta(idx).path_key.clone();
+    if let Ok(cache) = entry.clips.lock() {
+        if let Some(c) = cache.get(&key) {
+            return Some(c.clone());
+        }
+    }
+    let clip = entry.bundle.clip_f32(idx).ok()?;
+    let arc = Arc::new(clip);
+    if let Ok(mut cache) = entry.clips.lock() {
+        cache.insert(key, arc.clone());
+    }
+    Some(arc)
+}
+
+/// 场景 `AudioSource.clip` 统一解析：**先查单文件 `assets` 包**（项目相对路径 /
+/// asset_id / stem 双键，命中即返回 PCM 片段），未命中再走开发态目录与
+/// asset.json 清单（[`crate::asset_import::resolve_audio_clip`]）。
+///
+/// 命中日志固定为 `[audio] clip=<查询串> source=bundle`；目录回退为
+/// `source=dir`。两者都失败时返回 Err（不返回静音）。
+pub fn resolve_audio_clip(project: &Path, clip: &str) -> Result<Arc<Clip>, String> {
+    let c = clip.trim();
+    if c.is_empty() {
+        return Err("AudioSource.clip 为空".to_string());
+    }
+
+    if let Some(arc) = try_bundle_clip(project, c) {
+        eprintln!("[audio] clip={c} source=bundle");
+        return Ok(arc);
+    }
+
+    // 开发态回退：绝对路径 / 项目相对路径 / 裸 asset_id（读 asset.json）。
+    let path = crate::asset_import::resolve_audio_clip(project, c)?;
+    let decoded = decode_file(&path)?;
+    eprintln!(
+        "[audio] clip={c} source=dir path={}",
+        path.display()
+    );
+    Ok(Arc::new(decoded))
+}
+
+/// sfx 名字解析用的项目根：从 `…/assets/audio` 上溯两级；否则用 cwd。
+fn sfx_project_root() -> PathBuf {
+    let ar = audio_root();
+    let is_audio_dir = ar
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case("audio"))
+        .unwrap_or(false);
+    if is_audio_dir {
+        if let Some(assets_dir) = ar.parent() {
+            let is_assets = assets_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case("assets"))
+                .unwrap_or(false);
+            if is_assets {
+                if let Some(proj) = assets_dir.parent() {
+                    return proj.to_path_buf();
+                }
+            }
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 /// 名字 → 文件：`sfx_play("amb_fire")`、`sfx_play("ambience/amb_fire.ogg")` 都认。
@@ -700,7 +948,13 @@ pub fn play_sfx_at(name: &str, x: f32, y: f32, z: f32) -> bool {
 
 fn play_sfx_gain(name: &str, gain: f32) -> bool {
     static MISS_LOGGED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
-    let clip = match resolve(name) {
+    // 先查单文件 assets 包（asset_id/stem/相对路径双键），未命中再走 sfx 目录/.bf。
+    let clip = match try_bundle_clip(&sfx_project_root(), name) {
+        Some(c) => {
+            eprintln!("[audio] clip={name} source=bundle");
+            Ok(c)
+        }
+        None => match resolve(name) {
         Some(SfxSource::Ogg(p)) => clip_for(&p),
         Some(SfxSource::Bf(p)) => clip_from_bf(&p),
         None => {
@@ -719,6 +973,7 @@ fn play_sfx_gain(name: &str, gain: f32) -> bool {
             }
             return false;
         }
+        },
     };
     let clip = match clip {
         Ok(c) => c,
@@ -938,5 +1193,633 @@ pub fn selftest_from_env() -> Option<i32> {
             atlog!("[audio-test] RESULT=fail reason={e}");
             Some(3)
         }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// P0-AUDIO：场景 AudioSource / AudioListener 运行时（离线可测，设备可选）
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 离线混音采样率（与无头 `audio_play` 一致）。
+pub const AUDIO_SR: u32 = 48_000;
+
+/// 一条 AudioSource 的运行态 voice（不写场景）。
+#[derive(Clone, Debug)]
+pub struct SourceVoice {
+    /// 归属实体（`so entity id`），用于 stop/pause 单条。
+    pub entity: u64,
+    pub clip: String,
+    pub samples: Vec<f32>,
+    pub channels: u16,
+    pub src_rate: u32,
+    /// 读取游标（源采样点，按 pitch 步进）。
+    pub cursor: f64,
+    pub gain: f32,
+    pub pitch: f32,
+    pub looping: bool,
+    pub paused: bool,
+    pub spatial_blend: f32,
+    pub pos: [f32; 3],
+    pub min_dist: f32,
+    pub max_dist: f32,
+    pub rolloff: u8,
+}
+
+impl SourceVoice {
+    /// Unity 距离衰减：`rolloff` 0=Logarithmic 1=Linear 2=Inverse。
+    pub fn attenuation(&self, listener: [f32; 3]) -> f32 {
+        let d = ((self.pos[0] - listener[0]).powi(2)
+            + (self.pos[1] - listener[1]).powi(2)
+            + (self.pos[2] - listener[2]).powi(2))
+        .sqrt()
+        .max(self.min_dist.max(0.01));
+        let max_d = self.max_dist.max(self.min_dist + 0.01);
+        let lin = match self.rolloff {
+            1 => ((max_d - d) / (max_d - self.min_dist.max(0.01))).clamp(0.0, 1.0),
+            2 => (self.min_dist / d).clamp(0.0, 1.0),
+            _ => (self.min_dist / d).clamp(0.0, 1.0),
+        };
+        1.0 + (lin - 1.0) * self.spatial_blend.clamp(0.0, 1.0)
+    }
+}
+
+/// 音频运行时：voice 表 + 监听器。Stop 时整体丢弃（不写回 `.bscene`）。
+#[derive(Clone, Debug)]
+pub struct AudioRuntime {
+    pub voices: Vec<SourceVoice>,
+    /// 监听器位置（默认原点；场景里有 AudioListener 时取其实体位置）。
+    pub listener: [f32; 3],
+    /// 监听器音量（`AudioListener.volume`）。
+    pub listener_volume: f32,
+    /// 全局暂停。
+    pub paused: bool,
+    /// 离线统计。
+    pub mixed_frames: u64,
+}
+
+impl Default for AudioRuntime {
+    fn default() -> Self {
+        Self {
+            voices: Vec::new(),
+            listener: [0.0; 3],
+            listener_volume: 1.0,
+            paused: false,
+            mixed_frames: 0,
+        }
+    }
+}
+
+impl AudioRuntime {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn active(&self) -> usize {
+        self.voices.iter().filter(|v| !v.paused).count()
+    }
+
+    /// 按实体上的 `AudioSource` 起一条 voice。
+    ///
+    /// `project_root` 是 clip 相对路径的解析根；只支持项目相对路径或绝对路径。
+    pub fn play_entity(
+        &mut self,
+        world: &crate::entity::EntityWorld,
+        id: crate::entity::EntityId,
+        index: usize,
+        project_root: &Path,
+    ) -> Result<String, String> {
+        let e = world.get(id).ok_or_else(|| format!("实体 {id:?} 不存在"))?;
+        let src = e
+            .audios
+            .get(index)
+            .ok_or_else(|| format!("实体「{}」没有第 {index} 个 AudioSource", e.name))?
+            .clone();
+        if src.clip.trim().is_empty() {
+            return Err(format!(
+                "实体「{}」AudioSource[{index}].clip 为空（先 set_component field=clip）",
+                e.name
+            ));
+        }
+        // 优先单文件 assets 包（PCM 双键），未命中回落开发态目录/asset.json。
+        let clip = resolve_audio_clip(project_root, &src.clip)?;
+        let gain = if src.mute { 0.0 } else { src.volume.clamp(0.0, 4.0) };
+        self.voices.push(SourceVoice {
+            entity: id.0,
+            clip: src.clip.clone(),
+            samples: clip.samples.clone(),
+            channels: clip.channels,
+            src_rate: clip.sample_rate,
+            cursor: 0.0,
+            gain,
+            pitch: src.pitch.clamp(0.01, 3.0),
+            looping: src.looping,
+            paused: false,
+            spatial_blend: src.spatial_blend.clamp(0.0, 1.0),
+            pos: e.transform.pos,
+            min_dist: src.min_dist.max(0.01),
+            max_dist: src.max_dist.max(src.min_dist + 0.01),
+            rolloff: src.rolloff_mode,
+        });
+        Ok(format!(
+            "clip={} sr={} ch={} frames={} pitch={:.2} loop={}",
+            src.clip, clip.sample_rate, clip.channels, clip.frames, src.pitch, src.looping
+        ))
+    }
+
+    /// Play 进场：按 `play_on_awake` 起播；有 `AudioListener` 时同步监听器位置/音量。
+    pub fn start_scene(&mut self, world: &crate::entity::EntityWorld, project_root: &Path) -> usize {
+        self.voices.clear();
+        let mut started = 0;
+        let mut listener: Option<[f32; 3]> = None;
+        let mut lv = 1.0;
+        for e in &world.entities {
+            if let Some(l) = e.listener {
+                if l.enabled && listener.is_none() {
+                    listener = Some(e.transform.pos);
+                    lv = l.volume;
+                }
+            }
+        }
+        // Unity 默认：没有 AudioListener 时用主相机（场景唯一）当监听器。
+        if listener.is_none() {
+            if let Some(cam) = world.entities.iter().find(|e| e.cameras.iter().any(|c| c.main)) {
+                listener = Some(cam.transform.pos);
+            }
+        }
+        if let Some(l) = listener {
+            self.listener = l;
+        }
+        self.listener_volume = lv;
+        let mut audio_components = 0usize;
+        let mut awake_candidates = 0usize;
+        for e in &world.entities {
+            for i in 0..e.audios.len() {
+                audio_components += 1;
+                let a = &e.audios[i];
+                let poa = a.play_on_awake && a.enabled;
+                if !poa {
+                    continue;
+                }
+                awake_candidates += 1;
+                match self.play_entity(world, e.id, i, project_root) {
+                    Ok(_) => started += 1,
+                    Err(err) => eprintln!(
+                        "[audio] awake 起播失败 entity={} clip={} err={err}",
+                        e.id.0, a.clip
+                    ),
+                }
+            }
+        }
+        if audio_components > 0 {
+            eprintln!(
+                "[audio] start_scene entities={} audio_components={audio_components} awake={awake_candidates} started={started} root={}",
+                world.entities.len(),
+                project_root.display()
+            );
+        }
+        started
+    }
+
+    /// 每帧把 AudioListener 与声源位置/参数同步到当前世界（相机跟随 + 移动声源）。
+    ///
+    /// * 监听器：优先启用的 `AudioListener` 实体；否则用传入的相机位置；
+    ///   再否则用主相机实体。音量取 `AudioListener.volume`。
+    /// * 声源：voice 位置跟随实体 Transform；音量/音高/循环/3D 衰减参数从
+    ///   `AudioSource` 组件刷新。注意：已推给输出设备的 PCM 不会因 pitch/volume
+    ///   变化自动重采样，运行期改参需重新 `push_to_device`（见该函数注释）。
+    pub fn sync_from_world(
+        &mut self,
+        world: &crate::entity::EntityWorld,
+        camera_eye: Option<[f32; 3]>,
+    ) {
+        let mut listener: Option<[f32; 3]> = None;
+        let mut lv = 1.0f32;
+        for e in &world.entities {
+            if let Some(l) = e.listener {
+                if l.enabled && listener.is_none() {
+                    listener = Some(e.transform.pos);
+                    lv = l.volume;
+                }
+            }
+        }
+        if listener.is_none() {
+            if let Some(eye) = camera_eye {
+                listener = Some(eye);
+            } else if let Some(cam) = world
+                .entities
+                .iter()
+                .find(|e| e.cameras.iter().any(|c| c.main))
+            {
+                listener = Some(cam.transform.pos);
+            }
+        }
+        if let Some(p) = listener {
+            self.listener = p;
+        }
+        self.listener_volume = lv.clamp(0.0, 4.0);
+
+        for v in &mut self.voices {
+            let Some(e) = world.get(crate::entity::EntityId(v.entity)) else {
+                continue;
+            };
+            v.pos = e.transform.pos;
+            // 与 play_entity 一致：取该实体第一个 AudioSource。
+            if let Some(a) = e.audios.first() {
+                v.gain = if a.mute {
+                    0.0
+                } else {
+                    a.volume.clamp(0.0, 4.0)
+                };
+                v.pitch = a.pitch.clamp(0.01, 3.0);
+                v.looping = a.looping;
+                v.spatial_blend = a.spatial_blend.clamp(0.0, 1.0);
+                v.min_dist = a.min_dist.max(0.01);
+                v.max_dist = a.max_dist.max(a.min_dist + 0.01);
+                v.rolloff = a.rolloff_mode;
+            }
+        }
+    }
+
+    /// 确定性诊断行：解码帧数/峰值/RMS/距离衰减（无录音设备也能取证）。
+    pub fn diagnostics(&self) -> Vec<String> {
+        self.voices
+            .iter()
+            .map(|v| {
+                let frames = v.samples.len() / v.channels.max(1) as usize;
+                let peak = v.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                let rms = (v.samples.iter().map(|s| s * s).sum::<f32>()
+                    / v.samples.len().max(1) as f32)
+                    .sqrt();
+                let dist = ((v.pos[0] - self.listener[0]).powi(2)
+                    + (v.pos[1] - self.listener[1]).powi(2)
+                    + (v.pos[2] - self.listener[2]).powi(2))
+                .sqrt();
+                let atten = v.attenuation(self.listener);
+                format!(
+                    "entity={} clip={} frames={} sr={} ch={} peak={:.4} rms={:.4} pitch={:.2} loop={} dist={:.2}m atten={:.3} gain={:.3} listener=({:.2},{:.2},{:.2})",
+                    v.entity,
+                    v.clip,
+                    frames,
+                    v.src_rate,
+                    v.channels,
+                    peak,
+                    rms,
+                    v.pitch,
+                    v.looping,
+                    dist,
+                    atten,
+                    v.gain,
+                    self.listener[0],
+                    self.listener[1],
+                    self.listener[2]
+                )
+            })
+            .collect()
+    }
+
+    pub fn stop(&mut self) {
+        self.voices.clear();
+    }
+
+    pub fn stop_entity(&mut self, id: crate::entity::EntityId) -> usize {
+        let n = self.voices.len();
+        self.voices.retain(|v| v.entity != id.0);
+        n - self.voices.len()
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        for v in &mut self.voices {
+            v.paused = paused;
+        }
+    }
+
+    /// 离线混音 `seconds` 秒（单声道 48k，含 pitch 重采样、loop、3D 衰减、监听器音量）。
+    pub fn mix(&mut self, seconds: f32) -> Vec<f32> {
+        let n = (AUDIO_SR as f32 * seconds.max(0.0)) as usize;
+        let mut out = vec![0.0f32; n];
+        let master = self.listener_volume.clamp(0.0, 4.0);
+        for v in &mut self.voices {
+            if v.paused || v.samples.is_empty() {
+                continue;
+            }
+            let atten = v.attenuation(self.listener);
+            let step = v.pitch as f64 * v.src_rate as f64 / AUDIO_SR as f64;
+            let ch = v.channels.max(1) as usize;
+            for s in out.iter_mut() {
+                let idx = v.cursor as usize;
+                if idx >= v.samples.len() {
+                    if v.looping {
+                        v.cursor = 0.0;
+                    } else {
+                        break;
+                    }
+                }
+                let i = (v.cursor as usize).min(v.samples.len() - 1);
+                // 多声道取第一声道（离线单轨验收用；立体声 pan 见 GAP-AUDIO-03）
+                let base = (i / ch) * ch;
+                *s += v.samples[base] * v.gain * atten * master;
+                v.cursor += step;
+            }
+        }
+        for s in &mut out {
+            *s = s.clamp(-1.0, 1.0);
+        }
+        self.mixed_frames += n as u64;
+        out
+    }
+
+    /// 把当前所有在播 voice 推到输出设备（pitch 通过“有效采样率”交给设备重采样）。
+    ///
+    /// 之后运行期改 pitch 需要重新 push（见 GAP-AUDIO-02）；无设备时由调用方先 Err。
+    pub fn push_to_device(&self, engine: &AudioEngine) -> Result<usize, String> {
+        let mut n = 0;
+        for v in self.voices.iter().filter(|v| !v.paused && !v.samples.is_empty()) {
+            let atten = v.attenuation(self.listener);
+            let gain = v.gain * atten * self.listener_volume.clamp(0.0, 4.0);
+            let rate = (v.src_rate as f32 * v.pitch.max(0.01)) as u32;
+            engine.enqueue_pcm(v.samples.clone(), v.channels, rate.max(1), gain, v.looping)?;
+            n += 1;
+        }
+        Ok(n)
+    }
+    /// 离线渲染到 WAV（无设备也能验收）。
+    pub fn render_wav(&mut self, examples: &mut Vec<Vec<f32>>, path: &Path) {
+        let mixed: Vec<f32> = examples.drain(..).flat_map(|v| v).collect();
+        let _ = write_wav_mono(path, &mixed, AUDIO_SR);
+    }
+}
+
+#[cfg(test)]
+mod audio_tests {
+    use super::*;
+    use crate::entity::{AudioComp, CameraComp, EntityKind, EntityWorld};
+
+    /// 生成 0.1s 440Hz 方波 PCM16 WAV（单声道 8kHz）。
+    fn tone_wav(sr: u32, ms: u32, amp: f32) -> Vec<u8> {
+        let frames = (sr as f32 * ms as f32 / 1000.0) as usize;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            let s = if (t * 440.0).fract() < 0.5 { amp } else { -amp };
+            pcm.extend_from_slice(&((s * 32767.0) as i16).to_le_bytes());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((36 + pcm.len()) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&sr.to_le_bytes());
+        out.extend_from_slice(&(sr * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        out.extend_from_slice(&pcm);
+        out
+    }
+
+    #[test]
+    fn wav_pcm16_decodes_with_expected_shape() {
+        let bytes = tone_wav(8000, 100, 0.5);
+        let clip = decode_wav_bytes(&bytes).expect("WAV 应能解");
+        assert_eq!(clip.sample_rate, 8000);
+        assert_eq!(clip.channels, 1);
+        assert_eq!(clip.frames, 800, "0.1s@8k = 800 帧");
+        assert!(clip.peak > 0.4, "峰值应接近 0.5，实际 {}", clip.peak);
+        // 魔数分派：同一份字节走 decode_bytes 也要识别成 WAV
+        assert!(decode_bytes(&bytes).is_ok());
+    }
+
+    #[test]
+    fn unsupported_wav_returns_err_not_silence() {
+        let mut bytes = tone_wav(8000, 10, 0.5);
+        // 把 fmt 的 bits 改成 24（偏移：12+8+14 = 34）
+        bytes[34] = 24;
+        bytes[35] = 0;
+        let e = match decode_wav_bytes(&bytes) { Ok(_) => panic!("24bit 不应解成功"), Err(e) => e };
+        assert!(e.contains("不支持"), "必须报不支持：{e}");
+    }
+
+    fn world_with_source(play_on_awake: bool) -> (EntityWorld, crate::entity::EntityId) {
+        let mut w = EntityWorld::new("audio_test");
+        let id = w.insert("src", "Src", EntityKind::default());
+        if let Some(e) = w.get_mut(id) {
+            e.transform.pos = [10.0, 0.0, 0.0];
+            let mut a = AudioComp::default();
+            a.clip = "samples/tone.wav".to_string();
+            a.play_on_awake = play_on_awake;
+            a.spatial_blend = 1.0;
+            a.min_dist = 1.0;
+            a.max_dist = 50.0;
+            e.audios.push(a);
+        }
+        (w, id)
+    }
+
+    fn write_tone(dir: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir.join("samples")).unwrap();
+        let p = dir.join("samples/tone.wav");
+        std::fs::write(&p, tone_wav(8000, 200, 0.5)).unwrap();
+        p
+    }
+
+    #[test]
+    fn volume_scales_output_peak() {
+        let dir = std::env::temp_dir().join("becf_audio_vol");
+        write_tone(&dir);
+        let (w, id) = world_with_source(true);
+        let mut rt = AudioRuntime::new();
+        rt.listener = [0.0; 3];
+        rt.play_entity(&w, id, 0, &dir).unwrap();
+        rt.voices[0].spatial_blend = 0.0; // 关 3D，只看音量
+        rt.voices[0].gain = 1.0;
+        let loud = rt.mix(0.1);
+        rt.voices[0].cursor = 0.0;
+        rt.voices[0].gain = 0.5;
+        let quiet = rt.mix(0.1);
+        let pk = |v: &[f32]| v.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(pk(&loud) > pk(&quiet) * 1.6, "音量 1.0 应明显大于 0.5");
+    }
+
+    #[test]
+    fn pitch_shortens_playback() {
+        let dir = std::env::temp_dir().join("becf_audio_pitch");
+        write_tone(&dir);
+        let (w, id) = world_with_source(true);
+        let mut rt = AudioRuntime::new();
+        rt.play_entity(&w, id, 0, &dir).unwrap();
+        rt.voices[0].spatial_blend = 0.0;
+        // pitch=1：0.2s 素材在 0.3s 窗口内前 0.2s 有声
+        let a = rt.mix(0.3);
+        rt.voices[0].cursor = 0.0;
+        rt.voices[0].pitch = 2.0;
+        let b = rt.mix(0.3);
+        let nonzero = |v: &[f32]| v.iter().filter(|s| s.abs() > 1e-4).count();
+        assert!(nonzero(&a) > nonzero(&b), "pitch=2 应更早放完");
+    }
+
+    #[test]
+    fn looping_keeps_energy_to_the_end() {
+        let dir = std::env::temp_dir().join("becf_audio_loop");
+        write_tone(&dir);
+        let (w, id) = world_with_source(true);
+        let mut rt = AudioRuntime::new();
+        rt.play_entity(&w, id, 0, &dir).unwrap();
+        rt.voices[0].spatial_blend = 0.0;
+        rt.voices[0].looping = true;
+        let buf = rt.mix(0.5); // 素材 0.2s，循环后 0.5s 仍有声
+        let tail = &buf[buf.len() - 2400..];
+        let peak = tail.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.1, "循环应有尾部能量，实际 {peak}");
+    }
+
+    #[test]
+    fn distance_attenuates_3d_source() {
+        let dir = std::env::temp_dir().join("becf_audio_3d");
+        write_tone(&dir);
+        let (w, id) = world_with_source(true);
+        let mut rt = AudioRuntime::new();
+        rt.play_entity(&w, id, 0, &dir).unwrap();
+        // 源在 x=10，监听器原点：linear rolloff，min 1 max 50 → 衰减 ≈ (50-10)/49
+        let near = {
+            rt.listener = [10.0, 0.0, 0.0];
+            rt.voices[0].cursor = 0.0;
+            rt.mix(0.1).iter().fold(0.0f32, |m, s| m.max(s.abs()))
+        };
+        let far = {
+            rt.listener = [0.0, 0.0, 0.0];
+            rt.voices[0].cursor = 0.0;
+            rt.mix(0.1).iter().fold(0.0f32, |m, s| m.max(s.abs()))
+        };
+        assert!(near > far * 1.5, "近场应明显大于远场：near={near} far={far}");
+    }
+
+    #[test]
+    fn play_on_awake_controls_start_and_stop_rolls_back() {
+        let dir = std::env::temp_dir().join("becf_audio_poa");
+        write_tone(&dir);
+        let (w1, _) = world_with_source(true);
+        let mut rt = AudioRuntime::new();
+        assert_eq!(rt.start_scene(&w1, &dir), 1, "play_on_awake=true 应起播");
+        rt.stop();
+        assert_eq!(rt.voices.len(), 0, "stop 后 voice 清空");
+        assert_eq!(w1.get(w1.by_scene_id("src").unwrap()).unwrap().audios.len(), 1, "场景数据不受影响");
+        let (w2, _) = world_with_source(false);
+        let mut rt2 = AudioRuntime::new();
+        assert_eq!(rt2.start_scene(&w2, &dir), 0, "play_on_awake=false 不起播");
+    }
+
+    #[test]
+    fn listener_follows_camera_and_voice_tracks_entity() {
+        let dir = std::env::temp_dir().join("becf_audio_sync");
+        write_tone(&dir);
+        let mut w = EntityWorld::new("audio_sync");
+        let src = w.insert("Src", "Src", EntityKind::default());
+        if let Some(e) = w.get_mut(src) {
+            e.transform.pos = [10.0, 0.0, 0.0];
+            let mut a = AudioComp::default();
+            a.clip = "samples/tone.wav".to_string();
+            a.play_on_awake = true;
+            a.spatial_blend = 1.0;
+            a.min_dist = 1.0;
+            a.max_dist = 50.0;
+            a.rolloff_mode = 1; // Linear：(50-d)/(50-1)
+            e.audios.push(a);
+        }
+        let cam = w.insert("Cam", "Cam", EntityKind::default());
+        if let Some(e) = w.get_mut(cam) {
+            e.transform.pos = [0.0, 0.0, 0.0];
+            let mut c = CameraComp::default();
+            c.main = true;
+            e.cameras.push(c);
+        }
+
+        let mut rt = AudioRuntime::new();
+        assert_eq!(rt.start_scene(&w, &dir), 1);
+        assert_eq!(rt.listener, [0.0, 0.0, 0.0], "无 AudioListener 时用主相机");
+
+        // 相机移动到声源旁（x=10），监听器应跟随。
+        rt.sync_from_world(&w, Some([10.0, 0.0, 0.0]));
+        assert_eq!(rt.listener, [10.0, 0.0, 0.0]);
+
+        // 声源实体移动到 x=20，voice 位置应同步。
+        if let Some(e) = w.get_mut(src) {
+            e.transform.pos = [20.0, 0.0, 0.0];
+        }
+        rt.sync_from_world(&w, Some([10.0, 0.0, 0.0]));
+        assert_eq!(rt.voices[0].pos, [20.0, 0.0, 0.0]);
+
+        let diag = rt.diagnostics();
+        assert_eq!(diag.len(), 1);
+        assert!(diag[0].contains("frames=") && diag[0].contains("atten="));
+        eprintln!("[audio-evidence] {}", diag[0]);
+        // d=10、linear rolloff(min1,max50)：(50-10)/49 ≈ 0.816。
+        let atten = rt.voices[0].attenuation(rt.listener);
+        eprintln!("[audio-evidence] listener={:?} source_pos={:?} dist=10.0 atten={atten:.4}", rt.listener, rt.voices[0].pos);
+        assert!(
+            atten > 0.7 && atten <= 1.0,
+            "10m 处线性衰减应在 0.7~1.0，实际 {atten}"
+        );
+    }
+
+    #[test]
+    fn resolve_audio_clip_prefers_single_bundle_after_dir_deleted() {
+        use becf_assets::audio_bundle::{encode_bundle, BundleInput};
+        let dir = std::env::temp_dir().join("becf_audio_bundle_resolve");
+        let _ = std::fs::remove_dir_all(&dir);
+        let audio_dir = dir.join("assets/audio/sfx_shoot");
+        std::fs::create_dir_all(&audio_dir).unwrap();
+        let wav = audio_dir.join("sfx_shoot.wav");
+        std::fs::write(&wav, tone_wav(48_000, 100, 0.5)).unwrap();
+
+        // 打包成 assets/assets 单文件（assets 仍是模型目录，故包放其内部）。
+        let bytes = std::fs::read(&wav).unwrap();
+        let mut input = BundleInput::new("assets/audio/sfx_shoot/sfx_shoot.wav", bytes);
+        input.asset_id = Some("sfx_shoot".to_string());
+        input.volume = 0.5;
+        let bundle = encode_bundle(&[input]).unwrap();
+        let assets_dir = dir.join("assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        std::fs::write(assets_dir.join("assets"), &bundle).unwrap();
+
+        // 删除整个开发态音频目录：运行期只能靠单文件 bundle。
+        std::fs::remove_dir_all(dir.join("assets/audio")).unwrap();
+        assert!(!wav.exists());
+
+        // 项目相对路径命中（source=bundle 日志由实现打印）。
+        let clip =
+            resolve_audio_clip(&dir, "assets/audio/sfx_shoot/sfx_shoot.wav").unwrap();
+        assert_eq!(clip.sample_rate, 48_000);
+        assert_eq!(clip.channels, 1);
+        assert!(!clip.samples.is_empty());
+
+        // asset_id / stem 第二键同样命中。
+        let by_id = resolve_audio_clip(&dir, "sfx_shoot").unwrap();
+        assert_eq!(by_id.frames, clip.frames);
+
+        // 查不到的音频显式失败，不返回静音。
+        assert!(resolve_audio_clip(&dir, "assets/audio/missing.wav").is_err());
+    }
+
+    #[test]
+    fn offline_render_writes_valid_wav() {
+        let dir = std::env::temp_dir().join("becf_audio_render");
+        write_tone(&dir);
+        let (w, id) = world_with_source(true);
+        let mut rt = AudioRuntime::new();
+        rt.play_entity(&w, id, 0, &dir).unwrap();
+        let mixed = rt.mix(0.2);
+        let out = dir.join("out.wav");
+        write_wav_mono(&out, &mixed, AUDIO_SR).expect("写 WAV");
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        let back = decode_wav_bytes(&bytes).expect("自产 WAV 应能回读");
+        assert_eq!(back.sample_rate, AUDIO_SR);
+        assert_eq!(back.frames, mixed.len() as u64);
+        let _ = std::fs::remove_file(&out);
     }
 }

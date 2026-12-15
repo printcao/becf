@@ -1,6 +1,6 @@
 //! Secondaryflow.dll —— 驱动层：节点场景图、私有语句、媒体/纹理/物理。
 //!
-//! 架构口径（资产与产物格式）：
+//! 架构口径（docs/port/00）：
 //! - 只装通用机制与 loader 代码，**不写游戏玩法**（engine 玩法在 mainstream.dll）；
 //! - C ABI 只收发 POD（数值、指针+长度、`#[repr(C)]` 结构），不跨 dll 传 Rust 结构；
 //! - 既有宿主接口（sf_version / sf_enemy_quota / sf_stage_* / sf_player_*）保持不变。

@@ -1,0 +1,523 @@
+//! 通用 `.level` 玩法宿主（正式包 `game-only`）。
+//!
+//! 之前 `game-only` 只装配 `EmptyGame`，打包出的 EXE 能开窗但画面全黑
+//! （`[mainstream] 启动空白游戏占位`）。BECF 脚本项目的玩法全在 `.level` +
+//! `scripts/*`，不需要每个项目再写一份 C#/Rust 玩法宿主；本模块就是这层
+//! **通用宿主**：
+//!
+//! * 打开 `<project>/scenes/<main_scene>.level`（`level::detect_for_project`）；
+//! * `SceneRuntime` 跑场景脚本（BECF/Lua/Python，经统一脚本宿主）；
+//! * `EditorSceneRenderer` 把 `.level` 里的编译网格真正画到主帧；
+//! * `ui_runtime` 把 Canvas/HUD 画进 HUD 层；
+//! * 相机取场景主相机实体（无相机时给一个可见的默认机位）。
+//!
+//! 它不是“新玩法”，也不含任何管道/小鸟常量：关卡与脚本都由项目提供。
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use becf_core::framebuffer::Framebuffer;
+use becf_core::math::Rect;
+
+use crate::editor_render::EditorSceneRenderer;
+use crate::game::{EditorCamera, FrameCtx, Game};
+use crate::scene_meta::active_scene_camera;
+use crate::scene_runtime::SceneRuntime;
+
+pub struct LevelGame {
+    rt: SceneRuntime,
+    render: EditorSceneRenderer,
+    project: PathBuf,
+    level: PathBuf,
+    title: String,
+    camera: EditorCamera,
+    started: bool,
+    /// 本帧世界绘制已处理（画过或明确跳过），避免 play.rs 再走一次 `draw_world_3d`。
+    world_drawn_this_frame: bool,
+    /// `play()` 失败后不每帧重试刷屏；`reset()` 时清掉。
+    play_failed: bool,
+    /// BECF_LEVEL_GAME_TRACE 诊断用帧计数（默认 0，不影响行为）。
+    trace_frames: u64,
+    /// BECF_FRAME_PROFILE 诊断用帧计数；默认 0，不影响行为。
+    prof_frames: u64,
+    /// 2D 物理跨帧运行期状态（触发区进入/离开边沿记忆）；不写场景、不挂 Entity。
+    phys_state: crate::physics2d::Physics2DState,
+    /// 3D 资产线：Animator/Animation 组件驱动（clip/速度/循环/切 clip）。
+    anim: crate::animator_runtime::AnimatorDirector,
+    /// 3D 资产线：编辑器 Game 视图的音频运行时（Host 独立播放由 play.rs 负责）。
+    audio: crate::audio::AudioRuntime,
+    /// 编辑器 Game 视图的输出设备（None=无设备，离线混音/日志仍可用）。
+    audio_dev: Option<crate::audio::AudioEngine>,
+    /// 本轮 Play 是否已 start_scene。
+    audio_started: bool,
+    /// 音频诊断日志帧计数。
+    audio_trace: u64,
+}
+
+impl LevelGame {
+    /// 打开项目关卡并建立世界；**不自动进入 Play**。
+    /// 脚本/相机跟随由 `update()` 在 `FrameCtx.playing && !FrameCtx.editor` 的首帧启动。
+    /// 失败时返回可读原因，由宿主决定是否退回 EmptyGame。
+    pub fn load(project: &Path) -> Result<Self, String> {
+        let main_scene = read_main_scene(project);
+        let level = crate::level::detect_for_project(project, main_scene.as_deref())
+            .ok_or_else(|| format!("项目没有 .level：{}", project.display()))?;
+        let world = crate::level::load_world(&level)?;
+        let title = world.scene_name.clone();
+        let mut rt = SceneRuntime::new(title.clone());
+        rt.model.world = world;
+        rt.set_script_base(project);
+        rt.set_ui_viewport(Rect::new(0.0, 0.0, 1180.0, 800.0));
+        rt.set_ui_camera(None);
+        // 关键：加载只建立世界，不自动 play。
+        // 编辑器打开项目时场景必须先保持 Edit 态；脚本/相机跟随只能在
+        // `FrameCtx.playing && !FrameCtx.editor` 的第一帧启动。
+        // 旧实现在 load() 里直接 `rt.play()`，导致编辑器一打开场景脚本就运行、
+        // 场景相机被玩家脚本驱动，Scene 视图被误绑到 Game 相机。
+        let camera = default_camera(&rt);
+        Ok(Self {
+            rt,
+            render: EditorSceneRenderer::new(),
+            project: project.to_path_buf(),
+            level,
+            title,
+            camera,
+            started: true,
+            // 首帧 draw_world_3d 在 update 之前调用；先标记“已处理”，
+            // 由 update 自己画一次，避免正式包首帧双重绘制。
+            world_drawn_this_frame: true,
+            play_failed: false,
+            trace_frames: 0,
+            prof_frames: 0,
+            phys_state: crate::physics2d::Physics2DState::default(),
+            anim: crate::animator_runtime::AnimatorDirector::new(),
+            audio: crate::audio::AudioRuntime::new(),
+            audio_dev: None,
+            audio_started: false,
+            audio_trace: 0,
+        })
+    }
+
+    pub fn project(&self) -> &Path {
+        &self.project
+    }
+    pub fn level(&self) -> &Path {
+        &self.level
+    }
+    pub fn runtime(&self) -> &SceneRuntime {
+        &self.rt
+    }
+    pub fn runtime_mut(&mut self) -> &mut SceneRuntime {
+        &mut self.rt
+    }
+
+    fn current_camera(&self) -> EditorCamera {
+        scene_camera(&self.rt).unwrap_or(self.camera)
+    }
+
+    /// 进入 Play 时启动场景脚本；加载阶段不再自动启动。
+    fn start_play(&mut self) {
+        if self.rt.is_playing() || self.play_failed {
+            return;
+        }
+        // 新一局：清空上一局的触发重叠记忆，避免快照恢复后产生虚假 exit。
+        self.phys_state.clear();
+        match self.rt.play() {
+            Ok(report) => {
+                // 稳定机器可读行 `[scripts] play started=… failed=…` 已由
+                // SceneRuntime::play 统一发射（打包 smoke 抓取）；这里只在
+                // 显式开启 trace 时补一份含失败明细的人读诊断。
+                if std::env::var_os("BECF_LEVEL_GAME_TRACE").is_some() {
+                    eprintln!(
+                        "[level-game-trace] play report scripts={} started={} skipped_disabled={} skipped_inactive={} failed={:?}",
+                        report.scripts,
+                        report.started,
+                        report.skipped_disabled,
+                        report.skipped_inactive,
+                        report.failed
+                    );
+                }
+            }
+            Err(e) => {
+                self.play_failed = true;
+                eprintln!("[level-game] play 失败：{e}");
+                // play() 整体 Err（当前实现几乎不发生）：如实打一条失败原因，
+                // 不伪造 started 计数。
+                eprintln!("[script-failed] reason=\"play 返回错误：{e}\"");
+            }
+        }
+    }
+
+    /// 离开 Play / 回到编辑器：停止脚本并恢复运行时快照。
+    fn stop_play(&mut self) {
+        if self.rt.is_playing() {
+            self.rt.stop();
+        }
+        self.phys_state.clear();
+        self.play_failed = false;
+        // 3D 资产线：离开 Play 时停音频、清动画实体状态（模板保留）。
+        self.audio.stop();
+        self.audio_started = false;
+        self.audio_trace = 0;
+        self.anim.clear_states();
+        // 编辑器 Edit 态的世界由 app.rs 的编辑器相机渲染；这边明确跳过，
+        // 防止 `draw_world_3d` 在后续接缝里用场景相机再画一层。
+        self.world_drawn_this_frame = true;
+    }
+}
+
+fn read_main_scene(project: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(project.join("project.json")).ok()?;
+    let j = becf_json::parse(&text).ok()?;
+    j.get("main_scene")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| {
+            j.get("scene")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+}
+
+fn default_camera(rt: &SceneRuntime) -> EditorCamera {
+    match scene_camera(rt) {
+        Some(c) => c,
+        None => EditorCamera::perspective(becf_core::math::Vec3::new(0.0, 3.0, 9.6), becf_core::math::Vec3::new(0.0, 2.0, 0.0), becf_core::math::Vec3::new(0.0, 1.0, 0.0), 55f32.to_radians()),
+    }
+}
+
+fn scene_camera(rt: &SceneRuntime) -> Option<EditorCamera> {
+    let v = active_scene_camera(&rt.model.world)?;
+    Some(EditorCamera::perspective(becf_core::math::Vec3::new(v.eye[0], v.eye[1], v.eye[2]), becf_core::math::Vec3::new(v.target[0], v.target[1], v.target[2]), becf_core::math::Vec3::new(0.0, 1.0, 0.0), v.fov_y))
+}
+
+/// 2D：主相机是正交时返回正交半高（世界单位）。
+fn scene_ortho_half_h(rt: &SceneRuntime) -> Option<f32> {
+    let w = &rt.model.world;
+    let v = active_scene_camera(w)?;
+    let c = w.get(v.entity)?.cameras.get(v.index)?;
+    (c.projection == 1).then(|| c.ortho_size.max(0.01))
+}
+
+/// 从游戏视口矩形算宽高比；宽或高非正时退化为 1.0（相机横向半宽=半高）。
+fn viewport_aspect(rect: Rect) -> f32 {
+    if rect.w > 0.0 && rect.h > 0.0 && rect.w.is_finite() && rect.h.is_finite() {
+        rect.w / rect.h
+    } else {
+        1.0
+    }
+}
+
+/// 本帧是否应把 LevelGame 世界画到游戏视口。
+///
+/// 2026-12-14（P0）：改由引擎帧首的显式枚举 [`crate::game::WorldSource`] 决定，
+/// 不再用 `editor_view.is_some()` 反推"这帧是不是 Scene"。
+/// `Game`（Play + Game 标签）与 `Host`（打包产物：没有编辑器，整窗就是游戏视图）
+/// 由 LevelGame 出图；`Preview`（Edit + Game）由编辑器渲染器"只画不跑"出图，
+/// `Scene` 与 LevelGame 无关。
+fn draws_game_world(src: crate::game::WorldSource) -> bool {
+    matches!(
+        src,
+        crate::game::WorldSource::Game | crate::game::WorldSource::Host
+    )
+}
+
+impl Game for LevelGame {
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    fn scene_name(&self) -> String {
+        self.title.clone()
+    }
+
+    fn supports_3d(&self) -> bool {
+        true
+    }
+
+    fn update(&mut self, ctx: &mut FrameCtx) {
+        if !self.started {
+            return;
+        }
+
+        // 编辑器 Edit 态：Scene 是编辑器自己的视角，LevelGame 不得运行脚本，
+        // 也不得用场景相机画世界（世界由 app.rs 的 editor_view 绘制）。
+        // 旧实现无条件 `rt.update` + `current_camera()`，导致编辑器一打开场景
+        // 就被玩家脚本/相机跟随绑定，右键拖 Scene 时模型看起来在转。
+        if ctx.editor || !ctx.playing {
+            self.stop_play();
+            crate::script_input::clear();
+            self.world_drawn_this_frame = true;
+            return;
+        }
+
+        // Play 第一帧才启动脚本；load() 只建立世界。
+        self.start_play();
+        if !self.rt.is_playing() {
+            crate::script_input::clear();
+            self.world_drawn_this_frame = true;
+            return;
+        }
+
+        // 只有 Game 视图消费游戏输入。Play + Scene 标签下鼠标/键盘属于编辑器
+        // Scene 导航，不能传给玩家脚本，否则 Scene 里移动鼠标会带动游戏角色视角。
+        let game_view = draws_game_world(ctx.world_source);
+        let rect = ctx.rect;
+        self.rt.set_ui_viewport(rect);
+        if game_view {
+            crate::script_input::set(ctx.input);
+            let pressed = ctx.input.mouse_pressed[0];
+            self.rt.ui_pointer_input(
+                [ctx.input.mouse.x, ctx.input.mouse.y],
+                ctx.input.mouse_down[0],
+                pressed,
+            );
+        } else {
+            // 清空脚本输入快照；同时把 UI 指针移出，避免 Scene 里点击误触 HUD。
+            crate::script_input::clear();
+            self.rt.ui_pointer_input([-1.0, -1.0], false, false);
+        }
+        let profile = std::env::var_os("BECF_FRAME_PROFILE").is_some();
+        let t_scripts = Instant::now();
+        self.rt.refresh_ui();
+        let trace = std::env::var_os("BECF_LEVEL_GAME_TRACE").is_some();
+        let rc = self.rt.update(ctx.dt);
+        let script_ms = t_scripts.elapsed().as_secs_f32() * 1000.0;
+        if let Err(e) = &rc {
+            eprintln!("[level-game] 脚本帧失败：{e}");
+        }
+        // 2D 物理最小集：脚本帧之后推进（重力/阻尼/分轴解算，grounded 写回实体）。
+        // 不改动冻结的 scene_runtime.rs；BECF_PHYS2D_LOG=1 时每 60 帧输出一行，
+        // 触发区进入/离开事件经跨帧 phys_state 做边沿差分（脚本派发本轮未接）。
+        let t_phys = Instant::now();
+        let (_phys_stats, trigger_events) = crate::physics2d::step_world_logged_tracked(
+            &mut self.rt.model.world,
+            ctx.dt,
+            &mut self.phys_state,
+        );
+        // 触发区边沿 → 动态体脚本收件箱（脚本在 update 里经 get_component 读取）。
+        // 物理在脚本帧之后推进，因此事件最早在下一帧 update 被脚本消费（1 帧延迟）。
+        self.rt
+            .api
+            .push_trigger_events(&self.rt.model.world, &trigger_events);
+        let phys_ms = t_phys.elapsed().as_secs_f32() * 1000.0;
+        // 2D 相机跟随/边界：物理之后、渲染之前，用当前游戏视口宽高比。
+        // 视口尺寸拿不到（w/h<=0）时退化为 1.0（见 viewport_aspect）。
+        let aspect = viewport_aspect(ctx.rect);
+        crate::camera2d::update_camera_2d_aspect(
+            &mut self.rt.model.world,
+            ctx.dt,
+            aspect,
+        );
+
+        // ── 3D 资产线（2026-12-16）：Animator/Animation 组件每帧推进 ──
+        // 只加调用点，不重构 scene_runtime/editor_render。组件驱动的矩阵
+        // 由 AnimatorDirector 持有；渲染器像素级接入归 3D 渲染线（见报告）。
+        let cam_eye = {
+            let c = self.current_camera();
+            [c.eye.x, c.eye.y, c.eye.z]
+        };
+        self.anim
+            .update_world(&mut self.rt.model.world, ctx.dt, &self.project);
+
+        // 音频：编辑器 Game 视图（WorldSource::Game）由本宿主起播并让
+        // AudioListener/声源跟随相机；独立 Host（play.rs）已有设备运行时，
+        // 这里不重复 start_scene，避免双重发声。
+        if game_view && ctx.world_source == crate::game::WorldSource::Game {
+            if !self.audio_started {
+                self.audio_started = true;
+                let started = self
+                    .audio
+                    .start_scene(&self.rt.model.world, &self.project);
+                match crate::audio::AudioEngine::new() {
+                    Ok(dev) => {
+                        let pushed = self.audio.push_to_device(&dev).unwrap_or(0);
+                        eprintln!(
+                            "[audio] editor-play start_scene started={started} pushed={pushed}"
+                        );
+                        self.audio_dev = Some(dev);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[audio] 编辑器 Play 无输出设备：{e}（离线混音/诊断日志仍可用）"
+                        );
+                    }
+                }
+            }
+            self.audio
+                .sync_from_world(&self.rt.model.world, Some(cam_eye));
+            self.audio_trace += 1;
+            if self.audio_trace <= 3 || self.audio_trace % 60 == 0 {
+                for line in self.audio.diagnostics() {
+                    eprintln!("[audio-runtime] f={} {line}", self.audio_trace);
+                }
+            }
+        }
+
+        if trace {
+            self.trace_frames += 1;
+            if self.trace_frames <= 3 || self.trace_frames % 30 == 0 {
+                let cam = self.current_camera();
+                let w = &self.rt.model.world;
+                let player = w
+                    .entities
+                    .iter()
+                    .find(|e| e.name == "Player")
+                    .and_then(|e| w.get(e.id))
+                    .map(|n| n.transform.pos);
+                eprintln!(
+                    "[level-game-trace] f={} dt={:.4} playing={} editor={} game_view={} rc={:?} calls={:?} rt_playing={} eye=({:.2},{:.2},{:.2}) target=({:.2},{:.2},{:.2}) player={:?}",
+                    self.trace_frames,
+                    ctx.dt,
+                    ctx.playing,
+                    ctx.editor,
+                    game_view,
+                    rc.as_ref().err().map(|e| e.as_str()),
+                    rc.as_ref().ok(),
+                    self.rt.is_playing(),
+                    cam.eye.x,
+                    cam.eye.y,
+                    cam.eye.z,
+                    cam.target.x,
+                    cam.target.y,
+                    cam.target.z,
+                    player
+                );
+            }
+        }
+
+        // Game 视图才画游戏世界与 HUD；Play + Scene 由编辑器渲染自己的 Scene，
+        // 不能用场景相机把游戏画面盖到编辑器视口上。
+        self.world_drawn_this_frame = true;
+        self.render.set_skin_playing(true);
+        let t_world = Instant::now();
+        if game_view {
+            let camera = self.current_camera();
+            let _ = self.render.draw_with_projection(
+                ctx.fb,
+                &self.rt.model.world,
+                camera,
+                ctx.rect,
+                (0.05, 12000.0),
+                scene_ortho_half_h(&self.rt),
+            );
+        }
+        let world_ms = t_world.elapsed().as_secs_f32() * 1000.0;
+        let t_ui = Instant::now();
+        if game_view {
+            self.rt.draw_ui(ctx.fb, ctx.font);
+        }
+        let ui_ms = t_ui.elapsed().as_secs_f32() * 1000.0;
+        if profile {
+            self.prof_frames += 1;
+            if self.prof_frames <= 3 || self.prof_frames % 30 == 0 {
+                eprintln!(
+                    "[level-prof] f={} scripts={:.2} phys={:.2} world={:.2} ui={:.2} total={:.2} game_view={}",
+                    self.prof_frames,
+                    script_ms,
+                    phys_ms,
+                    world_ms,
+                    ui_ms,
+                    script_ms + phys_ms + world_ms + ui_ms,
+                    game_view
+                );
+            }
+        }
+        crate::script_input::clear();
+    }
+
+    fn reset(&mut self) {
+        self.stop_play();
+        self.started = true;
+    }
+
+    /// Play 的 Game 相机（场景 Camera 实体 > 默认机位）。
+    ///
+    /// 明确不实现 `editor_camera()`：编辑器 Scene 相机由 `EditorCamController`
+    /// 独立维护，绝不能从场景 Camera 反初始化，否则 Scene/Game 又会被绑在一起。
+    fn game_camera(&mut self) -> Option<EditorCamera> {
+        Some(self.current_camera())
+    }
+
+    /// 暴露场景世界给 play.rs 的每帧音频跟随/天空等宿主接缝。
+    fn scene_world(&self) -> Option<&crate::entity::EntityWorld> {
+        Some(&self.rt.model.world)
+    }
+
+    fn game_camera_source(&self) -> &'static str {
+        "scene_camera"
+    }
+
+    fn draw_world_3d(
+        &mut self,
+        fb: &mut Framebuffer,
+        rect: Rect,
+        camera: Option<&EditorCamera>,
+    ) {
+        if self.world_drawn_this_frame {
+            return;
+        }
+        let cam = camera.copied().unwrap_or_else(|| self.current_camera());
+        let _ = self.render.draw_with_projection(
+            fb,
+            &self.rt.model.world,
+            cam,
+            rect,
+            (0.05, 12000.0),
+            scene_ortho_half_h(&self.rt),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{draws_game_world, viewport_aspect};
+    use becf_core::math::Rect;
+    use crate::game::WorldSource;
+
+    #[test]
+    fn editor_edit_never_draws_game_view() {
+        // Edit + Scene：编辑器出图。
+        assert!(!draws_game_world(WorldSource::Scene));
+        // Edit + Game（Preview）：编辑器"只画不跑"，LevelGame 不参与。
+        assert!(!draws_game_world(WorldSource::Preview));
+        // 独立游戏（打包产物）：整窗就是游戏视图，LevelGame 必须自己出图。
+        // 2D 收口（2026-12-14）：之前这里是 `!draws_game_world(Host)`，
+        // 于是打包出的 2D 游戏只画天空、精灵一个不出（用户实测："窗口只剩天空"）。
+        assert!(draws_game_world(WorldSource::Host));
+    }
+
+    #[test]
+    fn play_scene_with_editor_camera_is_not_game_view() {
+        assert!(!draws_game_world(WorldSource::Scene));
+    }
+
+    #[test]
+    fn only_play_without_editor_camera_draws_game_view() {
+        assert!(draws_game_world(WorldSource::Game));
+    }
+
+    #[test]
+    fn world_source_semantics() {
+        // Unity 语义表：HUD 只在 Game/Preview；模拟只在 Game。
+        assert!(WorldSource::Game.draws_world_ui());
+        assert!(WorldSource::Preview.draws_world_ui());
+        assert!(!WorldSource::Scene.draws_world_ui());
+        assert!(!WorldSource::Host.draws_world_ui());
+        assert!(WorldSource::Game.steps_simulation());
+        assert!(!WorldSource::Preview.steps_simulation());
+        assert!(!WorldSource::Scene.steps_simulation());
+        assert_eq!(WorldSource::Preview.as_str(), "preview");
+    }
+
+    #[test]
+    fn viewport_aspect_from_rect() {
+        // 16:9 视口。
+        assert!((viewport_aspect(Rect::new(0.0, 0.0, 1600.0, 900.0)) - 16.0 / 9.0).abs() < 1e-6);
+        // 零尺寸/负尺寸/非有限值拿不到 aspect 时退化为 1.0（正交半宽=半高）。
+        assert_eq!(viewport_aspect(Rect::new(0.0, 0.0, 0.0, 900.0)), 1.0);
+        assert_eq!(viewport_aspect(Rect::new(0.0, 0.0, 1600.0, 0.0)), 1.0);
+        assert_eq!(viewport_aspect(Rect::new(0.0, 0.0, -1.0, 900.0)), 1.0);
+        assert_eq!(viewport_aspect(Rect::new(0.0, 0.0, f32::NAN, 900.0)), 1.0);
+    }
+}

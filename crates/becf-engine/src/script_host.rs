@@ -8,7 +8,7 @@
 //! 统一注册表把同一组 [`GameHost`] 方法暴露成各自语言的绑定。
 //!
 //! 所有方法都不得 panic：SF 缺失 / 媒体不可用 / 脚本错误时返回安全默认值，
-//! 游戏保留节点默认行为（资产与产物格式 第 7、9 节）。
+//! 游戏保留节点默认行为（docs/port/00 第 7、9 节）。
 
 use becf_script::{Host, Value};
 
@@ -448,7 +448,7 @@ pub trait GameHost {
     /// 脚本请求退出运行模式（可选）。
     fn request_exit(&mut self) {}
 
-    // ── 黑板（资产与产物格式 第 11 节）：BECF 写 world.*，Lua 写 ui.* ──
+    // ── 黑板（docs/port/00 第 11 节）：BECF 写 world.*，Lua 写 ui.* ──
     fn bb_set_world(&mut self, _key: &str, _value: &Value) {}
     fn bb_get_world(&self, _key: &str) -> Value {
         Value::Nil
@@ -464,8 +464,22 @@ pub trait GameHost {
 
     /// 3D→2D 投影：返回 [screen_x, screen_y, visible]（像素坐标/是否在视锥内）。
     /// 仅 BECF（3D 玩法）可调用；Lua 不碰世界坐标。
-    fn world_to_screen(&self, _x: f32, _y: f32, _z: f32) -> [f64; 3] {
-        [0.0, 0.0, 0.0]
+    ///
+    /// 实现走 [`crate::projection`] 的当前视图快照（渲染端每帧发布的那张 MVP），
+    /// 所以 2D 正交与 3D 透视**同一份代码**；没有相机时返回全 0、`visible=0`。
+    fn world_to_screen(&self, x: f32, y: f32, z: f32) -> [f64; 3] {
+        crate::projection::world_to_screen_current([x, y, z])
+    }
+
+    /// 屏幕→世界（`world_to_screen` 的反函数）：返回 `[wx, wy, wz]`。
+    ///
+    /// * 2D（正交相机）：返回该像素对应的地平面点 `[x, y, 0]`，`depth` 被忽略；
+    /// * 3D（透视相机）：沿该像素视线取 `depth` 处，`depth=None` → 相机近平面。
+    ///
+    /// 无相机/无快照时返回 `[0,0,0]`（与 `world_to_screen` 的 `visible=0` 对称，
+    /// 不伪造坐标）。
+    fn screen_to_world(&self, sx: f32, sy: f32, depth: Option<f32>) -> [f64; 3] {
+        crate::projection::screen_to_world_current(sx, sy, depth)
     }
 
     // 玩法常用 world.* 快捷写入口（内部仍走黑板）。
@@ -473,7 +487,7 @@ pub trait GameHost {
     fn set_score(&mut self, _v: f64) {}
     fn set_prompt(&mut self, _s: &str) {}
 
-    // ── gameplay 宿主导出·批 A（宿主脚本导出约定，2026-12-12）────────
+    // ── gameplay 宿主导出·批 A（docs/port/gameplay/spec-A.md，2026-12-12）────────
     // 口径：名字扁平 snake_case，语义逐行对原作 JS；缺参/`nil` 与 JS `undefined` 同义。
     // 默认体一律是“引擎无该能力”的诚实退化（0/false/空表），**不是**假实现：
     // becf-engine 内逐条覆写；哪个宿主没覆写，脚本侧能立刻看出返回值不对。
@@ -566,7 +580,7 @@ pub trait GameHost {
     fn ai_attack(&mut self, _target: &str) {}
     fn ai_flee(&mut self) {}
 
-    // ── gameplay 宿主导出·批 B（宿主脚本导出约定，2026-12-12）────────
+    // ── gameplay 宿主导出·批 B（docs/port/gameplay/spec-B.md，2026-12-12）────────
     // 口径：名字扁平 snake_case；坐标 [x,y,z] 米、时间秒；缺参/nil 与 JS undefined 同义。
     // 默认体是“引擎无该能力”的诚实退化（Nil/0/false/空），becf-engine 内逐条覆写。
 
@@ -1123,6 +1137,37 @@ impl Host for BecfHost<'_> {
             }
             "input_axis_x" => Value::Num(self.game.input_axis().0 as f64),
             "input_axis_y" => Value::Num(self.game.input_axis().1 as f64),
+            // 2D 网格碰撞（2026-12-14 坠星之子移植）：像素 RPG 大地图的整格实心查询。
+            // `grid_solid(x, y)`：世界坐标点是否实心（地图外算实心，走不出去）。
+            // `grid_blocked(cx, cy, hw, hh)`：以 (cx,cy) 为中心、半尺寸 (hw,hh) 的
+            // AABB 是否撞到实心格 —— 角色按轴分离调用它就能贴墙滑动。
+            // 没有 `assets/world/collision.{json,bin}` 时两者都返回 false（退化为无碰撞）。
+            "grid_solid" => Value::Bool(
+                crate::grid_collision::load_for_project()
+                    .map(|g| {
+                        g.solid_at_units(Self::f32_arg(args, 0), Self::f32_arg(args, 1))
+                    })
+                    .unwrap_or(false),
+            ),
+            "grid_blocked" => Value::Bool(
+                crate::grid_collision::load_for_project()
+                    .map(|g| {
+                        g.aabb_blocked_units(
+                            Self::f32_arg(args, 0),
+                            Self::f32_arg(args, 1),
+                            Self::f32_arg(args, 2),
+                            Self::f32_arg(args, 3),
+                        )
+                    })
+                    .unwrap_or(false),
+            ),
+            "grid_size" => match crate::grid_collision::load_for_project() {
+                Some(g) => {
+                    let (w, h) = g.world_size_units();
+                    Value::Str(format!("{w},{h}"))
+                }
+                None => Value::Str(String::new()),
+            },
             "log" | "print" => {
                 let msg = args
                     .iter()
@@ -1172,6 +1217,25 @@ impl Host for BecfHost<'_> {
                     Self::f32_arg(args, 0),
                     Self::f32_arg(args, 1),
                     Self::f32_arg(args, 2),
+                );
+                Value::Arr(std::rc::Rc::new(std::cell::RefCell::new(vec![
+                    Value::Num(p[0]),
+                    Value::Num(p[1]),
+                    Value::Num(p[2]),
+                ])))
+            }
+            // 屏幕→世界（`world_to_screen` 的反函数；2D 正交返回地平面点、
+            // 3D 透视按 depth 取射线；depth 省略 = 相机近平面）。
+            "screen_to_world" => {
+                // 第 3 个参数可选：缺省（None/非数字）→ 近平面。
+                let depth = args.get(2).and_then(|v| match v {
+                    Value::Num(n) => Some(*n as f32),
+                    _ => None,
+                });
+                let p = self.game.screen_to_world(
+                    Self::f32_arg(args, 0),
+                    Self::f32_arg(args, 1),
+                    depth,
                 );
                 Value::Arr(std::rc::Rc::new(std::cell::RefCell::new(vec![
                     Value::Num(p[0]),

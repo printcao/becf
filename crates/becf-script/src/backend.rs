@@ -154,7 +154,7 @@ pub struct BackendInfo {
 
 /// Lua 脚本中禁止调用的三维宿主函数（集中维护，引擎侧 `pub` 复用）。
 ///
-/// 新增三维 API 时必须同时登记到这里与 `多语言脚本后端约定`。
+/// 新增三维 API 时必须同时登记到这里与 `docs/port/B-多语言脚本后端.md`。
 pub const DIM3_HOST_FNS: &[&str] = &[
     "set_position3",
     "get_position3",
@@ -821,17 +821,25 @@ mod tests {
             assert!(info.caps.has(Capabilities::AI_DECIDE));
             assert!(info.caps.has(Capabilities::NET));
         }
-        // D 线第 12 轮（2026-12-09）：C# 已打通 csc 编译 + CLR 字符串事件调用，
-        // 但 C#→Rust 宿主反向调用（becf-script 为 rlib、无 cdylib 导出）尚未接通，
-        // 8 个宿主子系统位均未真正连通，故 caps=NONE、不宣称 3D。
-        // 待反向 P/Invoke（或独立导出 shim crate）落地、宿主函数可从 C# 调用后，
-        // 再把 cs 恢复进上面的 3D/AI/NET 目标矩阵。
+        // 2026-12-13：C# 反向宿主桥接通，两条通道：
+        //  (a) P/Invoke 快路径：`csharp/bridge.rs` + mainstream.dll 导出
+        //      `becf_cs_host_call`，SceneRuntime 的 EntityHost 函数可从 C# 事件调用；
+        //  (b) 文件信箱同步桥：`csharp/hostcall.rs` + C# `BecfHost.Call`，
+        //      单线程、每次 Dispatch 一个服务线程（Dispatch 返回前 join），
+        //      不依赖 cdylib 导出，becf-script 单测可直接驱动。
+        // 故 cs 恢复 3D 节点 API 与 UI 两个能力位；网络/配置/存档/AI 仍未接通。
+        // 成熟度仍为 Experimental：信箱仅标量/JSON 数组参数、白名单函数，
+        // 且 P/Invoke 快路径在未导出符号的进程里会明确返回错误而非崩溃。
         {
             let info = reg.for_extension("cs").unwrap().info();
             assert_eq!(info.maturity, Maturity::Experimental);
             assert!(info.executable);
-            assert!(!info.caps.supports_3d(), "C# 宿主反向桥未通，不应宣称 3d_node_api");
-            assert_eq!(info.caps, Capabilities::NONE);
+            assert!(info.caps.supports_3d(), "反向桥已通，应声明 3d_node_api");
+            assert!(info.caps.has(Capabilities::UI), "ui_* 宿主函数已可调用");
+            assert!(!info.caps.has(Capabilities::NET), "网络未接通，不许谎报");
+            assert!(!info.caps.has(Capabilities::SAVE), "存档未接通，不许谎报");
+            assert!(!info.caps.has(Capabilities::AI_DECIDE), "AI 决策未接通，不许谎报");
+            assert_eq!(info.dimension, Dimension::Dim3);
         }
         for ext in ["lua", "py"] {
             let info = reg.for_extension(ext).unwrap().info();

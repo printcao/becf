@@ -1,0 +1,4 @@
+[probe] dll=E:\becf\tools\pyflow_probe\pyflow.dll
+[probe] version=1.0.0 abi3.11-becf1
+[probe] vtable size=128 register=0
+[probe] 基线 sys.getrefcount(None)=4460

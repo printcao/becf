@@ -1,4 +1,4 @@
-//! 多 DLL 模块注册表（资产与产物格式 第 7 节）。
+//! 多 DLL 模块注册表（docs/port/00 第 7 节）。
 //!
 //! 清单 `config/modules.json`（随包到 `dist/config/modules.json`）声明：
 //! 逻辑名 / 文件名 / 加载 order / 导出前缀 / 依赖段 / 职责。

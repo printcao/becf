@@ -1,6 +1,6 @@
 //! JS→BECF 编译期转译器（离线工具链，运行期不嵌入任何 JS 引擎）。
 //!
-//! 设计口径（见 JS 转译说明）：
+//! 设计口径（见 docs/port/js2becf/JS转译与副流库-交付说明.md）：
 //! * 只支持纯逻辑子集：ESM import/export、const/let/var、函数/箭头、
 //!   if/while/for(C)/for..of、三元/逻辑/位运算/指数、数组/对象字面量、
 //!   解构、展开、模板串、默认参数、Map/Set/Object/JSON/Math/console 垫片。

@@ -298,6 +298,13 @@ pub struct VkStream {
     /// 帧内致命错误（device lost 等）：置位后不再向已死设备提交，等待应用回退。
     failed: bool,
     fatal: Option<String>,
+
+    /// 当前几何是否为正交投影（正交下 `clip.w` 恒为 1）。
+    /// 深度口径见自由函数 [`screen_depth`]，由 `GpuRaster::set_ortho_projection` 下发。
+    ortho: bool,
+    /// 深度测试开关（2D 正交视图 / 精灵画序段关闭）。VK 管线深度状态在创建时固化，
+    /// 关闭时主三角一律改走既有 `Pipe::MainNoDepth`（不写深度），不新建管线。
+    depth_test: bool,
 }
 
 impl VkStream {
@@ -534,6 +541,7 @@ impl VkStream {
             readback, read_ready: true,
             textures: HashMap::new(), white: 0, label: format!("gpu-vk({dev_name})"),
             frames: 0, tris: 0, failed: false, fatal: None,
+            ortho: false, depth_test: true,
         };
         // 1x1 白贴图：`tri_flat3`（无贴图三角形）与描边/加光层都用它。
         let white_rgba = vec![255u8, 255, 255, 255];
@@ -577,12 +585,14 @@ impl VkStream {
         }
         let w = self.width as f32;
         let h = self.height as f32;
+        let ortho = self.ortho;
         let to_screen = |p: [f32; 4]| -> [f32; 3] {
             let iw = 1.0 / p[3];
             [
                 (p[0] * iw * 0.5 + 0.5) * w,
                 (1.0 - (p[1] * iw * 0.5 + 0.5)) * h,
-                iw,
+                // 透视 1/w；正交 0.5-0.5*(z/w)，相机背后压 0（见 screen_depth）。
+                screen_depth(p, ortho),
             ]
         };
         let (sa, sb, sc) = (to_screen(a), to_screen(b), to_screen(c));
@@ -934,6 +944,25 @@ fn force_opaque(col: u32) -> u32 {
     }
 }
 
+/// 裁剪空间顶点 `[x,y,z,w]` 的屏幕深度（越大越近），与 GL 固定管线
+/// `gl_fixed` 各 `to_screen` 分支逐项一致：
+/// * 透视（`ortho=false`）：`1/w`；
+/// * 正交（`ortho=true`）：`0.5 - 0.5*(z/w)`（近→1、远→0）；
+///   `z/w > 1`（相机背后，正交不做近平面裁剪）统一压到最远 `0.0`，
+///   避免天空穹顶后半被当成“最近”而把后续几何整块判掉。
+fn screen_depth(p: [f32; 4], ortho: bool) -> f32 {
+    if ortho {
+        let ndc = if p[3].abs() > 1e-6 { p[2] / p[3] } else { 0.0 };
+        if ndc > 1.0 {
+            0.0
+        } else {
+            (0.5 - 0.5 * ndc).clamp(0.0, 1.0)
+        }
+    } else {
+        1.0 / p[3]
+    }
+}
+
 impl GpuRaster for VkStream {
     fn name(&self) -> &str {
         &self.label
@@ -941,6 +970,18 @@ impl GpuRaster for VkStream {
 
     fn kind(&self) -> &'static str {
         "vk"
+    }
+
+    /// 正交/透视切换：只影响 `push` 里的深度构造（见 [`screen_depth`]）。
+    fn set_ortho_projection(&mut self, on: bool) {
+        self.ortho = on;
+    }
+
+    /// 深度测试开关。VK 深度状态在管线创建时固化（无运行期 depth-test 动态状态），
+    /// 因此关闭时在各 `tri_*` 选管阶段改走既有 `Pipe::MainNoDepth`（不写深度）；
+    /// 不新建管线、不改 render pass/附件配置。
+    fn set_depth_test(&mut self, on: bool) {
+        self.depth_test = on;
     }
 
     fn fatal_error(&mut self) -> Option<String> {
@@ -968,8 +1009,10 @@ impl GpuRaster for VkStream {
 
     fn tri_flat3(&mut self, a: [f32; 4], b: [f32; 4], c: [f32; 4], c0: u32, c1: u32, c2: u32) {
         let w = self.white;
+        // 深度测试关闭（2D 正交/精灵段）时不写深度，画序即层级。
+        let pipe = if self.depth_test { Pipe::Main } else { Pipe::MainNoDepth };
         self.push(
-            Pipe::Main, w, a, b, c, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            pipe, w, a, b, c, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
             force_opaque(c0), force_opaque(c1), force_opaque(c2),
         );
     }
@@ -984,7 +1027,13 @@ impl GpuRaster for VkStream {
         let alpha = (tint >> 24) & 0xFF;
         let eff = if alpha == 0 { 255 } else { alpha };
         let col = (tint & 0x00FF_FFFF) | (eff << 24);
-        let pipe = if alpha == 255 { Pipe::Main } else { Pipe::MainNoDepth };
+        // 与 GL 一致：仅不透明且深度测试开启时写深度；alpha<255 混合段不写深度。
+        // depth_test=false（2D 精灵/正交）时一律走 MainNoDepth。
+        let pipe = if self.depth_test && alpha == 255 {
+            Pipe::Main
+        } else {
+            Pipe::MainNoDepth
+        };
         self.push(pipe, tex.id, a, b, c, ua, va, ub, vb, uc, vc, col, col, col);
     }
 
@@ -994,9 +1043,14 @@ impl GpuRaster for VkStream {
         }
         unsafe { self.ensure_texture(tex) };
         let (c0, c1, c2) = (force_opaque(c0), force_opaque(c1), force_opaque(c2));
+        // depth_test=false 时忽略调用方的 depth_write，统一走不写深度的既有管线。
+        let pipe = if self.depth_test && depth_write {
+            Pipe::Main
+        } else {
+            Pipe::MainNoDepth
+        };
         self.push(
-            if depth_write { Pipe::Main } else { Pipe::MainNoDepth },
-            tex.id, a, b, c, ua, va, ub, vb, uc, vc, c0, c1, c2,
+            pipe, tex.id, a, b, c, ua, va, ub, vb, uc, vc, c0, c1, c2,
         );
     }
 
@@ -1412,5 +1466,34 @@ mod tests {
     fn msaa_none_when_only_single_sample() {
         let one = vk::SampleCountFlags::TYPE_1;
         assert_eq!(choose_msaa_samples(one, one, 4), None);
+    }
+
+    #[test]
+    fn screen_depth_perspective_is_inv_w() {
+        // 透视口径：深度恒为 1/w（越大越近），与 GL 一致。
+        assert_eq!(screen_depth([0.0, 0.0, 0.0, 2.0], false), 0.5);
+        assert_eq!(screen_depth([0.0, 0.0, 0.0, 4.0], false), 0.25);
+        // 正交下 w=1 时透视旧口径会退化成常量 1，这里仅作对照：正交走 z 口径。
+        assert_eq!(screen_depth([0.0, 0.0, 0.3, 1.0], false), 1.0);
+    }
+
+    #[test]
+    fn screen_depth_ortho_monotonic_and_behind_camera_zero() {
+        // 正交：z/w 越大（越远）深度越小，近→远单调递减；近平面 z/w=-1 → 1。
+        let near = screen_depth([0.0, 0.0, -1.0, 1.0], true);
+        let mid = screen_depth([0.0, 0.0, 0.0, 1.0], true);
+        let far = screen_depth([0.0, 0.0, 0.5, 1.0], true);
+        assert!((near - 1.0).abs() < 1e-6, "near={near}");
+        assert!((mid - 0.5).abs() < 1e-6, "mid={mid}");
+        assert!((far - 0.25).abs() < 1e-6, "far={far}");
+        assert!(near > mid && mid > far, "正交深度必须随 z/w 单调递减");
+
+        // 相机背后 z/w > 1：统一压到最远 0.0（不能被当成最近）。
+        assert_eq!(screen_depth([0.0, 0.0, 1.0001, 1.0], true), 0.0);
+        assert_eq!(screen_depth([0.0, 0.0, 10.0, 1.0], true), 0.0);
+
+        // w 近零（异常输入）时按 z/w=0 处理，不产生 NaN/Inf。
+        let deg = screen_depth([0.0, 0.0, 0.0, 0.0], true);
+        assert!((deg - 0.5).abs() < 1e-6, "deg={deg}");
     }
 }

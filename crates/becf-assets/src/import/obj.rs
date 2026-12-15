@@ -40,12 +40,21 @@ pub fn load_obj_with_mtl(text: &str, mtl: Option<&str>) -> Result<Vec<CpuMesh>> 
     let mut meshes: Vec<CpuMesh> = Vec::new();
     let mut cur = CpuMesh::default();
     let mut corner_map: HashMap<(i32, i32, i32), u32> = HashMap::new();
+    // 与 cur.positions 对齐：该角点是否来自显式 `vn`（用于绕序校正，无法线不臆测）。
+    let mut corner_explicit: Vec<bool> = Vec::new();
     let mut current_name = String::new();
     let mut current_mat = String::new();
     let mut skipped_faces = 0usize;
 
-    let flush = |meshes: &mut Vec<CpuMesh>, cur: &mut CpuMesh, name: &str| {
+    let flush = |meshes: &mut Vec<CpuMesh>,
+                 cur: &mut CpuMesh,
+                 explicit: &[bool],
+                 name: &str| {
         if !cur.indices.is_empty() {
+            // 通用绕序校正：部分建模/导出器（如金币 primitive box）写出的面绕序与
+            // 声明法线相反，会让 CPU 背面剔除（Mesh::draw）误删近侧面、光照反向。
+            // 这里在导入层按角点法线把每个三角翻到与法线一致；无法线的模型保持原样。
+            orient_winding_to_normals(cur, explicit);
             cur.name = if name.is_empty() {
                 "obj".to_string()
             } else {
@@ -76,8 +85,9 @@ pub fn load_obj_with_mtl(text: &str, mtl: Option<&str>) -> Result<Vec<CpuMesh>> 
                 uvs.push(u);
             }
             "o" | "g" => {
-                flush(&mut meshes, &mut cur, &current_name);
+                flush(&mut meshes, &mut cur, &corner_explicit, &current_name);
                 corner_map.clear();
+                corner_explicit.clear();
                 current_name = it.collect::<Vec<_>>().join(" ");
                 cur.material = current_mat.clone();
             }
@@ -85,8 +95,9 @@ pub fn load_obj_with_mtl(text: &str, mtl: Option<&str>) -> Result<Vec<CpuMesh>> 
                 // Unity 语义：一个 OBJ 里的 `usemtl` 切换就是一次子网格切换，
                 // 每个材质单独出一个 CpuMesh（多材质模型 = 多子网格），
                 // 否则整块模型只会用最后一个材质。
-                flush(&mut meshes, &mut cur, &current_name);
+                flush(&mut meshes, &mut cur, &corner_explicit, &current_name);
                 corner_map.clear();
+                corner_explicit.clear();
                 current_mat = it.collect::<Vec<_>>().join(" ");
                 if !current_mat.is_empty() && !materials.contains_key(&current_mat) {
                     // 未在 MTL 声明也允许（可能是外部 MTL 未提供）。
@@ -128,6 +139,7 @@ pub fn load_obj_with_mtl(text: &str, mtl: Option<&str>) -> Result<Vec<CpuMesh>> 
                         cur.positions.push(p);
                         cur.normals.push(n);
                         cur.uvs.push(uv);
+                        corner_explicit.push(ni > 0);
                         corner_map.insert(key, new_idx);
                         new_idx
                     };
@@ -152,7 +164,7 @@ pub fn load_obj_with_mtl(text: &str, mtl: Option<&str>) -> Result<Vec<CpuMesh>> 
             }
         }
     }
-    flush(&mut meshes, &mut cur, &current_name);
+    flush(&mut meshes, &mut cur, &corner_explicit, &current_name);
 
     if meshes.is_empty() {
         return Err(AssetError::Unsupported(
@@ -164,6 +176,54 @@ pub fn load_obj_with_mtl(text: &str, mtl: Option<&str>) -> Result<Vec<CpuMesh>> 
         // 部分坏面被跳过是可接受的烘焙降级。
     }
     Ok(meshes)
+}
+
+/// 按角点声明法线校正三角形绕序（通用导入层修复）。
+///
+/// 部分 OBJ 导出器（如金币跑酷的 primitive box 生成器）写出的面绕序与 `vn`
+/// 相反：几何法线指向盒内。CPU 背面剔除（`Mesh::draw` 用 `(b-a)×(c-a)` 与
+/// 视线做点积）会把朝外的近侧面整面剔除，表现为立方体“缺面/能看穿”，同时
+/// 按几何法线做的光照也会偏暗。这里对每个三角：
+/// - 仅当三个角点都带显式法线（`explicit`）时才判断，无法线模型保持原绕序；
+/// - 几何法线与三角平均法线点积为负时，交换后两个索引（翻转绕序）。
+///
+/// 只改索引顺序，不动顶点/法线/UV/材质，因此 MFP1 体积、顶点数、材质分组不变。
+fn orient_winding_to_normals(m: &mut CpuMesh, explicit: &[bool]) {
+    let pos = &m.positions;
+    let nrm = &m.normals;
+    let idx = &mut m.indices;
+    let mut i = 0usize;
+    while i + 2 < idx.len() {
+        let (a, b, c) = (
+            idx[i] as usize,
+            idx[i + 1] as usize,
+            idx[i + 2] as usize,
+        );
+        let all_explicit = explicit.get(a) == Some(&true)
+            && explicit.get(b) == Some(&true)
+            && explicit.get(c) == Some(&true);
+        if all_explicit {
+            let pa = pos[a];
+            let pb = pos[b];
+            let pc = pos[c];
+            let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+            let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+            let geo = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            let avg = [
+                nrm[a][0] + nrm[b][0] + nrm[c][0],
+                nrm[a][1] + nrm[b][1] + nrm[c][1],
+                nrm[a][2] + nrm[b][2] + nrm[c][2],
+            ];
+            if geo[0] * avg[0] + geo[1] * avg[1] + geo[2] * avg[2] < 0.0 {
+                idx.swap(i + 1, i + 2);
+            }
+        }
+        i += 3;
+    }
 }
 
 fn parse_floats<const N: usize>(
@@ -224,6 +284,61 @@ f 1/1/1 2/2/1 3/3/1
         assert_eq!(m.indices, vec![0, 1, 2]);
         assert_eq!(m.uvs[1], [1.0, 0.0]);
         assert_eq!(m.normals[0], [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn inverted_winding_is_corrected_to_normals() {
+        // 与金币 block.obj 同一类问题：z=-1 面声明法线 -Z，但 f 顺序几何法线 +Z。
+        let obj = r#"
+v -1 0 -1
+v 1 0 -1
+v 1 1 -1
+v -1 1 -1
+vn 0 0 -1
+f 1//1 2//1 3//1
+f 1//1 3//1 4//1
+"#;
+        let m = &load_obj(obj).unwrap()[0];
+        assert_eq!(m.indices.len(), 6);
+        // 翻转后每个三角的几何法线应与声明法线一致（-Z）。
+        for tri in m.indices.chunks(3) {
+            let a = m.positions[tri[0] as usize];
+            let b = m.positions[tri[1] as usize];
+            let c = m.positions[tri[2] as usize];
+            let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let gz = e1[0] * e2[1] - e1[1] * e2[0];
+            assert!(gz < 0.0, "几何法线 z 应为负，实际 {gz}");
+        }
+        // 第一个三角由 (0,1,2) 翻成 (0,2,1)。
+        assert_eq!(&m.indices[..3], &[0, 2, 1]);
+    }
+
+    #[test]
+    fn correct_winding_is_unchanged() {
+        // 正向（几何法线 +Z 与声明一致）不应被改动。
+        let obj = r#"
+v 0 0 0
+v 1 0 0
+v 1 1 0
+vn 0 0 1
+f 1//1 2//1 3//1
+"#;
+        let m = &load_obj(obj).unwrap()[0];
+        assert_eq!(m.indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn no_normal_face_is_not_reoriented() {
+        // 没有 vn：无法判断朝向，保持原始索引（不臆测翻转）。
+        let obj = r#"
+v 0 0 0
+v 1 0 0
+v 0 1 0
+f 1 2 3
+"#;
+        let m = &load_obj(obj).unwrap()[0];
+        assert_eq!(m.indices, vec![0, 1, 2]);
     }
 
     #[test]

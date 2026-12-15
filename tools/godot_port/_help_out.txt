@@ -1,0 +1,16 @@
+关卡容器 .level（BECFLV01）：
+  becf.exe --build-level --project <P> --scene <相对 main_scene> --out <文件.level> [--include-test-only]
+  becf.exe --inspect-level <文件.level>
+  becf.exe --help
+打包：becf.exe --build --project <P> --out <dir> [--skip-build] [--profile release|full] [--csharp-mode il|native] [--becf-mode bytecode|native]
+【教程】（与编辑器「帮助 → 教程」同一份内容，编译期内嵌，不读 docs 目录）
+  2d-editor  2D 编辑器使用教程  —— GUI 口径：新建 2D 项目、导入精灵图三种路径、PNG 一键建 Sprite、图集与动画、相机、脚本、Play、打包
+  2d-engine  2D 引擎开发教程（无头 CLI）  —— 脚本化/CI 口径：无头建场景、建精灵、跑打包与离屏抓帧
+  2d-api     2D 组件与 API 参考  —— Sprite / SpriteAnimation / Collider2D / Rigidbody2D 等组件字段契约与脚本 API
+  script     四语言脚本示例（becf/lua/py/cs）  —— 同一份 Sprite 脚本的四种写法：事件名、宿主 API、落盘路径
+  3d-editor  3D 编辑器：Game 视图与退出语义  —— Scene/Game 两个标签的语义表、render_gate 字段、Play/Esc/Stop 口径
+  pack       打包与发布  —— pack-project.ps1 / becf.exe --build 的参数、产物结构、冒烟与最小暴露策略
+  errors     常见错误对照表  —— 编译错/运行错/贴图缺失/脚本 file_missing 的红字含义与处理
+  becf.exe --guide <id>              整篇打印到终端
+  becf.exe --guide list             只列教程清单
+  becf.exe --guide <id> --out <文件>  写成 UTF-8 文件（无 BOM）

@@ -47,12 +47,38 @@ pub struct Input {
     pressed: HashSet<Key>,
     released: HashSet<Key>,
     pub mouse: Vec2,
+    /// 帧内累计鼠标位移（逻辑像素，x 向右、y 向下）。
+    ///
+    /// 来源优先级：本帧若收到过**原始位移**（`DeviceEvent::MouseMotion`，见
+    /// [`Input::raw_motion`]），以原始位移为准；否则退回绝对坐标差
+    /// （[`Input::cursor_motion`]），后者在窗口抓取/回中时会跳变，故抓取态
+    /// 下过滤大跳（[`suppress_warp`]）。脚本经 `mouse_delta/mouse_dx/mouse_dy`
+    /// 读到的就是这里的值。
     pub mouse_delta: Vec2,
+    /// 本帧原始位移累计（未除以 DPI 前的值由调用方换算后再传入）。
+    pub raw_delta: Vec2,
+    /// 本帧是否已收到原始位移；一旦收到，绝对坐标差不再计入 `mouse_delta`。
+    pub raw_seen: bool,
     pub mouse_down: [bool; 3],
     pub mouse_pressed: [bool; 3],
     pub wheel: f32,
     /// 一帧内的文本输入（脚本编辑器用）
     pub text: String,
+}
+
+/// 抓取态"回中大跳"抑制：单次绝对坐标位移超过窗口短边 1/4 时判为
+/// `SetCursorPos` 回中/切屏产生的伪位移，丢弃（返回零）。
+///
+/// 未抓取时不做过滤（窗口未锁定时大幅移动是用户真实操作）。
+pub fn suppress_warp(delta: Vec2, window: (f32, f32), grabbed: bool) -> Vec2 {
+    if !grabbed {
+        return delta;
+    }
+    let short = window.0.min(window.1).max(1.0);
+    if delta.x.abs() > short * 0.25 || delta.y.abs() > short * 0.25 {
+        return Vec2::ZERO;
+    }
+    delta
 }
 
 impl Input {
@@ -65,8 +91,34 @@ impl Input {
         self.released.clear();
         self.mouse_pressed = [false; 3];
         self.mouse_delta = Vec2::ZERO;
+        self.raw_delta = Vec2::ZERO;
+        self.raw_seen = false;
         self.wheel = 0.0;
         self.text.clear();
+    }
+
+    /// 原始位移（`DeviceEvent::MouseMotion`，调用方已除以 DPI 缩放）。
+    ///
+    /// 本帧首次收到时先清掉此前由绝对坐标差累计的值——那部分可能是窗口
+    /// 抓取回中造成的伪位移；此后本帧只认原始位移。
+    pub fn raw_motion(&mut self, dx: f32, dy: f32) {
+        if !self.raw_seen {
+            self.mouse_delta = Vec2::ZERO;
+            self.raw_seen = true;
+        }
+        self.raw_delta = self.raw_delta + Vec2::new(dx, dy);
+        self.mouse_delta = self.raw_delta;
+    }
+
+    /// 绝对坐标差（`CursorMoved`）。`window` 为逻辑窗口尺寸，`grabbed` 为
+    /// 当前是否抓取光标；抓取态下过滤回中大跳。
+    ///
+    /// 本帧已收到原始位移时忽略——避免同一段移动被计两次。
+    pub fn cursor_motion(&mut self, delta: Vec2, window: (f32, f32), grabbed: bool) {
+        if self.raw_seen {
+            return;
+        }
+        self.mouse_delta = self.mouse_delta + suppress_warp(delta, window, grabbed);
     }
 
     pub fn press(&mut self, k: Key) {
@@ -126,5 +178,62 @@ impl Input {
         self.released.clear();
         self.mouse_down = [false; 3];
         self.mouse_pressed = [false; 3];
+        // 抓取切换/失焦时一并清位移，避免把切换瞬间的跳变带进下一帧。
+        self.mouse_delta = Vec2::ZERO;
+        self.raw_delta = Vec2::ZERO;
+        self.raw_seen = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_motion_overrides_cursor_delta_in_same_frame() {
+        let mut input = Input::new();
+        input.begin_frame();
+        // 先来一次绝对坐标差（可能是回中跳变）。
+        input.cursor_motion(Vec2::new(300.0, -40.0), (1280.0, 760.0), true);
+        // 再来原始位移：整帧只认原始值。
+        input.raw_motion(4.0, -2.0);
+        input.raw_motion(1.0, 1.0);
+        assert_eq!(input.mouse_delta, Vec2::new(5.0, -1.0));
+        // 原始位移之后的绝对坐标差不再叠加。
+        input.cursor_motion(Vec2::new(10.0, 10.0), (1280.0, 760.0), true);
+        assert_eq!(input.mouse_delta, Vec2::new(5.0, -1.0));
+    }
+
+    #[test]
+    fn warp_jump_is_dropped_only_while_grabbed() {
+        let win = (1280.0, 760.0);
+        // 640px 远超窗口短边 1/4（190），判为回中伪位移。
+        assert_eq!(
+            suppress_warp(Vec2::new(640.0, 0.0), win, true),
+            Vec2::ZERO
+        );
+        // 正常小幅位移保留。
+        assert_eq!(
+            suppress_warp(Vec2::new(7.0, -3.0), win, true),
+            Vec2::new(7.0, -3.0)
+        );
+        // 未抓取时不过滤。
+        assert_eq!(
+            suppress_warp(Vec2::new(640.0, 0.0), win, false),
+            Vec2::new(640.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn cursor_only_path_accumulates_and_clears() {
+        let mut input = Input::new();
+        input.begin_frame();
+        let win = (1280.0, 760.0);
+        input.cursor_motion(Vec2::new(3.0, 4.0), win, true);
+        input.cursor_motion(Vec2::new(-1.0, 2.0), win, true);
+        assert_eq!(input.mouse_delta, Vec2::new(2.0, 6.0));
+        input.begin_frame();
+        assert_eq!(input.mouse_delta, Vec2::ZERO);
+        assert!(!input.raw_seen);
     }
 }

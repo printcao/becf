@@ -1,7 +1,7 @@
 //! rfcompare —— 同一场景分别用 Rust 基准光栅与 C++ renderflow 后端渲染，
 //! 比较逐像素差异与耗时，并输出两份 BMP + 一份 Markdown 数据表。
 //!
-//! 用法：`cargo run --release -p renderflow --bin rfcompare -- refs/render`
+//! 用法：`cargo run --release -p renderflow --bin rfcompare -- docs/验收/render`
 //!
 //! 场景为固定种子的 LCG 程序化三角形（不依赖外部资产），保证两端输入一致。
 //! 阈值：差异像素占比 ≤ 0.5% 且最大通道差 ≤ 2 视为一致（允许半像素级差异）。
@@ -217,7 +217,7 @@ fn main() {
     let out_dir = std::env::args()
         .nth(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("refs/render"));
+        .unwrap_or_else(|| PathBuf::from("docs/验收/render"));
     std::fs::create_dir_all(&out_dir).expect("mkdir");
 
     let tris = scene();

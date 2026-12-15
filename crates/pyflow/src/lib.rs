@@ -5,6 +5,7 @@
 //! 调用方必须用 `LocalFree` 释放该字符串；不要把它当作 Python 对象指针。
 
 use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CStr, CString, OsStr};
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,11 +53,17 @@ extern "C" {
     fn PyConfig_InitIsolatedConfig(config: *mut PyConfig);
     fn Py_InitializeFromConfig(config: *const PyConfig) -> PyStatus;
     fn PyConfig_Clear(config: *mut PyConfig);
+    #[cfg(windows)]
     fn Py_DecodeLocale(s: *const u16, errors: *mut *mut c_void) -> *mut u16;
+    #[cfg(not(windows))]
+    fn Py_DecodeLocale(s: *const c_char, size: *mut usize) -> *mut c_void;
     fn PyMem_RawFree(ptr: *mut c_void);
     fn PyThreadState_Get() -> *mut c_void;
     fn PyThreadState_SetAsyncExc(id: c_ulong, exc: *mut PyObject) -> c_int;
+    #[cfg(windows)]
     fn GetCurrentThreadId() -> u32;
+    #[cfg(not(windows))]
+    fn pthread_self() -> c_ulong;
 
     fn PyDict_New() -> *mut PyObject;
     fn PyDict_GetItemString(dict: *mut PyObject, key: *const c_char) -> *mut PyObject;
@@ -116,13 +123,43 @@ extern "C" {
     fn PyErr_Clear();
     fn PyLong_AsLong(obj: *mut PyObject) -> c_long;
 
+    #[cfg(windows)]
     fn LocalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+    #[cfg(windows)]
     fn LocalFree(ptr: *mut c_void) -> *mut c_void;
 }
 
-// CPython 全局变量。链接器从 pythoncore_static.lib 解析。
+#[cfg(not(windows))]
+#[allow(non_snake_case)]
+pub(crate) unsafe fn LocalAlloc(_flags: u32, bytes: usize) -> *mut c_void {
+    // Android/Linux 无 Win32 LocalAlloc；out_err 缓冲走 libc malloc。
+    // JNI 宿主必须用 free() 释放，不能调用 Windows 的 LocalFree。
+    extern "C" {
+        fn malloc(size: usize) -> *mut c_void;
+    }
+    malloc(bytes)
+}
+
+#[cfg(not(windows))]
+#[allow(non_snake_case)]
+pub(crate) unsafe fn LocalFree(ptr: *mut c_void) -> *mut c_void {
+    extern "C" {
+        fn free(ptr: *mut c_void);
+    }
+    if !ptr.is_null() {
+        free(ptr);
+    }
+    ptr::null_mut()
+}
+
+// CPython 全局变量。Windows 链接器从 pythoncore_static.lib 解析；
+// Android 由 libpython3.11.so 提供 pyflow_install_frozen_modules（空冻结表）。
+#[cfg(windows)]
 extern "C" {
     static mut Py_NoSiteFlag: c_int;
+}
+
+extern "C" {
     fn pyflow_install_frozen_modules();
 }
 
@@ -172,12 +209,24 @@ fn init_python() -> Result<(), String> {
             // isolated 不自动等价于 site_import=0；显式关闭，避免寻找外部 site.py。
             pyflow_config_set_site_import(config_ptr, 0);
 
-            let program = Py_DecodeLocale(c"pyflow.dll".as_ptr() as *const u16, ptr::null_mut());
+            #[cfg(windows)]
+            let program = Py_DecodeLocale(
+                c"pyflow.dll".as_ptr() as *const u16,
+                ptr::null_mut(),
+            );
+            #[cfg(not(windows))]
+            let program = Py_DecodeLocale(c"pyflow.so".as_ptr(), ptr::null_mut());
             if !program.is_null() {
                 // PyConfig.program_name 是 wchar_t*；偏移由 CPython 头文件固定。
                 // 直接通过配置结构体的已知字段访问风险高，因此使用 C 辅助函数设置。
                 pyflow_config_set_program_name(config_ptr, program);
             }
+
+            // Android：isolated 配置默认忽略 PYTHONHOME/PYTHONPATH；
+            // 在初始化前由 C 辅助函数把宿主 setenv 的值写入 config。
+            // 仅编译验证，未在设备上验证。
+            #[cfg(not(windows))]
+            pyflow_config_apply_android_env(config_ptr);
 
             let status = Py_InitializeFromConfig(config_ptr);
             // PyConfig_Clear 会释放 program_name，不能在此之后再 PyMem_RawFree。
@@ -211,6 +260,24 @@ fn init_python() -> Result<(), String> {
             Py_DecRef(name);
             MAIN_GLOBALS = globals;
 
+            // 兼容旧动态 Python 后端的全局 `log(...)`：脚本（如管道小鸟
+            // player.py）直接调用 log，而不是 becf.log。把模块函数注入持久
+            // globals；失败不阻断初始化，脚本仍可用 becf.log。
+            let prelude = c"from becf import log\n";
+            let pre = PyRun_StringFlags(
+                prelude.as_ptr(),
+                257, // Py_file_input
+                globals,
+                globals,
+                ptr::null_mut(),
+            );
+            if !pre.is_null() {
+                Py_DecRef(pre);
+            } else {
+                // 清掉可能的 ImportError，避免污染后续首个脚本。
+                PyErr_Clear();
+            }
+
             // 主线程释放 GIL；后续每次调用由 GilGuard 重新获取。
             MAIN_THREAD_STATE = PyEval_SaveThread();
         }
@@ -219,9 +286,17 @@ fn init_python() -> Result<(), String> {
     result.clone()
 }
 
+#[cfg(windows)]
 extern "C" {
     fn pyflow_config_set_program_name(config: *mut PyConfig, name: *mut u16);
     fn pyflow_config_set_site_import(config: *mut PyConfig, enabled: c_int);
+}
+
+#[cfg(not(windows))]
+extern "C" {
+    fn pyflow_config_set_program_name(config: *mut PyConfig, name: *mut c_void);
+    fn pyflow_config_set_site_import(config: *mut PyConfig, enabled: c_int);
+    fn pyflow_config_apply_android_env(config: *mut PyConfig);
 }
 
 fn set_out(out: *mut *mut c_char, text: &str) {
@@ -281,10 +356,11 @@ unsafe fn format_traceback(
         Py_IncRef(tb);
     }
     let tb_arg = if tb.is_null() { ptr::null_mut() } else { tb };
-    if PyTuple_SetItem(args, 0, typ) != 0
-        || PyTuple_SetItem(args, 1, value) != 0
-        || PyTuple_SetItem(args, 2, tb_arg) != 0
-    {
+    // 三个槽位都要尝试写入（不要短路），否则后面的 IncRef 会漏引用。
+    let rc0 = PyTuple_SetItem(args, 0, typ);
+    let rc1 = PyTuple_SetItem(args, 1, value);
+    let rc2 = PyTuple_SetItem(args, 2, tb_arg);
+    if rc0 != 0 || rc1 != 0 || rc2 != 0 {
         PyErr_Clear();
         Py_DecRef(args);
         Py_DecRef(format_exc);
@@ -521,8 +597,13 @@ fn json_dumps(obj: *mut PyObject) -> Result<String, String> {
             Py_DecRef(json);
             return Err(py_error());
         }
-        // PyTuple_SetItem 会窃取 obj 的引用。
+        // PyTuple_SetItem 会窃取 obj 的引用；这里先补一次，让引用仍归调用方所有。
+        // 旧实现在这里直接窃取，调用方随后照常 Py_DecRef(value)，等于每次序列化
+        // 多扣一次返回值引用：返回 None 时把 Py_None 计数逐次扣到 0，触发
+        // `Fatal Python error: none_dealloc`（Play 长跑约 500 帧炸）。
+        Py_IncRef(obj);
         if PyTuple_SetItem(args, 0, obj) != 0 {
+            Py_DecRef(obj);
             Py_DecRef(args);
             Py_DecRef(dumps);
             Py_DecRef(json);
@@ -619,8 +700,21 @@ fn run_wrapped_return(
         if value.is_null() {
             return Err(py_error());
         }
-        json_dumps(value)
+        // json_dumps 不再窃取引用，调用方必须自己释放。
+        let json = json_dumps(value);
+        Py_DecRef(value);
+        json
     }
+}
+
+#[cfg(windows)]
+unsafe fn current_thread_ident() -> c_ulong {
+    GetCurrentThreadId() as c_ulong
+}
+
+#[cfg(not(windows))]
+unsafe fn current_thread_ident() -> c_ulong {
+    pthread_self()
 }
 
 fn spawn_timeout_watchdog() -> Option<Arc<AtomicBool>> {
@@ -633,7 +727,7 @@ fn spawn_timeout_watchdog() -> Option<Arc<AtomicBool>> {
     }
     let done = Arc::new(AtomicBool::new(false));
     let done_thread = done.clone();
-    let thread_id = unsafe { GetCurrentThreadId() };
+    let thread_id = unsafe { current_thread_ident() };
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(ms));
         if !done_thread.load(Ordering::Acquire) {

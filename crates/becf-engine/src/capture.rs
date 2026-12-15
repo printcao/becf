@@ -18,6 +18,49 @@ use becf_core::render_report::{
     SceneDump, ScriptDump, DEFAULT_OVERLAP_TOP_N, REPORT_SCHEMA,
 };
 
+/// 无头抓帧相机覆盖环境变量：`eye xyz,target xyz`（顺序与 `--capture-cam` 相同）。
+/// CLI 显式传参优先于该环境变量；二者都没有时才回退到编辑器当前相机。
+pub const CAPTURE_CAMERA_ENV: &str = "BECF_CAPTURE_CAMERA";
+
+/// 抓帧视图选择：`--capture-view scene|game|both`（env 别名 `BECF_EDITOR_DUMP_VIEW`）。
+///
+/// `scene` = 编辑态相机看到的中心视口（Scene 标签），`game` = Play 视图（Game 标签，会跑
+/// `Game::update`），`both` = 同一进程内先抓 scene 再切 Game 标签跑几帧抓 game，产出两份。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureView {
+    #[default]
+    Scene,
+    Game,
+    Both,
+}
+
+impl CaptureView {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "scene" | "editor" => Some(CaptureView::Scene),
+            "game" | "play" => Some(CaptureView::Game),
+            "both" | "all" => Some(CaptureView::Both),
+            _ => None,
+        }
+    }
+
+    /// 本次要抓的视图序列（`both` 展开成 scene → game）。
+    pub fn queue(self) -> Vec<CaptureView> {
+        match self {
+            CaptureView::Both => vec![CaptureView::Scene, CaptureView::Game],
+            v => vec![v],
+        }
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            CaptureView::Scene => "scene",
+            CaptureView::Game => "game",
+            CaptureView::Both => "both",
+        }
+    }
+}
+
 /// 抓帧与诊断 dump 的启动配置。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CaptureConfig {
@@ -33,6 +76,8 @@ pub struct CaptureConfig {
     pub dump_scripts: Option<PathBuf>,
     pub log_file: Option<PathBuf>,
     pub overlap_top_n: usize,
+    /// 抓哪个视图（`--capture-view`，env 别名 `BECF_EDITOR_DUMP_VIEW`）。默认 `scene`。
+    pub view: CaptureView,
 }
 
 impl CaptureConfig {
@@ -79,6 +124,12 @@ impl CaptureConfig {
                 "--dump-scene" => {
                     cfg.dump_scene = Some(PathBuf::from(next_value(inline_value)?));
                 }
+                "--capture-view" => {
+                    let v = next_value(inline_value)?;
+                    cfg.view = CaptureView::parse(&v).ok_or_else(|| {
+                        format!("--capture-view 只接受 scene|game|both，收到 {v:?}")
+                    })?;
+                }
                 "--dump-scripts" => {
                     cfg.dump_scripts = Some(PathBuf::from(next_value(inline_value)?));
                 }
@@ -98,8 +149,28 @@ impl CaptureConfig {
             }
         }
 
+        // CLI 未显式给相机时，回退到环境变量 BECF_CAPTURE_CAMERA（同口径 6 个浮点）。
+        // CLI 优先；env 非法直接报错，避免静默写出 null 相机。
+        cfg.camera = merge_camera_env(
+            cfg.camera,
+            std::env::var(CAPTURE_CAMERA_ENV).ok().as_deref(),
+        )?;
+
         if cfg.enabled && cfg.png.is_none() {
             return Err("--capture 已启用但缺少 PNG 路径".into());
+        }
+        // 编辑器 dump 环境变量别名：`BECF_EDITOR_DUMP_VIEW=scene|game|both`。
+        // 优先级低于 CLI（`--capture-view` 显式给了就用 CLI 的）。
+        if cfg.view == CaptureView::Scene {
+            if let Ok(spec) = std::env::var("BECF_EDITOR_DUMP_VIEW") {
+                if !spec.trim().is_empty() {
+                    cfg.view = CaptureView::parse(&spec).ok_or_else(|| {
+                        format!(
+                            "BECF_EDITOR_DUMP_VIEW 只接受 scene|game|both，收到 {spec:?}"
+                        )
+                    })?;
+                }
+            }
         }
         Ok(cfg)
     }
@@ -246,21 +317,46 @@ pub fn parse_res(s: &str) -> Result<(u32, u32), String> {
 }
 
 fn parse_camera(s: &str) -> Result<[f32; 6], String> {
+    parse_camera_named("--capture-cam", s)
+}
+
+/// 解析 6 个逗号分隔浮点（eye xyz + target xyz）。`source` 仅用于错误信息，
+/// 让 CLI 与环境变量两条来源都能报出自己的名字。
+fn parse_camera_named(source: &str, s: &str) -> Result<[f32; 6], String> {
     let parts: Vec<&str> = s.split(',').map(str::trim).collect();
     if parts.len() != 6 {
-        return Err(format!("--capture-cam 需要 6 个逗号分隔浮点，实际 {} 段", parts.len()));
+        return Err(format!("{source} 需要 6 个逗号分隔浮点，实际 {} 段", parts.len()));
     }
     let mut out = [0.0f32; 6];
     for (i, p) in parts.iter().enumerate() {
         let v = p
             .parse::<f32>()
-            .map_err(|e| format!("--capture-cam 第 {} 个值 {p:?} 不是浮点: {e}", i + 1))?;
+            .map_err(|e| format!("{source} 第 {} 个值 {p:?} 不是浮点: {e}", i + 1))?;
         if !v.is_finite() {
-            return Err(format!("--capture-cam 第 {} 个值必须有限", i + 1));
+            return Err(format!("{source} 第 {} 个值必须有限", i + 1));
         }
         out[i] = v;
     }
     Ok(out)
+}
+
+/// CLI/env 相机合并：CLI 显式值优先；否则解析 `BECF_CAPTURE_CAMERA`。
+///
+/// `env_value` 由调用方从进程环境读取，抽成纯函数便于单测（避免并行测试
+/// 直接改全局环境变量产生竞争）。
+pub fn merge_camera_env(
+    cli: Option<[f32; 6]>,
+    env_value: Option<&str>,
+) -> Result<Option<[f32; 6]>, String> {
+    if cli.is_some() {
+        return Ok(cli);
+    }
+    match env_value {
+        Some(raw) if !raw.trim().is_empty() => {
+            Ok(Some(parse_camera_named(CAPTURE_CAMERA_ENV, raw)?))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// engine 侧实现的诊断数据源。engine 不直接依赖 engine。
@@ -361,6 +457,11 @@ impl CaptureSession {
         &self.cfg
     }
 
+    /// 重新武装：`--capture-view both` 抓完 scene 后，切到 Game 视图再跑几帧再抓一次。
+    pub fn rearm(&mut self) {
+        self.fired = false;
+    }
+
     /// 帧首、clear 之后调用：仅在目标抓帧开启 NodeWriteTrace。
     ///
     /// 非目标帧不调用 `begin_node_trace`，因此默认路径没有 trace 分配/热路径写入。
@@ -380,19 +481,48 @@ impl CaptureSession {
     }
 
     /// 写出 PNG + JSON。`source` 为游戏侧 provider；未实现时仍落 PNG 和诚实的缺口报告。
+    ///
+    /// `editor_camera` 是编辑器当前相机（`Editor::editor_camera_descriptor()` 转成
+    /// `[eye xyz, target xyz]`）；仅当 CLI/env 未显式给相机时才作为回退写入报告。
+    /// 纯 CLI 无编辑器上下文时传 `None`，行为与旧版一致（JSON `camera` 为 `null`）。
     pub fn write_capture(
         &self,
         fb: &mut Framebuffer,
         source: Option<&mut dyn CaptureSource>,
         backend: &str,
+        editor_camera: Option<[f32; 6]>,
+    ) -> Result<CaptureArtifacts, String> {
+        self.write_capture_tagged(fb, source, backend, editor_camera, "", "")
+    }
+
+    /// 带视图标签的抓帧：`tag` 为空表示沿用旧命名；`dimension` 写进 JSON（`2d`/`3d`）。
+    ///
+    /// 另外做非黑断言：帧内与**众数颜色**不同的像素占比必须 > `MIN_INK_RATIO`，
+    /// 否则说明这一帧基本是空帧（抓起错视图/世界没画），直接报错而不是写一张“成功”的黑图。
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_capture_tagged(
+        &self,
+        fb: &mut Framebuffer,
+        source: Option<&mut dyn CaptureSource>,
+        backend: &str,
+        editor_camera: Option<[f32; 6]>,
+        tag: &str,
+        dimension: &str,
     ) -> Result<CaptureArtifacts, String> {
         let frame = self.frame;
+        // 优先级：CLI/env 显式相机 > 编辑器当前相机 > None。
+        let camera = self.cfg.camera.or(editor_camera);
         let (png_path, json_path) = numbered_outputs(
             self.cfg.png.as_deref().ok_or("缺少 PNG 路径")?,
             self.cfg.json.as_deref(),
             backend,
             frame,
         )?;
+        let (png_path, json_path) = if tag.is_empty() {
+            (png_path, json_path)
+        } else {
+            (tag_path(&png_path, tag), tag_path(&json_path, tag))
+        };
 
         // 帧末取出 C 线合并后的写入追踪；必须在 GPU/外部回读之后、写 PNG 之前。
         let trace = fb.take_node_trace();
@@ -403,7 +533,7 @@ impl CaptureSession {
                     frame,
                     fb,
                     backend,
-                    self.cfg.camera,
+                    camera,
                     trace.as_ref(),
                     self.cfg.overlap_top_n,
                 )
@@ -411,7 +541,7 @@ impl CaptureSession {
                     let mut r = becf_core::render_report::RenderReport::new(
                         frame, backend, fb.width, fb.height,
                     );
-                    r.camera = self.cfg.camera;
+                    r.camera = camera;
                     r.overlap_top_n = self.cfg.overlap_top_n;
                     r.add_limitation(
                         "CaptureSource::capture_report 未实现；未取得逐节点像素/深度/重叠数据。",
@@ -422,7 +552,7 @@ impl CaptureSession {
             let mut r = becf_core::render_report::RenderReport::new(
                 frame, backend, fb.width, fb.height,
             );
-            r.camera = self.cfg.camera;
+            r.camera = camera;
             r.overlap_top_n = self.cfg.overlap_top_n;
             r.add_limitation(
                 "Game::capture_source 未接线；未取得逐节点像素/深度/重叠数据。",
@@ -463,7 +593,9 @@ impl CaptureSession {
         report.backend = backend.to_string();
         report.width = fb.width;
         report.height = fb.height;
-        report.camera = self.cfg.camera;
+        // 统一以解析后的相机为准（CLI/env 优先，其次编辑器相机）；
+        // 即使 CaptureSource 自己填了 camera，也在此被同一口径覆盖，避免 null 回退。
+        report.camera = camera;
         report.overlap_top_n = self.cfg.overlap_top_n;
         report.scene_dump_path = self.cfg.dump_scene.as_ref().map(|p| p.display().to_string());
         report.script_dump_path = self.cfg.dump_scripts.as_ref().map(|p| p.display().to_string());
@@ -487,9 +619,31 @@ impl CaptureSession {
             }
         }
 
+        report.view = if tag.is_empty() { None } else { Some(tag.to_string()) };
+        report.dimension = if dimension.is_empty() {
+            None
+        } else {
+            Some(dimension.to_string())
+        };
+        let ink = ink_ratio(&fb.pixels);
+        report.ink_ratio = Some(ink);
+
         write_png(&png_path, fb.width, fb.height, &fb.pixels)?;
         fs::write(&json_path, report.to_json_pretty())
             .map_err(|e| format!("写 JSON {} 失败: {e}", json_path.display()))?;
+
+        // 非黑断言：抓起错视图/世界没画时，报告里留痕且直接报错，不写“成功的空帧”。
+        // 只对**视图抓帧**（带 tag）生效：旧 `--capture` 的既有用例会喂 8×4 全黑
+        // framebuffer 检查相机/JSON 口径，那条路径的语义不能被这条断言改掉。
+        if !tag.is_empty() && ink < MIN_INK_RATIO {
+            return Err(format!(
+                "非黑断言失败：view={tag:?} 与帧内众数颜色不同的像素只有 {:.3}%（阈值 {:.1}%），\
+                 基本是空帧；PNG 已写在 {}",
+                ink * 100.0,
+                MIN_INK_RATIO * 100.0,
+                png_path.display()
+            ));
+        }
 
         Ok(CaptureArtifacts {
             png: png_path,
@@ -560,6 +714,37 @@ fn write_json(path: &Path, content: &str) -> Result<(), String> {
         }
     }
     fs::write(path, content).map_err(|e| format!("写 {} 失败: {e}", path.display()))
+}
+
+/// 非黑断言阈值：与帧内众数颜色不同的像素占比低于此值即判为空帧。
+pub const MIN_INK_RATIO: f32 = 0.005;
+
+/// 给输出路径插视图标签：`cap_gl_f0030.png` → `cap_gl_f0030-scene.png`。
+pub fn tag_path(p: &Path, tag: &str) -> PathBuf {
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("cap");
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let name = if ext.is_empty() {
+        format!("{stem}-{tag}")
+    } else {
+        format!("{stem}-{tag}.{ext}")
+    };
+    p.with_file_name(name)
+}
+
+/// 非黑断言用的墨量：与帧内众数颜色不同的像素占比。
+///
+/// 用众数而不是固定背景色，是因为 2D/3D 两条链路的底色不同（2D 视口底是面板色，
+/// 3D 是天空盒），抓帧不该内置某个具体底色。
+pub fn ink_ratio(pixels: &[u32]) -> f32 {
+    if pixels.is_empty() {
+        return 1.0;
+    }
+    let mut counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    for p in pixels {
+        *counts.entry(*p & 0x00FF_FFFF).or_insert(0) += 1;
+    }
+    let mode = counts.values().copied().max().unwrap_or(0) as f32;
+    1.0 - mode / pixels.len() as f32
 }
 
 /// 生成带 backend 与帧号的 PNG/JSON 路径。
@@ -882,5 +1067,130 @@ mod tests {
         assert!(RenderCli::from_args(["--aa=bogus".to_string()]).is_err());
         assert!(RenderCli::from_args(["--res=1080p".to_string()]).is_err());
         assert_eq!(parse_res("2560X1080").unwrap(), (2560, 1080));
+    }
+
+    // ---- B 线：CLI/env 相机优先级 + 编辑器相机回退 ----
+
+    #[test]
+    fn merge_camera_env_prefers_cli_then_env() {
+        // CLI 显式值优先，即使 env 也给了。
+        let cli = Some([7.0, 7.0, 7.0, 1.0, 1.0, 1.0]);
+        assert_eq!(
+            merge_camera_env(cli, Some("1,2,3,4,5,6")).unwrap(),
+            cli
+        );
+        // CLI 缺省时解析 env（顺序 eye xyz + target xyz）。
+        assert_eq!(
+            merge_camera_env(None, Some("1,2,3,4,5,6")).unwrap(),
+            Some([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+        );
+        // 空串/未设置 env 视为未提供。
+        assert_eq!(merge_camera_env(None, Some("   ")).unwrap(), None);
+        assert_eq!(merge_camera_env(None, None).unwrap(), None);
+        // 非法 env 必须报错（不能静默写成 null）。
+        assert!(merge_camera_env(None, Some("1,2")).is_err());
+        assert!(merge_camera_env(None, Some("1,2,3,4,5,nan")).is_err());
+    }
+
+    /// 每个用例独立临时目录，避免并行测试互相覆盖文件名。
+    /// 固定落在 target 目录（E 盘），不写系统临时盘。
+    fn temp_capture_paths(tag: &str) -> (PathBuf, PathBuf) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let target = std::env::var("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target")));
+        let dir = target.join("capture-cam-test").join(format!(
+            "{pid}-{tag}-{n}",
+            pid = std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        (dir.join("cap.png"), dir.join("cap.json"))
+    }
+
+    fn read_report_camera(json_path: &Path) -> becf_json::Json {
+        let text = std::fs::read_to_string(json_path).unwrap();
+        let report = becf_json::parse(&text).expect("报告 JSON 必须合法");
+        report.get("camera").cloned().unwrap_or(becf_json::Json::Null)
+    }
+
+    #[test]
+    fn editor_camera_is_written_when_cli_env_absent() {
+        let (png, json) = temp_capture_paths("editor");
+        let cfg = CaptureConfig {
+            enabled: true,
+            png: Some(png),
+            json: Some(json),
+            after: 1,
+            camera: None,
+            ..Default::default()
+        };
+        let mut session = CaptureSession::new(cfg);
+        let mut fb = Framebuffer::new(8, 4);
+        // 2D 视图：eye 在 +Z 侧、target 原点（与 editor_2d_camera 同口径）。
+        let editor_cam = [0.0, 0.0, 10.0, 0.0, 0.0, 0.0];
+        let art = session
+            .write_capture(&mut fb, None, "rust", Some(editor_cam))
+            .unwrap();
+
+        let cam = read_report_camera(&art.json);
+        let arr = cam.as_arr().expect("camera 必须是 6 元素数组");
+        let nums: Vec<f64> = arr.iter().map(|v| v.as_f64().unwrap()).collect();
+        assert_eq!(nums, vec![0.0, 0.0, 10.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn explicit_camera_beats_editor_fallback() {
+        let (png, json) = temp_capture_paths("priority");
+        let cli_cam = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let cfg = CaptureConfig {
+            enabled: true,
+            png: Some(png),
+            json: Some(json),
+            after: 1,
+            camera: Some(cli_cam),
+            ..Default::default()
+        };
+        let mut session = CaptureSession::new(cfg);
+        let mut fb = Framebuffer::new(8, 4);
+        let editor_cam = [9.0, 9.0, 9.0, 8.0, 8.0, 8.0];
+        let art = session
+            .write_capture(&mut fb, None, "rust", Some(editor_cam))
+            .unwrap();
+
+        let cam = read_report_camera(&art.json);
+        let nums: Vec<f64> = cam
+            .as_arr()
+            .expect("camera 必须是数组")
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        assert_eq!(nums, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn no_camera_without_editor_context_stays_null() {
+        let (png, json) = temp_capture_paths("none");
+        let cfg = CaptureConfig {
+            enabled: true,
+            png: Some(png),
+            json: Some(json),
+            after: 1,
+            camera: None,
+            ..Default::default()
+        };
+        let mut session = CaptureSession::new(cfg);
+        let mut fb = Framebuffer::new(8, 4);
+        // 纯 CLI / 无编辑器上下文：editor_camera=None，行为与旧版一致。
+        let art = session
+            .write_capture(&mut fb, None, "rust", None)
+            .unwrap();
+
+        let cam = read_report_camera(&art.json);
+        assert!(
+            matches!(cam, becf_json::Json::Null),
+            "无相机时 JSON camera 必须为 null，实际：{cam:?}"
+        );
     }
 }

@@ -15,7 +15,7 @@
 //!   `Blade` 的根点/朝向/宽度/高度/前倾/tint，并追加 `phase`（对应 `aBlade2.z`）。
 
 use std::collections::HashMap;
-use std::ffi::{c_void, CString};
+use std::ffi::{c_char, c_void, CString};
 
 use becf_core::math::Mat4;
 
@@ -689,7 +689,7 @@ const GL_TRUE: i32 = 1;
 const GL_FALSE: i32 = 0;
 
 type FnCreateShader = unsafe extern "system" fn(u32) -> u32;
-type FnShaderSource = unsafe extern "system" fn(u32, i32, *const *const i8, *const i32);
+type FnShaderSource = unsafe extern "system" fn(u32, i32, *const *const c_char, *const i32);
 type FnCompileShader = unsafe extern "system" fn(u32);
 type FnGetShaderiv = unsafe extern "system" fn(u32, u32, *mut i32);
 type FnGetShaderInfoLog = unsafe extern "system" fn(u32, i32, *mut i32, *mut u8);
@@ -699,8 +699,8 @@ type FnLinkProgram = unsafe extern "system" fn(u32);
 type FnGetProgramiv = unsafe extern "system" fn(u32, u32, *mut i32);
 type FnGetProgramInfoLog = unsafe extern "system" fn(u32, i32, *mut i32, *mut u8);
 type FnUseProgram = unsafe extern "system" fn(u32);
-type FnGetUniformLocation = unsafe extern "system" fn(u32, *const i8) -> i32;
-type FnBindAttribLocation = unsafe extern "system" fn(u32, u32, *const i8);
+type FnGetUniformLocation = unsafe extern "system" fn(u32, *const c_char) -> i32;
+type FnBindAttribLocation = unsafe extern "system" fn(u32, u32, *const c_char);
 type FnUniform1f = unsafe extern "system" fn(i32, f32);
 type FnUniform1i = unsafe extern "system" fn(i32, i32);
 type FnUniform2f = unsafe extern "system" fn(i32, f32, f32);
@@ -725,17 +725,36 @@ type FnDeleteVertexArrays = unsafe extern "system" fn(i32, *const u32);
 type FnDeleteShader = unsafe extern "system" fn(u32);
 type FnDeleteProgram = unsafe extern "system" fn(u32);
 
+// WGL 仅 Windows；Android 走 eglGetProcAddress（见下方 proc_addr），
+// 不得把 wglGetProcAddress 带进 arm64 产物。
+#[cfg(windows)]
 #[link(name = "opengl32")]
 extern "system" {
-    fn wglGetProcAddress(name: *const i8) -> *mut c_void;
-    fn glGetString(name: u32) -> *const i8;
+    fn wglGetProcAddress(name: *const c_char) -> *mut c_void;
+}
+
+// GL1.1 直接调用：Windows 由 opengl32 导出；Android 由 GLESv2 最终链接解析。
+#[cfg_attr(windows, link(name = "opengl32"))]
+extern "system" {
+    fn glGetString(name: u32) -> *const c_char;
     fn glGetError() -> u32;
 }
 
+#[cfg(windows)]
 fn proc_addr(name: &str) -> Option<*mut c_void> {
     let c = CString::new(name).ok()?;
     let p = unsafe { wglGetProcAddress(c.as_ptr()) };
     if p.is_null() { None } else { Some(p) }
+}
+
+#[cfg(target_os = "android")]
+fn proc_addr(name: &str) -> Option<*mut c_void> {
+    crate::android_egl::AndroidGpuEgl::proc_address(name).map(|p| p as *mut c_void)
+}
+
+#[cfg(all(not(windows), not(target_os = "android")))]
+fn proc_addr(_name: &str) -> Option<*mut c_void> {
+    None
 }
 
 macro_rules! load_fn {

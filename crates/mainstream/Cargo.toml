@@ -11,12 +11,22 @@ crate-type = ["cdylib"]
 
 [dependencies]
 becf-core = { workspace = true }
+becf-json = { workspace = true }
 becf-script = { workspace = true }
 becf-engine = { workspace = true }
 winit = { workspace = true }
-softbuffer = { workspace = true }
 
 [features]
 default = []
 # 正式版：只保留运行时窗口，不暴露编辑器与项目中心。
 game_only = ["becf-engine/game-only"]
+
+# 2026-12-15 Android：softbuffer 无 android 后端，仅非 android 编译；
+# android 用 android-activity 的 NativeActivity 入口 + 自建 EGL 后端。
+[target.'cfg(not(target_os = "android"))'.dependencies]
+softbuffer = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { workspace = true, features = ["android-native-activity"] }
+android-activity = { version = "0.6", features = ["native-activity"] }
+ndk = "0.9"

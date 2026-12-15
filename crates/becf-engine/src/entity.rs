@@ -22,7 +22,7 @@
 //!   `src/core/game.js:17`、`src/player/camera.js:19`。
 //! - 原作只有单全局相机（`boot.js:210-212`、`game.js:46`）；多相机 main/depth/
 //!   layer_mask 选择规则是用户本轮新增的引擎能力，源码无出处，见
-//!   `组件字段核对` GAP-D1-1/2/7。
+//!   `docs/port/核对/D1-已读清单.md` GAP-D1-1/2/7。
 //! - 旧顶层 `camera` 指令保留为 [`EntityWorld::fixed_camera`] 兼容 shim
 //!   （GAP-D1-5），新格式应把相机挂到具体实体。
 
@@ -31,6 +31,8 @@ use std::collections::HashMap;
 use becf_core::math::{Mat4, Vec3};
 
 use crate::game::{HierRow, ItemKind, PropRowDef};
+// P0-FX：天空/水面/程序化网格（结构体与字段表在 scene_fx.rs）。
+use crate::scene_fx::{ProceduralMeshComp, SkyComp, WaterComp};
 
 /// 运行时实体句柄（加载期按节点顺序分配；不持久化）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -86,6 +88,9 @@ impl EntityKind {
             "Trigger" | "trigger" => EntityKind::Trigger,
             "Dialogue" | "dialogue" => EntityKind::Dialogue,
             "Interact" | "interact" => EntityKind::Interact,
+            // `Other` 也能被 `as_str` 写出去（任意组件实体），解析必须能读回，
+            // 否则"存盘 → 读回"会直接报"未知 EntityKind Other"。
+            "Other" | "other" | "Empty" | "empty" => EntityKind::Other,
             _ => return None,
         })
     }
@@ -166,6 +171,45 @@ pub struct CameraComp {
     pub eye: Option<[f32; 3]>,
     pub target: Option<[f32; 3]>,
     pub up: [f32; 3],
+    /// 投影模式：0=Perspective，1=Orthographic（2D 相机）。
+    pub projection: u8,
+    /// 正交半高（世界单位）；仅 `projection=1` 时生效，宽按视口宽高比推导。
+    pub ortho_size: f32,
+    /// 俯仰角（弧度，正=抬头）。由实体自身持有而非 Transform：实体只有 yaw。
+    ///
+    /// Unity 语义：相机朝向 = `Quaternion.Euler(pitch, yaw, 0)`。钳制
+    /// [`CameraComp::PITCH_LIMIT`]（±89°），避免与 Up 轴共线导致 `look_at`
+    /// 退化。前向 = `(sin yaw·cos pitch, sin pitch, cos yaw·cos pitch)`，
+    /// 与 [`crate::runtime_spawn::yaw_pitch_from_look`] 的反解互为逆运算。
+    pub pitch: f32,
+    /// 2D 跟随目标实体的 `scene_id`（空串 = 不跟随）。纯位置计算，见
+    /// [`crate::camera2d::update_camera_2d`]；不改变投影。
+    pub follow: String,
+    /// 跟随平滑系数（每秒指数趋近；`0` = 硬跟随，一帧到位）。
+    pub follow_smooth: f32,
+    /// 2D 边界（世界坐标）；四个值全为 0 表示无边界。
+    pub bounds_min_x: f32,
+    pub bounds_min_y: f32,
+    pub bounds_max_x: f32,
+    pub bounds_max_y: f32,
+    /// 像素对齐：相机中心量化到 `1/pixels_per_unit` 的整数倍。
+    pub pixel_perfect: bool,
+    /// 像素对齐使用的 PPU（像素/世界单位）。
+    pub pixels_per_unit: f32,
+}
+
+impl CameraComp {
+    /// 俯仰钳制上限（±89°）。与编辑器位姿 `EditorPose.pitch` 同一口径。
+    pub const PITCH_LIMIT: f32 = 89.0_f32 * std::f32::consts::PI / 180.0;
+
+    /// 把任意俯仰角钳到 `[-PITCH_LIMIT, +PITCH_LIMIT]`。
+    pub fn clamp_pitch(p: f32) -> f32 {
+        if p.is_finite() {
+            p.clamp(-Self::PITCH_LIMIT, Self::PITCH_LIMIT)
+        } else {
+            0.0
+        }
+    }
 }
 
 impl Default for CameraComp {
@@ -181,6 +225,17 @@ impl Default for CameraComp {
             eye: None,
             target: None,
             up: [0.0, 1.0, 0.0],
+            projection: 0,
+            ortho_size: 5.0,
+            pitch: 0.0,
+            follow: String::new(),
+            follow_smooth: 0.0,
+            bounds_min_x: 0.0,
+            bounds_min_y: 0.0,
+            bounds_max_x: 0.0,
+            bounds_max_y: 0.0,
+            pixel_perfect: false,
+            pixels_per_unit: 32.0,
         }
     }
 }
@@ -198,17 +253,19 @@ impl CameraComp {
 
     /// 解析世界眼位与注视点。
     ///
-    /// 显式 `eye/target` 优先；缺省时 eye=实体世界位置，target=位置沿 yaw
-    /// 前向偏移 1m。朝向约定 `(sin yaw, 0, cos yaw)` 与原作玩家朝向注释一致
-    /// （`refs/engine-main/src/player/camera.js:51`）；但「相机挂在实体上并跟随」
-    /// 本身是新增能力（GAP-D1-2），此处仅给确定性默认值。
+    /// 显式 `eye/target` 优先；缺省时 eye=实体世界位置，target=位置沿
+    /// `yaw`+`pitch` 前向偏移 1m。朝向约定 `(sin yaw, 0, cos yaw)` 与原作
+    /// 玩家朝向注释一致（`refs/engine-main/src/player/camera.js:51`）；pitch
+    /// 抬升分量 `sin pitch` 是本轮新增（M-B），pitch=0 时与旧行为逐位一致。
     pub fn resolve_world(&self, world_pos: [f32; 3], yaw: f32) -> ([f32; 3], [f32; 3]) {
         let eye = self.eye.unwrap_or(world_pos);
         let target = self.target.unwrap_or_else(|| {
-            let fwd = [yaw.sin(), 0.0, yaw.cos()];
+            let p = Self::clamp_pitch(self.pitch);
+            let (sp, cp) = (p.sin(), p.cos());
+            let fwd = [yaw.sin() * cp, sp, yaw.cos() * cp];
             [
                 world_pos[0] + fwd[0],
-                world_pos[1],
+                world_pos[1] + fwd[1],
                 world_pos[2] + fwd[2],
             ]
         });
@@ -217,7 +274,7 @@ impl CameraComp {
 }
 
 /// Mesh 引用组件：逻辑卷名 + 段名（旧 `model <vol>#<seg>`）+ 渲染开关。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MeshRef {
     pub volume: String,
     pub segment: String,
@@ -228,6 +285,14 @@ pub struct MeshRef {
     pub cast_shadow: bool,
     pub receive_shadow: bool,
     pub visible: bool,
+    /// LOD1 简模段名（同 volume；空串=未配置）。
+    pub lod1_segment: String,
+    /// 切到 LOD1 的相机距离阈值（世界单位；0 或负 = 不切换）。
+    pub lod1_distance: f32,
+    /// LOD2 更简模段名（空串=未配置）。
+    pub lod2_segment: String,
+    /// 切到 LOD2 的相机距离阈值（0 = 不切换）。
+    pub lod2_distance: f32,
 }
 
 impl Default for MeshRef {
@@ -240,6 +305,10 @@ impl Default for MeshRef {
             cast_shadow: true,
             receive_shadow: true,
             visible: true,
+            lod1_segment: String::new(),
+            lod1_distance: 0.0,
+            lod2_segment: String::new(),
+            lod2_distance: 0.0,
         }
     }
 }
@@ -321,6 +390,16 @@ pub struct LightComp {
     pub cone_angle: f32,
     /// 俯仰角（度）：0=水平，90=垂直向下。
     pub pitch: f32,
+    /// 阴影贴图尺寸（实际像素：1024/2048/4096；Choice 下标见 component.rs）。
+    pub shadow_size: i32,
+    /// PCF 采样半径/次数（默认 3）。
+    pub shadow_pcf: i32,
+    /// 深度偏移（默认 0.0015）。
+    pub depth_bias: f32,
+    /// 斜率偏移（默认 1.0）。
+    pub slope_bias: f32,
+    /// 阴影级联数（默认 1）。
+    pub shadow_cascades: i32,
     pub enabled: bool,
 }
 
@@ -335,6 +414,11 @@ impl Default for LightComp {
             range: 0.0,
             cone_angle: 30.0,
             pitch: 45.0,
+            shadow_size: 1024,
+            shadow_pcf: 3,
+            depth_bias: 0.0015,
+            slope_bias: 1.0,
+            shadow_cascades: 1,
             enabled: true,
         }
     }
@@ -390,7 +474,7 @@ impl UiSpace {
     }
 }
 
-/// UI 控件类型。
+/// UI 控件类型。`Canvas` 是 UI 树根（Unity Canvas），其余是 Graphic。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UiWidget {
     #[default]
@@ -398,6 +482,8 @@ pub enum UiWidget {
     Button,
     Image,
     Panel,
+    /// UI 树根：渲染模式由 [`UiComp::render_mode`] 决定。
+    Canvas,
 }
 
 impl UiWidget {
@@ -407,6 +493,7 @@ impl UiWidget {
             UiWidget::Button => "button",
             UiWidget::Image => "image",
             UiWidget::Panel => "panel",
+            UiWidget::Canvas => "canvas",
         }
     }
 
@@ -416,6 +503,7 @@ impl UiWidget {
             UiWidget::Button => 1,
             UiWidget::Image => 2,
             UiWidget::Panel => 3,
+            UiWidget::Canvas => 4,
         }
     }
 
@@ -424,26 +512,59 @@ impl UiWidget {
             1 => UiWidget::Button,
             2 => UiWidget::Image,
             3 => UiWidget::Panel,
+            4 => UiWidget::Canvas,
             _ => UiWidget::Text,
         }
     }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "text" | "文本" => UiWidget::Text,
+            "button" | "按钮" => UiWidget::Button,
+            "image" | "图片" => UiWidget::Image,
+            "panel" | "面板" => UiWidget::Panel,
+            "canvas" | "画布" => UiWidget::Canvas,
+            _ => return None,
+        })
+    }
 }
 
-/// UI 组件：screen=屏幕空间（HUD），world=世界空间（跟随实体变换）。
+/// UI 组件（Canvas + Graphic 一体，Unity 语义）。
 ///
-/// `anchor` 为归一化锚点（0..1，屏幕空间约定左下原点；world 空间为相对实体
-/// 的平面偏移比例），`size` 为像素/世界单位尺寸。渲染侧只读取，不做布局推断。
+/// **唯一 UI 组件**：不再有平行的 Canvas/RectTransform 组件类型（2026-12-13 决策）。
+/// - [`UiWidget::Canvas`] = UI 树根：`render_mode` 决定 Overlay / ScreenSpaceCamera / WorldSpace；
+///   `camera` 只在 ScreenSpaceCamera 生效（相机实体 `scene_id`，空=场景主相机）；
+///   `sorting_order` 为 Canvas 排序；ScreenSpaceCamera **只绑定引用**，不做相机子级。
+/// - 其余 widget = Graphic：`anchor/anchor_max/pivot/pos/size` 为 RectTransform 语义
+///   （UI 坐标原点左下、y 向上，同 Unity；公式见 `ui_runtime::layout_rect`）。
+/// - `space` 保留给旧场景（`screen`/`world`）；新数据以 `render_mode` 为准（GAP-UI-03）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiComp {
     pub space: UiSpace,
     pub widget: UiWidget,
+    /// Canvas 渲染模式（仅 Canvas 生效；Graphic 继承父 Canvas）。
+    pub render_mode: CanvasMode,
+    /// 绑定相机实体 `scene_id`（仅 ScreenSpaceCamera；空 = 主相机）。
+    pub camera: String,
+    /// Canvas 排序（大的后画）。
+    pub sorting_order: i32,
+    /// 锚点左下（UI 归一化坐标）。
     pub anchor: [f32; 2],
+    /// 锚点右上；与 `anchor` 相等时为点锚点（HUD 常用）。
+    pub anchor_max: [f32; 2],
+    /// 轴心（自身归一化坐标）。
+    pub pivot: [f32; 2],
+    /// `anchoredPosition`（px；WorldSpace 为世界单位）。
+    pub pos: [f32; 2],
+    /// `sizeDelta`（px；点锚点时为绝对尺寸）。
     pub size: [f32; 2],
     pub text: String,
     pub color: u32,
     pub font_size: f32,
     pub layer: i32,
     pub visible: bool,
+    /// Unity `Selectable.interactable`：false 时按钮不响应命中，也不参与点击。
+    pub interactable: bool,
 }
 
 impl Default for UiComp {
@@ -451,14 +572,76 @@ impl Default for UiComp {
         Self {
             space: UiSpace::Screen,
             widget: UiWidget::Text,
+            render_mode: CanvasMode::Overlay,
+            camera: String::new(),
+            sorting_order: 0,
             anchor: [0.0, 0.0],
+            anchor_max: [0.0, 0.0],
+            // 默认轴心 = 矩形左上角（UI 坐标 y 向上）：与旧 `Ui.anchor/size`
+            // 的"锚点即左上角、向右下展开"完全一致（GAP-UI-03）。
+            pivot: [0.0, 1.0],
+            pos: [0.0, 0.0],
             size: [200.0, 80.0],
             text: String::new(),
             color: 0xFFFFFF,
             font_size: 16.0,
             layer: 0,
             visible: true,
+            interactable: true,
         }
+    }
+}
+
+/// Canvas 渲染模式（Unity `RenderMode`，三种一一对应）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CanvasMode {
+    /// 屏幕空间 - 覆盖：不依赖任何相机，按视口整幅绘制（最后画）。
+    #[default]
+    Overlay,
+    /// 屏幕空间 - 相机：绑定一个相机引用，只在该相机视口绘制；**不是**相机子物体。
+    Camera,
+    /// 世界空间：Canvas 是 3D 平面，参与实体 Transform（可挂相机/模型子级）。
+    World,
+}
+
+impl CanvasMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CanvasMode::Overlay => "overlay",
+            CanvasMode::Camera => "screen_space_camera",
+            CanvasMode::World => "world_space",
+        }
+    }
+
+    pub const fn index(self) -> u8 {
+        match self {
+            CanvasMode::Overlay => 0,
+            CanvasMode::Camera => 1,
+            CanvasMode::World => 2,
+        }
+    }
+
+    pub const fn from_index(i: u8) -> Self {
+        match i {
+            1 => CanvasMode::Camera,
+            2 => CanvasMode::World,
+            _ => CanvasMode::Overlay,
+        }
+    }
+
+    /// 文本容错解析（`screen`/`overlay` 都算 Overlay，`screen_camera` 算 Camera）。
+    pub fn parse(s: &str) -> Option<Self> {
+        let t = s.trim().to_ascii_lowercase().replace('-', "_");
+        Some(match t.as_str() {
+            "overlay" | "screen" | "screen_space_overlay" | "屏幕覆盖" | "覆盖" => {
+                CanvasMode::Overlay
+            }
+            "camera" | "screen_camera" | "screen_space_camera" | "屏幕相机" | "相机" => {
+                CanvasMode::Camera
+            }
+            "world" | "world_space" | "世界" | "世界空间" => CanvasMode::World,
+            _ => return None,
+        })
     }
 }
 
@@ -516,6 +699,10 @@ pub struct ColliderComp {
     pub is_trigger: bool,
     pub layer: u32,
     pub enabled: bool,
+    /// 摩擦系数（Unity PhysicMaterial.dynamicFriction 的简化：0..1）。
+    pub friction: f32,
+    /// 弹性（Unity PhysicMaterial.bounciness：0..1）。
+    pub restitution: f32,
 }
 
 impl Default for ColliderComp {
@@ -528,6 +715,8 @@ impl Default for ColliderComp {
             is_trigger: false,
             layer: 1,
             enabled: true,
+            friction: 0.5,
+            restitution: 0.0,
         }
     }
 }
@@ -556,14 +745,51 @@ impl Default for PhysicsComp {
     }
 }
 
-/// 音频源组件（数据层；播放由宿主/渲染线接线）。
+/// 场景唯一音频监听器（Unity `AudioListener`）。默认挂在主相机上。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioListenerComp {
+    pub enabled: bool,
+    /// 监听器音量（与 `AudioEngine.master` 相乘）。
+    pub volume: f32,
+}
+
+impl Default for AudioListenerComp {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            volume: 1.0,
+        }
+    }
+}
+
+/// 音频源组件（Unity `AudioSource` 字段；运行时见 `audio::AudioRuntime`）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioComp {
+    /// 音频资源（项目相对路径，`.wav`/`.ogg`/`.opus`）。
     pub clip: String,
+    /// 输出混音组名（Unity `outputAudioMixerGroup`）；空 = Master。
+    pub output: String,
+    pub mute: bool,
     pub volume: f32,
+    /// 音高（Unity `pitch`，0.01..3；1 = 原速）。
+    pub pitch: f32,
+    /// Unity `loop`（旧名 looping）。
     pub looping: bool,
+    pub play_on_awake: bool,
+    /// 旧开关：是否走 3D 衰减（true 时叠加 `spatial_blend` 语义）。
     pub spatial: bool,
+    /// 2D/3D 混合（0 = 纯 2D，1 = 纯 3D）。
+    pub spatial_blend: f32,
+    /// 多普勒系数（数据位；本运行时不计算多普勒）。
+    pub doppler_level: f32,
+    /// 衰减模式：0=Logarithmic 1=Linear 2=Inverse（Unity AudioRolloffMode）。
+    pub rolloff_mode: u8,
     pub min_dist: f32,
+    pub max_dist: f32,
+    /// 优先级（0 最高 … 255 最低；本运行时按此排序抢占）。
+    pub priority: u8,
+    /// 立体声平衡（-1 左 … 1 右）。
+    pub pan_stereo: f32,
     pub enabled: bool,
 }
 
@@ -571,22 +797,44 @@ impl Default for AudioComp {
     fn default() -> Self {
         Self {
             clip: String::new(),
+            output: String::new(),
+            mute: false,
             volume: 1.0,
+            pitch: 1.0,
             looping: false,
+            play_on_awake: false,
             spatial: true,
+            spatial_blend: 1.0,
+            doppler_level: 0.0,
+            rolloff_mode: 0,
             min_dist: 1.0,
+            max_dist: 500.0,
+            priority: 128,
+            pan_stereo: 0.0,
             enabled: true,
         }
     }
 }
 
-/// 地形组件（尺寸/分段/纹理；高度场生成由渲染线接线）。
+/// 地形组件（P0-E）。
+///
+/// 渲染侧（`terrain_mesh`）按 `size/segments/height_scale/height_seed/noise_scale`
+/// 生成**真实网格**；`texture` 为空表示纯色。
 #[derive(Clone, Debug, PartialEq)]
 pub struct TerrainComp {
+    /// 全尺寸（X × Z，米）。
     pub size: [f32; 2],
+    /// 每边分段数（4..=512），顶点数 (segments+1)²。
     pub segments: i32,
+    /// 高度幅度（米）：`h = height_offset + height_scale · fbm(x,z)`。
     pub height_scale: f32,
     pub texture: String,
+    /// 高度场种子（确定性，保证 `.bscene` 往返后网格一致）。
+    pub height_seed: u32,
+    /// 噪声频率（1/米），越大起伏越密。
+    pub noise_scale: f32,
+    /// 基准高度偏移（米）。
+    pub height_offset: f32,
     pub enabled: bool,
 }
 
@@ -597,31 +845,62 @@ impl Default for TerrainComp {
             segments: 32,
             height_scale: 1.0,
             texture: String::new(),
+            height_seed: 1337,
+            noise_scale: 0.08,
+            height_offset: 0.0,
+            enabled: true,
+        }
+    }
+}
+
+/// 体积云组件（P0-E）。
+///
+/// 渲染侧（`cloud_volume`）走 **GPU 片层体积近似**（slice-billboard，质量档 L0），
+/// 禁止 CPU 逐像素软渲染；GL 失败由 Framebuffer 的 fatal 通道上抛（不静默降级）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VolumeCloudComp {
+    /// 体积包围尺寸（X × Y × Z，米）；实体 `Transform.pos` 是体积中心。
+    pub size: [f32; 3],
+    /// 密度 0..1：映射到片层不透明度与层数。
+    pub density: f32,
+    /// 颜色 0xRRGGBB。
+    pub color: u32,
+    /// 风向/风速（米/秒），按 elapsed 平移片层采样。
+    pub wind: [f32; 3],
+    /// 形状种子（确定性伪随机）。
+    pub seed: u32,
+    pub enabled: bool,
+}
+
+impl Default for VolumeCloudComp {
+    fn default() -> Self {
+        Self {
+            size: [40.0, 16.0, 40.0],
+            density: 0.55,
+            color: 0x00f2_f6ff,
+            wind: [0.6, 0.0, 0.2],
+            seed: 7,
             enabled: true,
         }
     }
 }
 
 /// 粒子发射器组件。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ParticleComp {
-    pub emitting: bool,
-    pub rate: f32,
-    pub lifetime: f32,
-    pub speed: f32,
-    pub size: f32,
-    pub color: u32,
+    /// Unity 风格模块化数据（Main/Emission/Shape/Velocity/Color/Size/Rotation/Noise/Renderer）。
+    /// 字段名是扁平的点号形式（`main.duration`、`shape.radius` …），
+    /// 序列化 / Inspector / 无头 `set_component` 共用这一张表。
+    pub sys: crate::particles::ParticleSystem,
+    /// 运行时状态（存活粒子 / 播放中 / 爆发记录），**不写盘**。
+    pub rt: crate::particles::ParticleRuntime,
 }
 
 impl Default for ParticleComp {
     fn default() -> Self {
         Self {
-            emitting: true,
-            rate: 20.0,
-            lifetime: 1.0,
-            speed: 2.0,
-            size: 0.2,
-            color: 0xFFFFFF,
+            sys: crate::particles::ParticleSystem::default(),
+            rt: crate::particles::ParticleRuntime::default(),
         }
     }
 }
@@ -662,13 +941,572 @@ impl Default for RigidbodyComp {
     }
 }
 
+/// Animator 组件（Unity `Animator`）：状态机/控制器资产、Avatar、播放速率与
+/// 更新/裁剪模式。阶段一仅做数据注册与 `.bscene` 往返；运行时姿态求值由
+/// `crate::skinning` 提供，播放推进与渲染接线在下一阶段（见实现报告「待接线点」）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimatorComp {
+    /// AnimatorController / 状态机资产 id（项目相对路径或资产卷名）；空=无控制器。
+    pub controller: String,
+    /// Avatar / 骨架资产 id；空=使用模型自带 SKN1 骨架。
+    pub avatar: String,
+    /// 播放速率（Unity `speed`，0..10；1=原速）。
+    pub speed: f32,
+    /// 是否应用根运动（Unity `applyRootMotion`）。
+    pub apply_root_motion: bool,
+    /// 更新模式：0=Normal，1=AnimatePhysics，2=UnscaledTime。
+    pub update_mode: u8,
+    /// 裁剪模式：0=AlwaysAnimate，1=CullUpdateTransforms，2=CullCompletely。
+    pub culling_mode: u8,
+    /// 组件启用（Unity `Behaviour.enabled`）。
+    pub enabled: bool,
+}
+
+impl Default for AnimatorComp {
+    fn default() -> Self {
+        Self {
+            controller: String::new(),
+            avatar: String::new(),
+            speed: 1.0,
+            apply_root_motion: false,
+            update_mode: 0,
+            culling_mode: 0,
+            enabled: true,
+        }
+    }
+}
+
+/// 旧版 Animation 组件（Unity `Animation`）：默认剪辑、循环模式、速率与自动播放。
+///
+/// 与 [`AnimatorComp`] 并存：Animator 走状态机，Animation 走单剪辑直接播放。
+/// 阶段一仅数据注册与序列化；实际采样/播放由 `crate::skinning` 与后续运行时接线。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimationComp {
+    /// 默认剪辑名（ANM1 clip，如 `Idle_Loop`）；空=不播放。
+    pub clip: String,
+    /// 剪辑列表（逗号分隔的 clip 名，对应 Unity `Animation.animations`）。
+    pub clips: String,
+    /// 唤醒即播放（Unity `playAutomatically`）。
+    pub play_on_awake: bool,
+    /// 循环模式：0=Once，1=Loop，2=PingPong，3=ClampForever。
+    pub wrap_mode: u8,
+    /// 播放速率（0..10；1=原速）。
+    pub speed: f32,
+    /// 组件启用。
+    pub enabled: bool,
+}
+
+impl Default for AnimationComp {
+    fn default() -> Self {
+        Self {
+            clip: String::new(),
+            clips: String::new(),
+            play_on_awake: true,
+            wrap_mode: 0,
+            speed: 1.0,
+            enabled: true,
+        }
+    }
+}
+
+/// 2D 精灵渲染组件（Unity `SpriteRenderer`）。
+///
+/// 字段口径见 `docs/2d/2D-组件字段与无头op契约.md`。纹理是**真纹理四边形**
+/// （GPU 采样 + alpha 混合），不是纯色矩形；`texture` 是项目相对路径
+/// （如 `assets/art/chars/adv_a.png`），也接受 `.bf` 纹理段名。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpriteComp {
+    /// 纹理路径（项目相对）。
+    pub texture: String,
+    /// 单元格宽（像素）；0 = 用整图宽。
+    pub cell_w: i32,
+    /// 单元格高（像素）；0 = 用整图高。
+    pub cell_h: i32,
+    /// 图集列数；0 = `纹理宽 / cell_w`。
+    pub columns: i32,
+    /// 图集行数；0 = `纹理高 / cell_h`。
+    pub rows: i32,
+    /// 当前帧（行优先 `row * columns + col`）。
+    pub frame: i32,
+    /// 显式子矩形 `"x,y,w,h"`（像素，左上原点）；非空时覆盖 cell 推导。
+    pub region: String,
+    /// 轴心（0..1，相对单元格左下）。
+    pub pivot: [f32; 2],
+    /// 多少像素等于 1 世界单位。
+    pub pixels_per_unit: f32,
+    /// 排序层名：`Background` / `Default` / `Foreground` / `UI`。
+    pub sorting_layer: String,
+    /// 同层内顺序，越大越靠前。
+    pub order: i32,
+    /// 乘色 0x00RRGGBB（alpha 来自纹理）。
+    pub color: u32,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    pub visible: bool,
+    pub enabled: bool,
+    /// 九宫格切片 `"l,t,r,b"`（像素，左上原点）；全 0 或缺省 = 关闭。
+    /// 渲染时四角保持像素尺寸、四边单轴拉伸、中间双向拉伸（见 `sprite2d`）。
+    pub nine_slice: String,
+}
+
+impl Default for SpriteComp {
+    fn default() -> Self {
+        Self {
+            texture: String::new(),
+            cell_w: 0,
+            cell_h: 0,
+            columns: 0,
+            rows: 0,
+            frame: 0,
+            region: String::new(),
+            pivot: [0.5, 0.5],
+            pixels_per_unit: 32.0,
+            sorting_layer: "Default".to_string(),
+            order: 0,
+            color: 0x00FF_FFFF,
+            flip_x: false,
+            flip_y: false,
+            visible: true,
+            enabled: true,
+            nine_slice: String::new(),
+        }
+    }
+}
+
+/// 2D 逐帧动画组件（Unity `Animator` 的 2D 子集）。
+///
+/// 与 3D 骨骼动画（`AnimatorComp` + `skinning`）完全分离：这里只推进**帧号**，
+/// 帧数据来自 `Sprite` 的图集网格或 `sequence` 多文件序列。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpriteAnimComp {
+    /// 剪辑名（仅标识/日志）。
+    pub clip: String,
+    /// 动作行（图集行）。
+    pub row: i32,
+    /// 帧列号列表（逗号分隔，如 `"2,3,4,5"`）；空 = 该行全部列。
+    pub frames: String,
+    pub fps: f32,
+    pub r#loop: bool,
+    pub playing: bool,
+    pub speed: f32,
+    /// 多文件序列（逗号分隔纹理路径）；非空时按帧号换纹理。
+    pub sequence: String,
+    pub autoplay: bool,
+    /// 帧事件 `"2:step,5:hit"`。
+    pub events: String,
+    pub enabled: bool,
+    /// 播放时间累计（秒）。运行期字段，**不写 `.bscene`**：脚本 `sprite_play`
+    /// 置 0 即从头播。
+    pub time: f32,
+}
+
+impl Default for SpriteAnimComp {
+    fn default() -> Self {
+        Self {
+            clip: String::new(),
+            row: 0,
+            frames: String::new(),
+            fps: 8.0,
+            r#loop: true,
+            playing: false,
+            speed: 1.0,
+            sequence: String::new(),
+            autoplay: false,
+            events: String::new(),
+            enabled: true,
+            time: 0.0,
+        }
+    }
+}
+
+/// 2D 瓦片地图组件（Unity `Tilemap` 的最小子集）。
+///
+/// 字段顺序即 `.bscene`/检查器契约顺序，勿改名/调序。
+///
+/// 行方向（本引擎写死）：`tiles` 文本按 `;` 或换行分行，**第一行是网格最底行**
+/// （世界 Y 向上、`origin` 为网格左下角），最后一行是最顶行；每行内逗号分隔的
+/// 帧下标从左到右对应网格 X 递增。`-1` 或空 token 表示空格（不提交四边形）。
+/// 帧下标按图集行优先解析（`col = frame % columns`、`row = frame / columns`），
+/// 与 [`SpriteComp`] 同一套 UV 口径（像素→归一化、不翻 v）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TilemapComp {
+    /// 纹理路径（项目相对）或 `.bf` 纹理段名。
+    pub texture: String,
+    /// 单格宽（像素）。
+    pub tile_w: i32,
+    /// 单格高（像素）。
+    pub tile_h: i32,
+    /// 图集列数；0 = 纹理宽 / tile_w。
+    pub columns: i32,
+    /// 图集行数；0 = 纹理高 / tile_h。
+    pub rows: i32,
+    /// 瓦片帧下标文本：逗号分隔，`-1`=空格；`;`/换行分隔多行（首行=最底行）。
+    pub tiles: String,
+    /// 多少像素等于 1 世界单位。
+    pub pixels_per_unit: f32,
+    /// 网格左下角相对实体 Transform 的 X 偏移（世界单位；实体无缩放/平移时即世界坐标）。
+    pub origin_x: f32,
+    /// 网格左下角相对实体 Transform 的 Y 偏移。
+    pub origin_y: f32,
+    /// 排序层名：`Background` / `Default` / `Foreground` / `UI`。
+    pub sorting_layer: String,
+    /// 同层内顺序，越大越靠前。
+    pub order: i32,
+    pub enabled: bool,
+    /// 逐格染色覆盖：与 `tiles` 同序（先行后列）的 token 表，`-`=无染色，
+    /// `RRGGBB` 或 `RRGGBBAA`（十六进制）乘到该格顶点色。空串=全部无染色。
+    pub tile_tints: String,
+    /// 自动拼接模式：`off`（默认）/ `mask4`（按上下左右四邻是否实心取图集 0..15 帧）。
+    pub autotile: String,
+}
+
+impl Default for TilemapComp {
+    fn default() -> Self {
+        Self {
+            texture: String::new(),
+            tile_w: 16,
+            tile_h: 16,
+            columns: 0,
+            rows: 0,
+            tiles: String::new(),
+            pixels_per_unit: 32.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            sorting_layer: "Background".to_string(),
+            order: 0,
+            enabled: true,
+            tile_tints: String::new(),
+            autotile: "off".to_string(),
+        }
+    }
+}
+
+/// 2D 动画状态机（在 [`SpriteAnimComp`] 单剪辑之上做状态切换）。
+///
+/// 状态表语法：`"idle:0:0,1,2,3;run:1:4,5,6,7"`，即
+/// `状态名:图集行:帧列表`，`;` 分隔。切换时把目标状态的 `row`/`frames`
+/// 写进同实体的 [`SpriteAnimComp`]，并重置其播放时间、置 `playing=true`；
+/// 帧推进仍由 `SpriteRenderer2D::step` 负责，本组件不重复实现帧循环。
+///
+/// 转移语法：`"idle->run:trigger=jump;run->idle:bool=grounded"`。
+/// `trigger=名` 由 [`crate::anim2d::set_trigger`] 置位、命中后消费；
+/// `bool=名`（等价 `bool=名=true`）或 `bool=名=false` 由
+/// [`crate::anim2d::set_bool`] 维护，每帧按当前值判定。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Animator2DComp {
+    /// 状态表：`name:row:frames;...`。
+    pub states: String,
+    /// 初始状态名（`current` 为空时也回退到它）。
+    pub default_state: String,
+    /// 转移表：`from->to:trigger=name` / `from->to:bool=name[=true|false]`。
+    pub transitions: String,
+    /// 状态机是否推进（false 时不做转移判定）。
+    pub playing: bool,
+    /// 当前状态名（运行期写回；初始取 `default_state`）。
+    pub current: String,
+    /// 待消费的 trigger（运行期，不写盘）。
+    #[doc(hidden)]
+    pub pending_triggers: Vec<String>,
+    /// bool 条件当前值（运行期，不写盘）。
+    #[doc(hidden)]
+    pub bool_values: Vec<(String, bool)>,
+}
+
+impl Default for Animator2DComp {
+    fn default() -> Self {
+        Self {
+            states: String::new(),
+            default_state: "idle".to_string(),
+            transitions: String::new(),
+            playing: true,
+            current: String::new(),
+            pending_triggers: Vec::new(),
+            bool_values: Vec::new(),
+        }
+    }
+}
+
+/// 2D 刚体类型（Unity `Rigidbody2D.body_type`）。
+///
+/// 求解器按类型分流：
+/// - `Static`：不积分、不被推动（做墙/地面；通常根本不挂 Rigidbody2D，
+///   但有刚体又要静止时用它，比"去掉刚体"更适合脚本开关）；
+/// - `Kinematic`：只按脚本写的速度移动，推动态体但**不被反推**（移动平台）；
+/// - `Dynamic`：全积分（重力 + 阻尼 + 碰撞响应 + 可被推）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BodyType2D {
+    Static,
+    Kinematic,
+    #[default]
+    Dynamic,
+}
+
+impl BodyType2D {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            BodyType2D::Static => "static",
+            BodyType2D::Kinematic => "kinematic",
+            BodyType2D::Dynamic => "dynamic",
+        }
+    }
+
+    pub const fn index(self) -> u8 {
+        match self {
+            BodyType2D::Static => 0,
+            BodyType2D::Kinematic => 1,
+            BodyType2D::Dynamic => 2,
+        }
+    }
+
+    pub const fn from_index(i: u8) -> Self {
+        match i {
+            0 => BodyType2D::Static,
+            1 => BodyType2D::Kinematic,
+            _ => BodyType2D::Dynamic,
+        }
+    }
+
+    /// 大小写/下划线归一后的名字解析（`static`/`kinematic`/`dynamic`）。
+    pub fn parse(s: &str) -> Option<Self> {
+        let t: String = s
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| !matches!(c, '_' | '-' | ' ' | '\t'))
+            .collect();
+        match t.as_str() {
+            "static" | "静止" | "静态" => Some(BodyType2D::Static),
+            "kinematic" | "运动学" => Some(BodyType2D::Kinematic),
+            "dynamic" | "动态" => Some(BodyType2D::Dynamic),
+            _ => None,
+        }
+    }
+}
+
+/// 2D 碰撞体形状（本批只实现 `aabb`；`circle` 存值但不参与求解）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Collider2DShape {
+    #[default]
+    Aabb,
+    Circle,
+}
+
+impl Collider2DShape {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Collider2DShape::Aabb => "aabb",
+            Collider2DShape::Circle => "circle",
+        }
+    }
+
+    pub const fn index(self) -> u8 {
+        match self {
+            Collider2DShape::Aabb => 0,
+            Collider2DShape::Circle => 1,
+        }
+    }
+
+    pub const fn from_index(i: u8) -> Self {
+        match i {
+            1 => Collider2DShape::Circle,
+            _ => Collider2DShape::Aabb,
+        }
+    }
+}
+
+/// 2D 碰撞体组件（Unity `BoxCollider2D` 的 AABB 子集）。
+///
+/// 世界空间 AABB 中心 = 实体 `transform.pos[0..2] + (offset_x, offset_y)`，
+/// `size_x/size_y` 是**全尺寸**（求解时取半）。与 3D [`ColliderComp`] 完全独立，
+/// 不共享字段、不共享求解器。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Collider2DComp {
+    /// 形状：`aabb`（本批求解）/ `circle`（仅存值）。
+    pub shape: Collider2DShape,
+    /// 全宽（世界单位）。
+    pub size_x: f32,
+    /// 全高（世界单位）。
+    pub size_y: f32,
+    /// 相对实体原点的中心偏移 X。
+    pub offset_x: f32,
+    /// 相对实体原点的中心偏移 Y。
+    pub offset_y: f32,
+    /// 触发器：不参与推出，只在重叠统计里记录。
+    pub is_trigger: bool,
+    /// 所属层（0..=7，见 [`crate::physics2d::LAYER_COUNT`]）。
+    pub layer: u8,
+    /// 可碰撞层位掩码（bit i = 层 i）。与对方 `layer`、双方 `mask`、场景矩阵
+    /// 三者同时成立才求解/派发（见 [`crate::physics2d::layers_allow`]）。
+    pub mask: u8,
+    /// 摩擦系数 0..=1（接触时按 `μ·g·dt` 削减切向速度）。
+    pub friction: f32,
+    /// 弹性 0..=1（法向冲量按 `-v·e` 反弹，低于弹跳阈值不弹）。
+    pub restitution: f32,
+    pub enabled: bool,
+}
+
+impl Default for Collider2DComp {
+    fn default() -> Self {
+        Self {
+            shape: Collider2DShape::Aabb,
+            size_x: 1.0,
+            size_y: 1.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            is_trigger: false,
+            layer: 0,
+            mask: 0xFF,
+            friction: 0.5,
+            restitution: 0.0,
+            enabled: true,
+        }
+    }
+}
+
+/// SpriteMask 裁剪模式（几何矩形裁剪，非 stencil / 非 CPU 像素回退）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpriteMaskMode {
+    /// 只保留遮罩矩形内部的精灵像素（默认）。
+    #[default]
+    Inside,
+    /// 去掉遮罩矩形内部、保留外部。
+    Outside,
+}
+
+impl SpriteMaskMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SpriteMaskMode::Inside => "inside",
+            SpriteMaskMode::Outside => "outside",
+        }
+    }
+
+    pub const fn index(self) -> u8 {
+        match self {
+            SpriteMaskMode::Inside => 0,
+            SpriteMaskMode::Outside => 1,
+        }
+    }
+
+    pub const fn from_index(i: u8) -> Self {
+        match i {
+            1 => SpriteMaskMode::Outside,
+            _ => SpriteMaskMode::Inside,
+        }
+    }
+
+    /// 大小写/下划线/空格归一后的名字解析（`inside`/`outside`）。
+    pub fn parse(s: &str) -> Option<Self> {
+        let t: String = s
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| !matches!(c, '_' | '-' | ' ' | '\t'))
+            .collect();
+        match t.as_str() {
+            "inside" | "in" | "内部" => Some(SpriteMaskMode::Inside),
+            "outside" | "out" | "外部" => Some(SpriteMaskMode::Outside),
+            _ => None,
+        }
+    }
+}
+
+/// 2D 精灵矩形遮罩组件（Unity `SpriteMask` 的几何最小子集）。
+///
+/// 同一实体上若存在启用的 [`SpriteMaskComp`]，其 `Sprite`/九宫格 quad 在
+/// **几何层**被裁到遮罩矩形内（`inside`）或矩形外（`outside`）。遮罩矩形中心
+/// 相对实体原点偏移 `(offset_x, offset_y)`，`size_x/size_y` 为全尺寸，单位与
+/// 精灵局部坐标一致（世界单位）。不做 stencil、不做 CPU 逐像素回退。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpriteMaskComp {
+    /// 遮罩全宽（世界单位）。
+    pub size_x: f32,
+    /// 遮罩全高（世界单位）。
+    pub size_y: f32,
+    /// 相对实体原点的中心偏移 X。
+    pub offset_x: f32,
+    /// 相对实体原点的中心偏移 Y。
+    pub offset_y: f32,
+    /// 裁剪模式：inside（默认）/ outside。
+    pub mode: SpriteMaskMode,
+    /// 排序层名（仅记录/编辑器展示；遮罩不单独提交绘制）。
+    pub sorting_layer: String,
+    pub enabled: bool,
+}
+
+impl Default for SpriteMaskComp {
+    fn default() -> Self {
+        Self {
+            size_x: 1.0,
+            size_y: 1.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            mode: SpriteMaskMode::Inside,
+            sorting_layer: "Default".to_string(),
+            enabled: true,
+        }
+    }
+}
+
+/// 2D 刚体组件（Unity `Rigidbody2D` 的最小子集）。
+///
+/// 速度为世界空间 XY；`gravity_scale=0` 时为纯运动学体（不加速度，但仍参与
+/// 分轴解算）。`grounded` 由 2D 求解器每帧写回，可随场景存盘。
+/// 与 3D [`RigidbodyComp`] 完全独立。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rigidbody2DComp {
+    /// 刚体类型：static 不积分 / kinematic 只按脚本速度移动并推动态 / dynamic 全积分。
+    pub body_type: BodyType2D,
+    /// 重力倍率（0 = 不受重力）。
+    pub gravity_scale: f32,
+    pub velocity_x: f32,
+    pub velocity_y: f32,
+    pub mass: f32,
+    /// 每秒线性阻尼（`v *= 1/(1+drag*dt)`）。
+    pub drag: f32,
+    /// 运行期接地标记（求解器写回；可写盘）。
+    pub grounded: bool,
+    pub enabled: bool,
+}
+
+impl Default for Rigidbody2DComp {
+    fn default() -> Self {
+        Self {
+            body_type: BodyType2D::Dynamic,
+            gravity_scale: 1.0,
+            velocity_x: 0.0,
+            velocity_y: 0.0,
+            mass: 1.0,
+            drag: 0.0,
+            grounded: false,
+            enabled: true,
+        }
+    }
+}
+
 /// 脚本绑定组件：事件名（`start`/`interact`/`tick`/`decide`/`execute`/...）+ 路径。
+///
+/// `enabled` 对应 Unity `Behaviour.enabled`：禁用后 Play 时不派发 `start`/`update`，
+/// 组件本身仍留在实体上（可从检查器重新勾选）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptComp {
     pub event: String,
     pub path: String,
     /// 绑定所在 .scene 行号（1 起）；config 合并绑定为 0。
     pub line: usize,
+    /// 组件启用状态（默认 true）。
+    pub enabled: bool,
+}
+
+impl Default for ScriptComp {
+    fn default() -> Self {
+        Self {
+            event: "start".to_string(),
+            path: String::new(),
+            line: 0,
+            enabled: true,
+        }
+    }
 }
 
 /// 盒形尺寸组件（全尺寸，不是半边长；渲染/碰撞时 /2）。
@@ -773,13 +1611,68 @@ pub struct Entity {
     pub colliders: Vec<ColliderComp>,
     pub physics: Option<PhysicsComp>,
     pub audios: Vec<AudioComp>,
+    /// 场景唯一音频监听器（Unity `AudioListener`，默认挂主相机）。
+    pub listener: Option<AudioListenerComp>,
     pub terrains: Vec<TerrainComp>,
     pub particles: Vec<ParticleComp>,
+    /// 体积云组件（P0-E；每实体可多个）。
+    pub clouds: Vec<VolumeCloudComp>,
     /// 刚体组件（每实体唯一；schema 见 component.rs）。
     pub rigidbodies: Vec<RigidbodyComp>,
+    /// Animator 组件（每实体唯一；schema 见 component.rs）。
+    pub animators: Vec<AnimatorComp>,
+    /// 旧版 Animation 组件（每实体唯一；schema 见 component.rs）。
+    pub animations: Vec<AnimationComp>,
+    /// 2D 精灵渲染（每实体唯一）。
+    pub sprites: Vec<SpriteComp>,
+    /// 2D 逐帧动画（每实体唯一）。
+    pub sprite_anims: Vec<SpriteAnimComp>,
+    /// 2D 碰撞体（AABB；每实体可多个，求解器本批取第一个启用项）。
+    pub colliders2d: Vec<Collider2DComp>,
+    /// 2D 刚体（每实体唯一；`grounded` 由求解器写回）。
+    pub bodies2d: Vec<Rigidbody2DComp>,
+    /// 2D 瓦片地图（每实体唯一；逐格提交 GPU 四边形）。
+    pub tilemaps: Vec<TilemapComp>,
+    /// 2D 动画状态机（每实体唯一；切换时改写 `sprite_anims[0]`）。
+    pub animators2d: Vec<Animator2DComp>,
+    /// 2D 精灵矩形遮罩（每实体唯一；几何裁剪同实体 Sprite/九宫格）。
+    pub masks2d: Vec<SpriteMaskComp>,
+    /// 天空组件（P0-FX；每实体可多个，数据见 scene_fx.rs）。
+    pub skies: Vec<SkyComp>,
+    /// 水面组件（P0-FX；每实体可多个）。
+    pub waters: Vec<WaterComp>,
+    /// 程序化网格组件（P0-FX：岩石/棕榈；每实体可多个）。
+    pub procedural_meshes: Vec<ProceduralMeshComp>,
+    /// P0-E：运行时生成的对象（脚本 spawn）。默认**不写 `.bscene`**，
+    /// Play 结束由 `SceneRuntime::stop` 按快照恢复。
+    pub runtime_only: bool,
 }
 
 impl Entity {
+    /// Unity `activeInHierarchy`：自身 `active` 且全部祖先 `active`。
+    ///
+    /// 深度按 32 上限截断（与 [`EntityWorld::rebuild_hierarchy`] 同口径），
+    /// 父链损坏（父不存在/成环）时按"可达祖先都 active"判定，不 panic。
+    pub fn active_in_hierarchy(&self, world: &EntityWorld) -> bool {
+        if !self.active {
+            return false;
+        }
+        let mut cur = self.parent;
+        let mut guard = 0;
+        while let Some(p) = cur {
+            let Some(parent) = world.get(p) else { break };
+            if !parent.active {
+                return false;
+            }
+            cur = parent.parent;
+            guard += 1;
+            if guard > 32 {
+                break;
+            }
+        }
+        true
+    }
+
     /// 静态检视行（对应 engine `game.rs:1786-1820` 的非运行态部分）。
     ///
     /// 运行态行（距离玩家、加载错误）依赖 `EngineGame` 运行时状态，不在此推导
@@ -966,8 +1859,15 @@ impl Entity {
         self.physics = None;
         self.audios.clear();
         self.terrains.clear();
+        self.skies.clear();
+        self.waters.clear();
+        self.procedural_meshes.clear();
         self.particles.clear();
         self.rigidbodies.clear();
+        self.sprites.clear();
+        self.sprite_anims.clear();
+        self.tilemaps.clear();
+        self.animators2d.clear();
     }
 }
 
@@ -981,6 +1881,10 @@ pub struct EntityWorld {
     pub fixed_camera: Option<CameraComp>,
     /// 对话块 id 集合（对话正文仍由 engine `Dialogue` 结构持有，scene.rs 适配）。
     pub dialogues: Vec<String>,
+    /// 场景级天空（P0-SKY）：默认 procedural，不需要每个场景摆天空 Mesh。
+    pub sky: crate::skybox::SkyboxSettings,
+    /// 场景级 2D 物理设置（层碰撞矩阵，随 .bscene 存一行 phys2d）。
+    pub phys2d: crate::physics2d::Physics2DWorld,
     pub entities: Vec<Entity>,
     /// scene_id → 首次分配的句柄（重复 id 时指向第一个，与旧 `Scene::node` 一致）。
     by_scene_id: HashMap<String, EntityId>,
@@ -994,6 +1898,9 @@ pub struct WorldSnapshot {
     pub start: [f32; 4],
     pub fixed_camera: Option<CameraComp>,
     pub dialogues: Vec<String>,
+    pub sky: crate::skybox::SkyboxSettings,
+    /// 场景级 2D 物理设置（层矩阵）。
+    pub phys2d: crate::physics2d::Physics2DWorld,
     pub entities: Vec<Entity>,
     pub next_id: u64,
 }
@@ -1016,6 +1923,8 @@ impl EntityWorld {
             start: self.start,
             fixed_camera: self.fixed_camera.clone(),
             dialogues: self.dialogues.clone(),
+            sky: self.sky.clone(),
+            phys2d: self.phys2d.clone(),
             entities: self.entities.clone(),
             next_id: self.next_id,
         }
@@ -1033,6 +1942,8 @@ impl EntityWorld {
         self.start = snapshot.start;
         self.fixed_camera = snapshot.fixed_camera.clone();
         self.dialogues = snapshot.dialogues.clone();
+        self.sky = snapshot.sky.clone();
+        self.phys2d = snapshot.phys2d.clone();
         self.entities = snapshot.entities.clone();
         self.next_id = snapshot.next_id;
 
@@ -1118,9 +2029,24 @@ impl EntityWorld {
             colliders: Vec::new(),
             physics: None,
             audios: Vec::new(),
+            listener: None,
             terrains: Vec::new(),
             particles: Vec::new(),
+            clouds: Vec::new(),
             rigidbodies: Vec::new(),
+            animators: Vec::new(),
+            animations: Vec::new(),
+            sprites: Vec::new(),
+            sprite_anims: Vec::new(),
+            colliders2d: Vec::new(),
+            bodies2d: Vec::new(),
+            tilemaps: Vec::new(),
+            animators2d: Vec::new(),
+            masks2d: Vec::new(),
+            skies: Vec::new(),
+            waters: Vec::new(),
+            procedural_meshes: Vec::new(),
+            runtime_only: false,
         };
         self.entities.push(entity);
         self.by_scene_id
@@ -1145,10 +2071,172 @@ impl EntityWorld {
         id
     }
 
+    /// 墓碑实体的 `scene_id` 哨兵：`id` 与 `entities` 下标强绑定（GAP-D2-9），
+    /// 删除只能墓碑化；运行期高频 spawn/destroy 由 [`EntityWorld::alloc`] 复用这些槽位。
+    pub const RETIRED_SCENE_ID: &'static str = "#retired";
+
+    /// 该实体是否已墓碑化（运行期销毁后）。
+    pub fn is_retired(&self, id: EntityId) -> bool {
+        self.get(id)
+            .map(|e| e.scene_id == Self::RETIRED_SCENE_ID)
+            .unwrap_or(false)
+    }
+
+    /// 运行期销毁：墓碑化（保留槽位与 id，清空组件/父子/名字）。
+    ///
+    /// 不用 `entities.retain` 硬删——那会让 `id == 下标` 失效，后续
+    /// `get(id)` 全部错位（本轮实测：子弹销毁后位置写错、存盘报「根实体不存在」）。
+    /// 返回 `true` 表示本次真的销毁了一个活实体。
+    pub fn retire(&mut self, id: EntityId) -> bool {
+        let idx = id.as_u64() as usize;
+        let Some(e) = self.entities.get_mut(idx) else {
+            return false;
+        };
+        if e.id != id || e.scene_id == Self::RETIRED_SCENE_ID {
+            return false;
+        }
+        let scene_id = std::mem::take(&mut e.scene_id);
+        if self.by_scene_id.get(&scene_id) == Some(&id) {
+            self.by_scene_id.remove(&scene_id);
+        }
+        // 子树级联：先收集再逐个墓碑化（避免借用冲突）。
+        let mut subtree = vec![id];
+        let mut i = 0;
+        while i < subtree.len() {
+            let cur = subtree[i];
+            for ent in &self.entities {
+                if ent.parent == Some(cur) {
+                    subtree.push(ent.id);
+                }
+            }
+            i += 1;
+        }
+        for sid in subtree {
+            if let Some(ent) = self.entities.get_mut(sid.as_u64() as usize) {
+                if ent.id != sid {
+                    continue;
+                }
+                let old_scene = std::mem::replace(&mut ent.scene_id, Self::RETIRED_SCENE_ID.into());
+                if self.by_scene_id.get(&old_scene) == Some(&sid) {
+                    self.by_scene_id.remove(&old_scene);
+                }
+                ent.parent = None;
+                ent.children.clear();
+                ent.level = 0;
+                ent.active = false;
+                ent.visible = false;
+                ent.mesh = None;
+                ent.scripts.clear();
+                ent.cameras.clear();
+                ent.lights.clear();
+                ent.uis.clear();
+                ent.colliders.clear();
+                ent.physics = None;
+                ent.audios.clear();
+                ent.terrains.clear();
+                ent.particles.clear();
+                ent.clouds.clear();
+                ent.skies.clear();
+                ent.waters.clear();
+                ent.procedural_meshes.clear();
+                ent.rigidbodies.clear();
+                ent.colliders2d.clear();
+                ent.bodies2d.clear();
+                ent.tilemaps.clear();
+                ent.animators2d.clear();
+                ent.collider = false;
+                ent.trigger = None;
+                ent.runtime_only = true;
+                ent.name = "（已销毁）".into();
+            }
+        }
+        self.rebuild_hierarchy();
+        true
+    }
+
+    /// 分配实体：优先复用墓碑槽位（id 不变、`id == 下标` 恒成立），否则追加。
+    /// 运行期 spawn 走这里，长时间对局的 spawn/destroy 不会无限涨实体表。
+    pub fn alloc(&mut self, scene_id: &str, name: &str, kind: EntityKind) -> EntityId {
+        let slot = self
+            .entities
+            .iter()
+            .position(|e| e.scene_id == Self::RETIRED_SCENE_ID);
+        let id = match slot {
+            Some(idx) => {
+                let id = EntityId::from_u64(idx as u64);
+                if let Some(e) = self.entities.get_mut(idx) {
+                    *e = Entity {
+                        id,
+                        scene_id: scene_id.to_string(),
+                        name: name.to_string(),
+                        kind,
+                        parent: None,
+                        children: Vec::new(),
+                        level: 0,
+                        active: true,
+                        visible: true,
+                        locked: false,
+                        transform: Transform::default(),
+                        size: [1.0, 1.0, 1.0],
+                        collider: false,
+                        trigger: None,
+                        cameras: Vec::new(),
+                        mesh: None,
+                        scripts: Vec::new(),
+                        dialogue: None,
+                        label: String::new(),
+                        color: 0x888888,
+                        ui: false,
+                        props: Vec::new(),
+                        lights: Vec::new(),
+                        uis: Vec::new(),
+                        colliders: Vec::new(),
+                        physics: None,
+                        audios: Vec::new(),
+            listener: None,
+                        terrains: Vec::new(),
+                        particles: Vec::new(),
+                        clouds: Vec::new(),
+                        rigidbodies: Vec::new(),
+                        animators: Vec::new(),
+                        animations: Vec::new(),
+                        sprites: Vec::new(),
+                        sprite_anims: Vec::new(),
+                        colliders2d: Vec::new(),
+                        bodies2d: Vec::new(),
+                        tilemaps: Vec::new(),
+                        animators2d: Vec::new(),
+                        masks2d: Vec::new(),
+                        skies: Vec::new(),
+                        waters: Vec::new(),
+                        procedural_meshes: Vec::new(),
+                        runtime_only: true,
+                    };
+                }
+                id
+            }
+            None => {
+                let id = self.insert(scene_id, name, kind);
+                if let Some(e) = self.get_mut(id) {
+                    e.runtime_only = true;
+                }
+                return id;
+            }
+        };
+        self.by_scene_id
+            .entry(scene_id.to_string())
+            .or_insert(id);
+        id
+    }
+
     pub fn get(&self, id: EntityId) -> Option<&Entity> {
         self.entities.get(id.as_u64() as usize)
     }
 
+    /// 按下标遍历（供宿主/编辑器批量读取；下标即 `EntityId` 原值）。
+    pub fn iter(&self) -> impl Iterator<Item = (usize, &Entity)> {
+        self.entities.iter().enumerate()
+    }
     pub fn get_mut(&mut self, id: EntityId) -> Option<&mut Entity> {
         self.entities.get_mut(id.as_u64() as usize)
     }
@@ -1677,6 +2765,46 @@ pub fn plan_cameras(sources: &[CameraSource<'_>], aspect: f32) -> CameraPlan {
 mod tests {
     use super::*;
 
+    /// retire/alloc：墓碑化不破坏 `id == 下标` 不变量，槽位可被下一次 spawn 复用。
+    #[test]
+    fn retire_keeps_id_index_invariant_and_slot_reuse() {
+        let mut w = EntityWorld::default();
+        let a = w.insert("a", "A", EntityKind::Group);
+        let b = w.insert("b", "B", EntityKind::Mesh);
+        let child = w.insert("b_child", "B子", EntityKind::Group);
+        w.set_parent(child, Some(b));
+        assert_eq!(a.as_u64(), 0);
+        assert_eq!(b.as_u64(), 1);
+        assert_eq!(child.as_u64(), 2);
+
+        // 父实体不存在/重复销毁都返回 false。
+        assert!(!w.retire(EntityId::from_u64(99)));
+        assert!(w.retire(b));
+        assert!(!w.retire(b), "重复销毁应失败");
+
+        // 下标不变量：live 实体 id 与下标仍然一致。
+        for (idx, e) in w.entities.iter().enumerate() {
+            assert_eq!(e.id.as_u64() as usize, idx);
+        }
+        // 墓碑：名字/组件清空，反查表不再指向它，子树一并墓碑化。
+        assert!(w.is_retired(b));
+        assert!(w.is_retired(child));
+        assert!(w.by_scene_id("b").is_none());
+        assert!(w.get(b).unwrap().mesh.is_none());
+        assert!(w.get(child).unwrap().parent.is_none());
+        assert!(!w.get(child).unwrap().active);
+
+        // 复用：alloc 拿回墓碑槽位（id 不变），且登记新 scene_id。
+        let nb = w.alloc("enemy2", "Enemy2", EntityKind::Group);
+        assert_eq!(nb.as_u64(), b.as_u64(), "应复用第一个墓碑槽位");
+        assert!(w.get(nb).unwrap().active);
+        assert!(w.get(nb).unwrap().runtime_only);
+        assert_eq!(w.by_scene_id("enemy2"), Some(nb));
+        assert!(!w.is_retired(nb));
+        // 已销毁的旧 scene_id 不复活。
+        assert!(w.by_scene_id("b").is_none());
+    }
+
     fn cam(main: bool, depth: i32, eye: [f32; 3]) -> CameraComp {
         CameraComp {
             main,
@@ -1790,6 +2918,29 @@ mod tests {
     }
 
     #[test]
+    fn camera_pitch_lifts_target_and_is_clamped() {
+        // pitch=0 必须与旧行为逐位一致（回归护栏）。
+        let flat = CameraComp::default();
+        let (_, t0) = flat.resolve_world([0.0, 1.0, 0.0], 0.0);
+        assert!((t0[1] - 1.0).abs() < 1e-6);
+
+        // 抬头 30°：前向 y = sin30 = 0.5。
+        let mut up = CameraComp::default();
+        up.pitch = 30.0_f32.to_radians();
+        let (_, t1) = up.resolve_world([0.0, 1.0, 0.0], 0.0);
+        assert!((t1[1] - 1.5).abs() < 1e-5);
+        assert!((t1[2] - 30.0_f32.to_radians().cos()).abs() < 1e-5);
+
+        // 钳制 ±89°：90°/非有限值都不允许跑到 ±1 极值之外。
+        assert!((CameraComp::clamp_pitch(120.0_f32.to_radians()) - CameraComp::PITCH_LIMIT).abs() < 1e-6);
+        assert!((CameraComp::clamp_pitch(f32::NAN)).abs() < 1e-6);
+        let mut extreme = CameraComp::default();
+        extreme.pitch = 89.5_f32.to_radians();
+        let (_, t2) = extreme.resolve_world([0.0, 0.0, 0.0], 0.0);
+        assert!(t2[1] < 1.0, "钳到 89° 后 y 分量必须 < 1");
+    }
+
+    #[test]
     fn hierarchy_levels_children_and_hier_rows() {
         let mut w = EntityWorld::new("t");
         let root = w.insert("root", "Root", EntityKind::Root);
@@ -1854,6 +3005,7 @@ mod tests {
             event: "start".into(),
             path: "scripts/x.becf".into(),
             line: 44,
+            enabled: true,
         });
         e.label = "伊蕾娜".to_string();
         drop(e);
@@ -1991,11 +3143,13 @@ mod tests {
             event: "start".into(),
             path: "a.becf".into(),
             line: 1,
+            enabled: true,
         });
         let id1 = w.get_mut(e).unwrap().add_script(ScriptComp {
             event: "interact".into(),
             path: "b.becf".into(),
             line: 2,
+            enabled: true,
         });
         assert_eq!((id0, id1), (0, 1));
         w.get_mut(e).unwrap().remove_script_at(0);
@@ -2020,6 +3174,7 @@ mod tests {
             event: "start".into(),
             path: "x".into(),
             line: 0,
+            enabled: true,
         });
         ent.label = "L".into();
         ent.ui = true;

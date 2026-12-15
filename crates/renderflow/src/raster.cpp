@@ -13,7 +13,15 @@
 
 #include "rf.h"
 
+// 2026-12-15 Android arm64 移植：SSE2/immintrin 仅 x86/x64 可用；
+// 非 x86（arm64）走 cover4 的标量等价实现（见下方 #else 分支）。
+#if defined(__x86_64__) || defined(_M_X64)
+#define BECF_HAVE_SSE2 1
 #include <immintrin.h>
+#else
+#define BECF_HAVE_SSE2 0
+#endif
+
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -182,9 +190,10 @@ inline TriScreen prep(const Tri &t, const Frame &f) {
     return s;
 }
 
-// 4 像素一组的覆盖判定（SSE2）。返回掩码，bary 结果写回 w0/w1/w2。
+// 4 像素一组的覆盖判定。返回掩码，bary 结果写回 w0/w1/w2。
 inline int cover4(float px0, float py, const TriScreen &s, float *w0, float *w1,
                   float *w2) {
+#if BECF_HAVE_SSE2
     __m128 px = _mm_setr_ps(px0, px0 + 1.0f, px0 + 2.0f, px0 + 3.0f);
     __m128 pys = _mm_set1_ps(py);
     __m128 bx = _mm_set1_ps(s.bx), by = _mm_set1_ps(s.by);
@@ -206,6 +215,23 @@ inline int cover4(float px0, float py, const TriScreen &s, float *w0, float *w1,
     __m128 m1 = _mm_cmpge_ps(e1, e);
     __m128 m2 = _mm_cmpge_ps(e2, e);
     return _mm_movemask_ps(_mm_and_ps(_mm_and_ps(m0, m1), m2));
+#else
+    // arm64/其它架构：与 SSE 分支逐表达式同序的标量实现（4 像素）。
+    int mask = 0;
+    for (int k = 0; k < 4; ++k) {
+        float px = px0 + (float)k;
+        float e0 = ((s.bx - px) * (s.cy - py) - (s.by - py) * (s.cx - px)) * s.inv_area;
+        float e1 = ((s.cx - px) * (s.ay - py) - (s.cy - py) * (s.ax - px)) * s.inv_area;
+        float e2 = 1.0f - e0 - e1;
+        w0[k] = e0;
+        w1[k] = e1;
+        w2[k] = e2;
+        if (e0 >= -kEpsBary && e1 >= -kEpsBary && e2 >= -kEpsBary) {
+            mask |= (1 << k);
+        }
+    }
+    return mask;
+#endif
 }
 
 void raster_span(const Tri &t, const TriScreen &s, const Frame &f, int y, int xa,

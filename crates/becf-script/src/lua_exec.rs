@@ -22,7 +22,9 @@ use std::time::Instant;
 
 use mlua::{Function, HookTriggers, Lua, MultiValue, Value as LVal, VmState};
 
+use crate::audio_api;
 use crate::backend::{BackendError, CompiledScript};
+use crate::component_api;
 use crate::embed::{EmbedError, EmbedErrorKind, EmbedEval, EmbedLang};
 use crate::vm::{Host, Value};
 
@@ -156,6 +158,384 @@ fn register_host_fn(lua: &Lua, name: &'static str) -> mlua::Result<()> {
     Ok(())
 }
 
+// ─────────────────────────────────────────────────────────────────────────
+// 运行期组件 / 音频对象层（事件脚本环境，即 LuaScript::new_lua）。
+//
+// 为什么所有方法都走 component_api / audio_api 的 dispatch：
+// 参数顺序、可选默认值、-1/0 失败翻错、Unity 字段名归一只能有一份实现；
+// Lua 侧若再写一套（比如自己判 -1、自己拼字段），三语言语义必然分叉。
+// dispatch 返回 Err 时这里统一抛 mlua runtime error，脚本可用 pcall 捕获。
+//
+// 注意：内嵌 `lua("...")` 走 install_embed_bridge（2D-only 契约），
+// 与本模块的事件桥 CURRENT_HOST 是两套环境，不要把组件入口加进内嵌桥。
+// ─────────────────────────────────────────────────────────────────────────
+
+/// `Entity` 冒号方法中走组件分派的名字（与 [`component_api::dispatch`] 臂一致）。
+const ENTITY_COMPONENT_METHODS: &[&str] = &[
+    "add_component",
+    "get_component",
+    "set_component",
+    "component_get",
+    "component_set",
+    "component_field",
+    "remove_component",
+    "velocity",
+    "set_velocity",
+    "jump",
+    "is_grounded",
+    "add_force",
+    // 2D 精灵（契约第 5 节）：冒号调用时 entity 由桥接层前置，dispatch 透传。
+    "sprite_set_texture",
+    "sprite_set_atlas",
+    "sprite_set_region",
+    "sprite_set_frame",
+    "sprite_frame",
+    "sprite_direction",
+    "sprite_play",
+    "sprite_pause",
+    "sprite_resume",
+    "sprite_stop",
+    "sprite_is_playing",
+    "sprite_animation_frame",
+    "sprite_sorting",
+    "sprite_flip",
+    // 网格碰撞（像素 RPG 大地图）
+    "grid_solid", "grid_blocked", "grid_size",
+];
+
+/// `Entity` 冒号方法中走音频分派的名字（与 [`audio_api::dispatch_audio`] 臂一致）。
+const ENTITY_AUDIO_METHODS: &[&str] = &[
+    "play",
+    "stop",
+    "pause",
+    "resume",
+    "play_one_shot",
+    "audio_state",
+];
+
+/// 扁平全局组件/物理函数：第一个参数是实体 id，其余参数交给 dispatch。
+const GLOBAL_ENTITY_FNS: &[&str] = &[
+    "add_component",
+    "get_component",
+    "set_component",
+    "remove_component",
+    "component_get",
+    "component_set",
+    "component_field",
+    "rigidbody_velocity",
+    "set_rigidbody_velocity",
+    "add_force",
+    "try_jump",
+    "is_grounded",
+];
+
+/// 扁平全局音频实体函数（首参 entity）。
+const GLOBAL_AUDIO_ENTITY_FNS: &[&str] = &[
+    "audio_play",
+    "audio_stop",
+    "audio_pause",
+    "audio_resume",
+    "audio_play_one_shot",
+    "audio_state",
+];
+
+/// 从 `Entity` 对象（或直接传入的数字/字符串 id）取实体 id。
+fn entity_id_of(v: &Value) -> Result<i64, String> {
+    if let Some(id) = component_api::as_entity(Some(v)) {
+        return Ok(id);
+    }
+    // Entity 表是 { id = n }（方法在 metatable 里，不会出现在原始键中）。
+    if let Value::Map(m) = v {
+        if let Some(id_v) = m.borrow().get("id") {
+            if let Some(id) = component_api::as_entity(Some(id_v)) {
+                return Ok(id);
+            }
+        }
+    }
+    Err("Entity 对象缺少数字 id（请用 Entity(id) 或 Entity.self() 构造）".into())
+}
+
+/// `set_velocity` / `add_force` 允许 `e:set_velocity(x,y,z)` 三个标量参数，
+/// 也允许 `e:set_velocity({x=,y=,z=})` / `{x,y,z}`；这里把标量三元组打包成数组，
+/// 其余形态（表/字典）原样交给 `as_vec3`。
+fn pack_triple_if_scalars(name: &str, args: &mut Vec<Value>) {
+    let wants = matches!(
+        name,
+        "set_velocity" | "set_rigidbody_velocity" | "add_force"
+    );
+    if !wants {
+        return;
+    }
+    let scalar_first = args
+        .first()
+        .map(|v| matches!(v, Value::Num(_)))
+        .unwrap_or(false);
+    if scalar_first && args.len() >= 3 {
+        let x = args[0].num();
+        let y = args[1].num();
+        let z = args[2].num();
+        args.truncate(3);
+        args[0] = Value::Arr(Rc::new(RefCell::new(vec![
+            Value::Num(x),
+            Value::Num(y),
+            Value::Num(z),
+        ])));
+    }
+}
+
+/// 注册一个 `Entity` 冒号方法：`self` 取 id，剩余参数进统一分派。
+fn register_entity_method(
+    lua: &Lua,
+    methods: &mlua::Table,
+    name: &'static str,
+) -> mlua::Result<()> {
+    let f = lua.create_function(move |lua, args: MultiValue| {
+        let mut it = args.into_iter();
+        // 冒号调用的第一个参数是 Entity 表本身。
+        let self_v = from_lua(it.next().unwrap_or(LVal::Nil));
+        let entity = entity_id_of(&self_v).map_err(mlua::Error::runtime)?;
+        let mut rest: Vec<Value> = it.map(from_lua).collect();
+        pack_triple_if_scalars(name, &mut rest);
+
+        let result = if ENTITY_AUDIO_METHODS.contains(&name) {
+            with_host(|h| audio_api::dispatch_audio(h, name, entity, &rest))
+        } else {
+            with_host(|h| component_api::dispatch(h, name, entity, &rest))
+        };
+        let out = result.map_err(mlua::Error::runtime)?;
+        to_lua(lua, &out)
+    })?;
+    methods.set(name, f)
+}
+
+/// 注册一个扁平全局实体函数：首参 entity，其余进统一分派。
+fn register_global_entity_fn(lua: &Lua, name: &'static str) -> mlua::Result<()> {
+    let f = lua.create_function(move |lua, args: MultiValue| {
+        let mut vals: Vec<Value> = args.into_iter().map(from_lua).collect();
+        let entity = component_api::as_entity(vals.first()).ok_or_else(|| {
+            mlua::Error::runtime(format!("{name}: 第一个参数必须是实体 id"))
+        })?;
+        let mut rest = vals.split_off(1);
+        pack_triple_if_scalars(name, &mut rest);
+
+        let result = if GLOBAL_AUDIO_ENTITY_FNS.contains(&name) {
+            with_host(|h| audio_api::dispatch_audio(h, name, entity, &rest))
+        } else {
+            with_host(|h| component_api::dispatch(h, name, entity, &rest))
+        };
+        let out = result.map_err(mlua::Error::runtime)?;
+        to_lua(lua, &out)
+    })?;
+    lua.globals().set(name, f)
+}
+
+/// 把 `[x,y,z]` 三元组写成 Lua 数组表。
+fn vec3_table(lua: &Lua, v: [f64; 3]) -> mlua::Result<LVal> {
+    let t = lua.create_table()?;
+    t.set(1, v[0])?;
+    t.set(2, v[1])?;
+    t.set(3, v[2])?;
+    Ok(LVal::Table(t))
+}
+
+/// `get_gravity` / `set_gravity` 全局函数（与 `Physics.gravity` 同一份宿主读写）。
+fn install_gravity_globals(lua: &Lua) -> mlua::Result<()> {
+    let get = lua.create_function(|lua, _args: MultiValue| {
+        let g = with_host(component_api::gravity);
+        vec3_table(lua, g)
+    })?;
+    lua.globals().set("get_gravity", get)?;
+
+    let set = lua.create_function(|_lua, args: MultiValue| {
+        let vals: Vec<Value> = args.into_iter().map(from_lua).collect();
+        let g = match vals.first() {
+            // 表/字典形态：{0,-18,0} 或 {x=,y=,z=}。
+            Some(v) if matches!(v, Value::Arr(_) | Value::Map(_)) => {
+                component_api::as_vec3(Some(v))
+            }
+            // 标量形态：set_gravity(0, -18, 0)。
+            _ if vals.len() >= 3 => Some([vals[0].num(), vals[1].num(), vals[2].num()]),
+            _ => None,
+        };
+        let g = g.ok_or_else(|| {
+            mlua::Error::runtime("set_gravity 需要 [x, y, z] 三元组（或 x, y, z 三个数）")
+        })?;
+        with_host(|h| component_api::set_gravity(h, g));
+        Ok(LVal::Number(1.0))
+    })?;
+    lua.globals().set("set_gravity", set)?;
+    Ok(())
+}
+
+/// 音频监听器/统计的扁平全局函数。
+fn install_audio_globals(lua: &Lua) -> mlua::Result<()> {
+    let volume_get = lua.create_function(|_lua, _args: MultiValue| {
+        let v = with_host(audio_api::listener_volume);
+        Ok(LVal::Number(v))
+    })?;
+    lua.globals().set("audio_listener_volume", volume_get)?;
+
+    let volume_set = lua.create_function(|_lua, args: MultiValue| {
+        let v = args
+            .into_iter()
+            .next()
+            .map(from_lua)
+            .unwrap_or(Value::Nil)
+            .num();
+        with_host(|h| audio_api::set_listener_volume(h, v));
+        Ok(LVal::Number(1.0))
+    })?;
+    lua.globals().set("set_audio_listener_volume", volume_set)?;
+
+    let stats = lua.create_function(|lua, _args: MultiValue| {
+        let v = with_host(audio_api::stats);
+        to_lua(lua, &v)
+    })?;
+    lua.globals().set("audio_stats", stats)?;
+    Ok(())
+}
+
+/// `Physics.gravity`：metatable 真实读写，每次访问都打宿主，不做 Lua 侧缓存。
+fn install_physics_table(lua: &Lua) -> mlua::Result<()> {
+    let physics = lua.create_table()?;
+    let mt = lua.create_table()?;
+
+    let index = lua.create_function(|lua, (_t, key): (mlua::Table, String)| {
+        if key == "gravity" {
+            let g = with_host(component_api::gravity);
+            return vec3_table(lua, g);
+        }
+        Ok(LVal::Nil)
+    })?;
+    mt.set("__index", index)?;
+
+    let newindex = lua.create_function(
+        |_lua, (t, key, value): (mlua::Table, String, LVal)| {
+            if key == "gravity" {
+                let v = from_lua(value);
+                let g = component_api::as_vec3(Some(&v)).ok_or_else(|| {
+                    mlua::Error::runtime("Physics.gravity 必须是 [x, y, z] 三元组")
+                })?;
+                with_host(|h| component_api::set_gravity(h, g));
+                return Ok(());
+            }
+            // 非 gravity 键按普通表字段落盘，避免 __newindex 吞掉其它赋值。
+            t.raw_set(key, value)?;
+            Ok(())
+        },
+    )?;
+    mt.set("__newindex", newindex)?;
+
+    physics.set_metatable(Some(mt))?;
+    lua.globals().set("Physics", physics)?;
+    Ok(())
+}
+
+/// `AudioListener.volume`：0..1 钳制由 audio_api 完成，metatable 实时读写。
+fn install_audio_listener_table(lua: &Lua) -> mlua::Result<()> {
+    let listener = lua.create_table()?;
+    let mt = lua.create_table()?;
+
+    let index = lua.create_function(|_lua, (_t, key): (mlua::Table, String)| {
+        if key == "volume" {
+            let v = with_host(audio_api::listener_volume);
+            return Ok(LVal::Number(v));
+        }
+        Ok(LVal::Nil)
+    })?;
+    mt.set("__index", index)?;
+
+    let newindex = lua.create_function(
+        |_lua, (t, key, value): (mlua::Table, String, LVal)| {
+            if key == "volume" {
+                let v = from_lua(value).num();
+                with_host(|h| audio_api::set_listener_volume(h, v));
+                return Ok(());
+            }
+            t.raw_set(key, value)?;
+            Ok(())
+        },
+    )?;
+    mt.set("__newindex", newindex)?;
+
+    listener.set_metatable(Some(mt))?;
+    lua.globals().set("AudioListener", listener)?;
+    Ok(())
+}
+
+/// `Entity(id)` 构造器与 `Entity.self()`；实例方法走共享 dispatch。
+fn install_entity_object(lua: &Lua) -> mlua::Result<()> {
+    let methods = lua.create_table()?;
+    for name in ENTITY_COMPONENT_METHODS
+        .iter()
+        .chain(ENTITY_AUDIO_METHODS.iter())
+    {
+        register_entity_method(lua, &methods, name)?;
+    }
+
+    // 所有实例共用同一张方法元表；实例自身只存 id。
+    let instance_mt = lua.create_table()?;
+    instance_mt.set("__index", methods)?;
+
+    let entity = lua.create_table()?;
+    let entity_mt = lua.create_table()?;
+
+    let ctor_mt = instance_mt.clone();
+    let ctor = lua.create_function(move |lua, args: MultiValue| {
+        let mut it = args.into_iter();
+        // __call 第一参是 Entity 表本身，id 在第二参。
+        let _entity_table = it.next();
+        let id_raw = it.next().unwrap_or(LVal::Nil);
+        let id = component_api::as_entity(Some(&from_lua(id_raw))).ok_or_else(|| {
+            mlua::Error::runtime("Entity(id) 需要数字实体 id（也接受 \"#12\" 字符串）")
+        })?;
+        let obj = lua.create_table()?;
+        obj.set("id", id as f64)?;
+        obj.set_metatable(Some(ctor_mt.clone()))?;
+        Ok(obj)
+    })?;
+    entity_mt.set("__call", ctor)?;
+    entity.set_metatable(Some(entity_mt))?;
+
+    let self_mt = instance_mt.clone();
+    let self_fn = lua.create_function(move |lua, _args: MultiValue| {
+        let id = with_host(|h| {
+            let v = h.call("entity_id", &[]);
+            component_api::as_entity(Some(&v))
+        })
+        .ok_or_else(|| mlua::Error::runtime("entity_id() 未返回有效实体 id"))?;
+        let obj = lua.create_table()?;
+        obj.set("id", id as f64)?;
+        obj.set_metatable(Some(self_mt.clone()))?;
+        Ok(obj)
+    })?;
+    entity.set("self", self_fn)?;
+
+    lua.globals().set("Entity", entity)?;
+    Ok(())
+}
+
+/// 事件脚本环境的组件/音频桥接总装（仅 `LuaScript::new_lua` 调用）。
+fn install_component_bridge(lua: &Lua) -> mlua::Result<()> {
+    // 无实体参数、且不属于组件语义的扁平函数：直接转发当前 Host。
+    register_host_fn(lua, "entity_id")?;
+    register_host_fn(lua, "physics_step")?;
+
+    for name in GLOBAL_ENTITY_FNS {
+        register_global_entity_fn(lua, name)?;
+    }
+    for name in GLOBAL_AUDIO_ENTITY_FNS {
+        register_global_entity_fn(lua, name)?;
+    }
+
+    install_gravity_globals(lua)?;
+    install_audio_globals(lua)?;
+    install_physics_table(lua)?;
+    install_audio_listener_table(lua)?;
+    install_entity_object(lua)?;
+    Ok(())
+}
+
 /// 已编译的 Lua 脚本（持有 Lua 状态与事件名集合）。
 pub struct LuaScript {
     lua: Lua,
@@ -189,8 +569,62 @@ impl LuaScript {
             "tile_at",
             "hash01",
             "world_to_screen",
+            // 屏幕 → 世界（2026-12-15）：`screen_to_world(sx, sy[, depth]) -> [wx, wy, wz]`。
+            // 2D 正交返回地平面点（depth 忽略），3D 透视按 depth 取射线（缺省=近平面）。
+            // 与 `world_to_screen` 成对：没有相机时两者都退化为全 0。
+            "screen_to_world",
             "print",
             "log",
+            // P0-H：2D HUD 文本读写（转发到宿主 ui_set_text / ui_get_text / ui_count）
+            "ui_set_text",
+            "ui_get_text",
+            "ui_count",
+            // Canvas-first 运行时 UI（2026-12-13，2D/HUD 后端，转发到同一 Host）
+            "ui_canvas",
+            "ui_node",
+            "ui_find",
+            "ui_text",
+            "ui_color",
+            "ui_font",
+            "ui_rect",
+            "ui_anchor",
+            "ui_pivot",
+            "ui_visible",
+            "ui_canvas_of",
+            "ui_clicked",
+            "ui_hover",
+            "ui_pressed",
+            "ui_dump",
+            // 2D 精灵（契约第 5 节）：全局函数，entity 可省略（省略=当前实体），
+            // 原样转发 Host::call；Entity 冒号形态见 ENTITY_COMPONENT_METHODS。
+            "sprite_set_texture",
+            "sprite_set_atlas",
+            "sprite_set_region",
+            "sprite_set_frame",
+            "sprite_frame",
+            "sprite_direction",
+            "sprite_play",
+            "sprite_pause",
+            "sprite_resume",
+            "sprite_stop",
+            "sprite_is_playing",
+            "sprite_animation_frame",
+            "sprite_sorting",
+            "sprite_flip",
+            // 输入轴（2D 控制器必备）：策略与 sprite_* 一致，原样转发 Host::call；
+            // 宿主确有三个分派臂（script_host.rs:1118-1125）。此前只有内嵌脚本
+            // （EMBED_2D_HOST_FNS）挂得上，磁盘脚本一调就是 nil。
+            "input_axis",
+            "input_axis_x",
+            "input_axis_y",
+            // 自身位置（数组 [x,y,z]）：控制器开局从场景 Transform 取出生点。
+            "self_pos",
+            // 2026-12-14 坠星之子移植：实体定位 + 大地图网格碰撞（像素 RPG 控制器用）
+            "set_pos_of",
+            "set_yaw_of",
+            "grid_solid",
+            "grid_blocked",
+            "grid_size",
         ] {
             register_host_fn(&lua, name).map_err(|e| {
                 BackendError::Compile {
@@ -201,6 +635,15 @@ impl LuaScript {
                 }
             })?;
         }
+
+        // 运行期组件/音频对象层（Entity / Physics / AudioListener）。
+        install_component_bridge(&lua).map_err(|e| BackendError::Compile {
+            backend: "lua".into(),
+            line: 0,
+            col: 0,
+            msg: format!("注册组件/音频桥接失败: {e}"),
+        })?;
+
         Ok(lua)
     }
 
@@ -388,7 +831,7 @@ mod tests {
 // ─────────────────────────────────────────────────────────────────────────
 // F 线：内嵌 `lua("...")` 真实执行器（Lua 5.4 / mlua）。
 //
-// 设计要点（契约见 内嵌脚本约定）：
+// 设计要点（契约见 docs/port/进度/F-内嵌.md）：
 // * 与事件桥 LuaScript 共用同一个 Host/黑板，但使用独立线程局部 EMBED_HOST；
 // * 类型浅转换：纯数据递归转换，函数/闭包/线程/userdata 显式报错，不静默丢弃；
 // * 3D 宿主函数注册成拒绝桩，调用即 Dim3Rejected（附函数名 + caps 名）；
@@ -420,6 +863,17 @@ const EMBED_2D_HOST_FNS: &[&str] = &[
     "json_load", "json_free", "json_get", "json_set", "json_dump",
     // 日志
     "print", "log",
+    // 2D 精灵（契约第 5 节；内嵌片段同样允许，entity 可省略）
+    "sprite_set_texture", "sprite_set_atlas", "sprite_set_region", "sprite_set_frame",
+    "sprite_frame", "sprite_direction", "sprite_play", "sprite_pause", "sprite_resume",
+    "sprite_stop", "sprite_is_playing", "sprite_animation_frame", "sprite_sorting",
+    "sprite_flip",
+    // 网格碰撞（像素 RPG 大地图）
+    "grid_solid", "grid_blocked", "grid_size",
+    // 屏幕 ↔ 世界：2D 与 3D 都要（鼠标拾取 / 点地移动），同一份快照实现。
+    // `world_to_screen` 原来登记在 3D 独占清单（当年「Lua 不碰世界坐标」），
+    // 2026-12-15 起 2D 也要它，故移出 `EMBED_DIM3_EXTRA` 改为两侧通用。
+    "world_to_screen", "screen_to_world",
 ];
 
 /// 引擎源码中明确属于 3D 场景/几何/相机/世界/投影、但不在
@@ -433,8 +887,8 @@ const EMBED_DIM3_EXTRA: &[&str] = &[
     "node_torus", "node_beam", "node_arc", "node_lathe", "node_extrude",
     // 3D 相机（:508）
     "camera_set",
-    // 3D→2D 投影；引擎注释明确「仅 BECF（3D 玩法）可调用；Lua 不碰世界坐标」（:298-299、:620）
-    "world_to_screen",
+    // 2026-12-15：`world_to_screen` 从这里移出 —— 2D 的鼠标拾取也要它，
+    // 而 3D 拒绝桩是在 2D 桥之后安装的，留着会把 2D 桥盖掉。
 ];
 
 /// 内嵌 Lua 的 3D 判定：共享显式清单 + 节点类型 + 引擎几何/世界/相机/投影。
@@ -748,3 +1202,4 @@ pub fn embed_eval() -> Option<Box<dyn EmbedEval>> {
         }
     }
 }
+

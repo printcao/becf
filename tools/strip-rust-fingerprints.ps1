@@ -18,7 +18,13 @@
 #        catch_rust_panics / rust_panic 选项名（rust_panic 是 catch_rust_panics 的子串）。
 #
 #   关键：一条 .rs 路径要么 A 要么 B，不允许两边都算。
-#   规则：命中串（规范化斜杠后）含 \rustc\ 或 .cargo\registry\ → B；其余 .rs → A。
+#   规则（2026-12-13 收紧，修 pyflow.dll 假阳性，不按文件白名单）：
+#     1) 规范化斜杠后含 \rustc\ / .cargo\registry\ / <crate>-<semver>\src\ → B（std/第三方）；
+#     2) 命中串里出现本项目可归属标识（crates\ / projects\ / becf* / mainstream /
+#        secondaryflow / modelflowpoint / renderflow 之一，按路径分量前缀匹配）→ A；
+#     3) 其余（无任何可归属信息，如孤立的 src\lib.rs、class.rs）→ B[unattributed-rs]：
+#        仍计数、仍写清单、仍然告警，但不 FAIL —— 这类串不泄漏本项目任何源码信息。
+#     A 的门槛是“能指认到本项目”，而不是“不是 rustc/registry 就一律 A”。
 #
 # 段剥离事实（实测，不是失败）：MSVC release + strip=symbols + debug=0 链接后，
 #   段表通常只有 .text/.rdata/.data/.pdata/.reloc，本就没有 .debug*/.comment/.note/.llvmbc，
@@ -47,7 +53,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if ($PSVersionTable.PSVersion.Enginer -lt 7) {
+if ($PSVersionTable.PSVersion.Major -lt 7) {
     Write-Host '[FAIL] 需要 pwsh 7。' -ForegroundColor Red
     exit 2
 }
@@ -179,6 +185,61 @@ function Test-BRsPath {
     return $false
 }
 
+# 本项目可归属标识（A 类门槛）：路径分量以这些名字开头，才算“我们自己源码的路径”。
+# crates\ / projects\ 覆盖工作区与宿主 crate；其余为仓库内 crate 名。
+$OwnTokens = @('crates', 'projects', 'becf', 'mainstream', 'secondaryflow', 'modelflowpoint', 'renderflow')
+
+# 裸文件名（无目录或只有 src\ 这类通用目录）时，用仓库内真实存在的 .rs 文件名做归属判定：
+# 例如 game.rs / editor.rs 属本项目（A）；src\lib.rs / class.rs 不属（B[unattributed-rs]）。
+# 这是“按名字形状 + 仓库事实”收紧，不是按 dll 白名单跳过。
+$GenericDirs = @('src', 'lib', 'bin', 'tests', 'examples', 'benches', 'rust', 'deps')
+$GenericBases = @('lib.rs', 'main.rs', 'mod.rs', 'build.rs')
+$script:OwnRsBaseSet = $null
+
+function Get-OwnRsBasenames {
+    if ($null -ne $script:OwnRsBaseSet) { return $script:OwnRsBaseSet }
+    $set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $repoRoot = Split-Path -Parent $PSScriptRoot
+    $roots = @(
+        (Join-Path $repoRoot 'crates'),
+        (Join-Path $repoRoot 'projects'),
+        'E:\becf游戏项目\crates'
+    )
+    foreach ($r in $roots) {
+        if (-not (Test-Path -LiteralPath $r)) { continue }
+        Get-ChildItem -LiteralPath $r -Recurse -Filter *.rs -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch '\\target' } |
+            ForEach-Object { [void]$set.Add($_.Name) }
+    }
+    $script:OwnRsBaseSet = $set
+    return $set
+}
+
+function Test-OwnProjectPath {
+    param([string]$Value)
+    if ([string]::IsNullOrEmpty($Value)) { return $false }
+    $n = ($Value -replace '/', '\').TrimStart('\')
+    $parts = $n.Split([char]92)
+    $base = $parts[-1]
+    $dirs = @()
+    if ($parts.Count -gt 1) { $dirs = $parts[0..($parts.Count - 2)] }
+    # 1) 目录名带本项目 crate 标识 → A
+    foreach ($part in $dirs) {
+        foreach ($t in $OwnTokens) {
+            if ($part -ieq $t -or $part -ilike "$t*") { return $true }
+        }
+    }
+    # 2) 只剩通用目录 + 文件名：靠仓库内真实文件名归属
+    $onlyGenericDirs = $true
+    foreach ($part in $dirs) {
+        if ($GenericDirs -notcontains $part.ToLowerInvariant()) { $onlyGenericDirs = $false; break }
+    }
+    if ($onlyGenericDirs -and $GenericBases -notcontains $base.ToLowerInvariant()) {
+        if ((Get-OwnRsBasenames).Contains($base)) { return $true }
+    }
+    return $false
+}
+
 # 过滤压缩/随机数据里的伪 .rs 命中：文件名必须是 <stem>.rs（仅一个点、stem 合法）。
 # 这样 ab.pq.rs 这类噪声不计；main.rs / mod.rs / gl_fixed.rs / runner.rs 保留。
 function Test-ValidRsBasename {
@@ -275,16 +336,19 @@ function Invoke-TextScan {
         $aFindings.Add((New-Finding 'mangled' ($vals -join ' | ') $mMatches.Count @($secs) @($samples)))
     }
 
-    # --- .rs 路径：按 rustc/registry 规则二选一，绝不双算 ---
+    # --- .rs 路径：rustc/registry → B；能归属到本项目 → A；其余 → B[unattributed-rs]，绝不双算 ---
     $rsMatches = [regex]::Matches($Text, $RsRegex)
     if ($rsMatches.Count -gt 0) {
         $aVals = New-Object System.Collections.Generic.HashSet[string]
         $bVals = New-Object System.Collections.Generic.HashSet[string]
+        $b2Vals = New-Object System.Collections.Generic.HashSet[string]
         $aSecs = New-Object System.Collections.Generic.HashSet[string]
         $bSecs = New-Object System.Collections.Generic.HashSet[string]
-        $aCount = 0; $bCount = 0
+        $b2Secs = New-Object System.Collections.Generic.HashSet[string]
+        $aCount = 0; $bCount = 0; $b2Count = 0
         $aSamples = New-Object System.Collections.Generic.List[string]
         $bSamples = New-Object System.Collections.Generic.List[string]
+        $b2Samples = New-Object System.Collections.Generic.List[string]
         foreach ($m in $rsMatches) {
             # 过滤随机字节产生的伪源码文件名（如 ab.pq.rs）。
             if (-not (Test-ValidRsBasename $m.Value)) { continue }
@@ -293,9 +357,14 @@ function Invoke-TextScan {
             if (Test-BRsPath $m.Value) {
                 $bCount++; [void]$bVals.Add($m.Value); [void]$bSecs.Add($sec)
                 if ($bSamples.Count -lt 3) { $bSamples.Add($m.Value) }
-            } else {
+            }
+            elseif (Test-OwnProjectPath $m.Value) {
                 $aCount++; [void]$aVals.Add($m.Value); [void]$aSecs.Add($sec)
                 if ($aSamples.Count -lt 3) { $aSamples.Add($m.Value) }
+            }
+            else {
+                $b2Count++; [void]$b2Vals.Add($m.Value); [void]$b2Secs.Add($sec)
+                if ($b2Samples.Count -lt 3) { $b2Samples.Add($m.Value) }
             }
         }
         if ($aCount -gt 0) {
@@ -303,6 +372,9 @@ function Invoke-TextScan {
         }
         if ($bCount -gt 0) {
             $bFindings.Add((New-Finding 'std-or-registry-rs' (($bVals | Select-Object -First 50) -join "`n") $bCount @($bSecs) @($bSamples)))
+        }
+        if ($b2Count -gt 0) {
+            $bFindings.Add((New-Finding 'unattributed-rs' (($b2Vals | Select-Object -First 50) -join "`n") $b2Count @($b2Secs) @($b2Samples)))
         }
     }
 

@@ -140,6 +140,14 @@ pub struct Framebuffer {
     cpu_render_allowed: bool,
     /// UV 段因 GPU/外部后端缺失且禁止 CPU 回退而被跳过的粘性错误（take 后清空）。
     uv_block_error: Option<String>,
+    /// 当前提交用的 mvp 是否为正交投影（`w` 恒为 1）。
+    /// 正交下 `1/w` 对所有顶点都是 1，深度全等 → 深度比较（越大越近、初值 0）里
+    /// 先画的天空（depthWrite=true）会把之后所有网格/精灵整块剔掉，表现为"只有天空"。
+    /// 因此正交时后端必须改用裁剪 z 造深度，见 [`crate::raster_ext::GpuRaster::set_ortho_projection`]。
+    proj_ortho: bool,
+    /// 下一批三角形是否开深度测试（2D 精灵段显式关掉）。`begin` 会重置 GL 状态，
+    /// 所以在 [`Self::gpu_begin_if_needed`] 里按本字段重新下发。
+    depth_test_on: bool,
     /// 多线程分块光栅：开启后 3D 三角先入队，flush 时按 y 带并行光栅。
     mt_enabled: bool,
     mt_threads: usize,
@@ -203,6 +211,10 @@ pub struct Framebuffer {
     /// 因而不做 glReadPixels/composite_readback 整帧回读，`cpu_readback_pixels` 不增加；
     /// 最终像素驻留 GPU，`pixels` 内容不保证有效、禁止用于 capture。会话级，不随 clear 重置。
     direct_present: bool,
+    /// softbuffer/CPU-chrome 诊断：true 时 2D 三角（文字/顶点色四边形）跳过 GPU/外部
+    /// 光栅队列，直接走 CPU 逐像素光栅。仅由引擎在非直显的 chrome/UI 阶段临时打开，
+    /// 3D 场景阶段必须关闭。默认 false（行为不变）。
+    cpu_2d_force: bool,
     /// capture 离屏锁定（默认 false）。true 时禁止开启 direct（`--capture` 必须回读）。
     capture_locked: bool,
     /// `pixels` 当前是否持有有效帧。普通 clear/回读成功后置 true；直显不回读
@@ -382,13 +394,20 @@ fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     crc
 }
 
-fn adler32_update(mut a: u32, data: &[u8]) -> u32 {
-    let mut b = 0u32;
+/// Adler-32 增量更新。
+///
+/// **坑（2026-12-15 修）**：旧实现每次调用都把 `b` 归零，只有「整个流一次喂完」
+/// （< 64KB，即小图）才对；一旦走 `chunks(65535)` 多块，adler 就错，写出的 PNG
+/// 用 PIL/zlib 解会报 `incorrect data check`。改成从打包值里取出 `a`/`b` 继续累加。
+fn adler32_update(mut s: u32, data: &[u8]) -> u32 {
+    let mut a = s & 0xFFFF;
+    let mut b = s >> 16;
     for &x in data {
         a = (a + x as u32) % 65521;
         b = (b + a) % 65521;
     }
-    (b << 16) | a
+    s = (b << 16) | a;
+    s
 }
 
 /// C18：把源色 `src_rgb`（`0x00RRGGBB`）以源 alpha `src_a` 做 straight-alpha
@@ -626,6 +645,8 @@ impl Framebuffer {
             gpu_fatal: None,
             cpu_render_allowed: true,
             uv_block_error: None,
+            proj_ortho: false,
+            depth_test_on: true,
             mt_enabled: false,
             mt_threads: 1,
             queue: Vec::new(),
@@ -649,6 +670,7 @@ impl Framebuffer {
             ui_quads: Vec::new(),
             cpu_offscreen_pixels: 0,
             direct_present: false,
+            cpu_2d_force: false,
             capture_locked: false,
             pixels_valid: true,
             gpu_readback_ms: 0.0,
@@ -768,6 +790,21 @@ impl Framebuffer {
         }
     }
 
+    /// 把当前主帧写成 PNG（验收/诊断用；`pixels` 是 XRGB8888，导出时 alpha 置 255）。
+    ///
+    /// 与 `--capture` 落盘用的是同一个 [`encode_rgba_png`]，因此同一帧两条路径逐字节一致。
+    pub fn save_png(&self, path: &str) -> Result<(), String> {
+        let mut rgba = vec![0u32; self.pixels.len()];
+        for (i, &p) in self.pixels.iter().enumerate() {
+            rgba[i] = 0xFF00_0000 | (p & 0x00FF_FFFF);
+        }
+        let png = encode_rgba_png(self.width as u32, self.height as u32, &rgba)?;
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(path, png).map_err(|e| format!("写 {path} 失败：{e}"))
+    }
+
     /// 开启/关闭多线程分块光栅。threads 会被夹到 [1,12]；1 表示走同一套
     /// 带内光栅代码的单线程路径（用于 ST/MT 像素一致性对照）。
     pub fn set_mt(&mut self, enabled: bool, threads: usize) {
@@ -859,6 +896,19 @@ impl Framebuffer {
     /// 当前 GPU 后端标识（未挂载为 None）。
     pub fn gpu_backend(&self) -> Option<&str> {
         self.gpu.as_ref().map(|g| g.name())
+    }
+
+    /// 本帧实际 draw call 数（运行日志用；未挂 GPU 时为 0）。
+    pub fn gpu_draw_calls(&self) -> u64 {
+        self.gpu.as_ref().map(|g| g.frame_draw_calls()).unwrap_or(0)
+    }
+
+    /// 适配器信息（运行日志用）。
+    pub fn gpu_info_line(&self) -> Option<String> {
+        self.gpu
+            .as_ref()
+            .and_then(|g| g.info_line())
+            .map(|s| s.to_string())
     }
 
     /// 当前 GPU 后端短标识（`"vk"`/`"gl"`；未挂载为 None）。
@@ -1093,6 +1143,9 @@ impl Framebuffer {
         let px = &self.pixels;
         if let Some(api) = &mut self.gpu {
             api.begin(w, h, px, clip);
+            // begin 会重置 GL 状态（深度测试默认开），按调用方意图重新下发；
+            // 正交（2D 视图）按画序呈现，深度测试不开。
+            api.set_depth_test(self.depth_test_on && !self.proj_ortho);
         }
     }
 
@@ -1325,6 +1378,16 @@ impl Framebuffer {
         if self.gpu.is_some() {
             self.gpu_pending = true;
         }
+    }
+
+    /// 临时强制 2D 三角走 CPU 光栅（softbuffer chrome/UI 阶段用）。
+    ///
+    /// 与直显无关：仅影响 [`tri_clip_uv`](Self::tri_clip_uv) /
+    /// [`tri_clip_g`](Self::tri_clip_g) 是否进入 GPU/外部队列。引擎在非直显的
+    /// 背景 chrome 与面板/文字 chrome 阶段置 true，进入 3D 场景渲染前复位 false。
+    /// 默认 false，不改变既有 GPU 路径。
+    pub fn set_cpu_2d_force(&mut self, on: bool) {
+        self.cpu_2d_force = on;
     }
 
     /// 开启/关闭直显帧模式（默认 `false`，会话级，不随 `clear` 重置）。
@@ -2514,8 +2577,67 @@ impl Framebuffer {
         ]
     }
 
+    /// Android 黑屏取证：前 4 个世界三角形打印 mvp/世界/裁剪坐标，定位投影退化。
+    #[cfg(target_os = "android")]
+    fn dbg_world_mvp(&self, mvp: &Mat4, a: Vec3, b: Vec3, c: Vec3, tag: &str) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        if n >= 4 {
+            return;
+        }
+        let pa = Self::project(mvp, a);
+        let pb = Self::project(mvp, b);
+        let pc = Self::project(mvp, c);
+        let m = &mvp.m;
+        eprintln!(
+            "[mvp-dbg] {tag} #{n} persp={} world a=({:.2},{:.2},{:.2}) b=({:.2},{:.2},{:.2}) c=({:.2},{:.2},{:.2}) clip a=({:.3},{:.3},{:.3},{:.3}) b=({:.3},{:.3},{:.3},{:.3}) c=({:.3},{:.3},{:.3},{:.3})",
+            (m[2][3].abs() > 1e-6),
+            a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z,
+            pa[0], pa[1], pa[2], pa[3], pb[0], pb[1], pb[2], pb[3], pc[0], pc[1], pc[2], pc[3]
+        );
+        eprintln!(
+            "[mvp-dbg] {tag} m=[{:.4},{:.4},{:.4},{:.4}; {:.4},{:.4},{:.4},{:.4}; {:.4},{:.4},{:.4},{:.4}; {:.4},{:.4},{:.4},{:.4}]",
+            m[0][0], m[0][1], m[0][2], m[0][3],
+            m[1][0], m[1][1], m[1][2], m[1][3],
+            m[2][0], m[2][1], m[2][2], m[2][3],
+            m[3][0], m[3][1], m[3][2], m[3][3]
+        );
+    }
+
+    /// 记录本批三角形的投影类型（正交/透视），变化时通知 GPU 后端。
+    ///
+    /// 正交投影的 `mvp` 里 `w` 行是 `(0,0,0,1)`（`m[2][3]=0, m[3][3]=1`），透视是
+    /// `m[2][3]=±1`。只有变化时才下发，热路径上是一次 bool 比较。
+    #[inline]
+    fn note_projection(&mut self, mvp: &Mat4) {
+        let ortho = mvp.m[2][3].abs() < 1e-6 && (mvp.m[3][3] - 1.0).abs() < 1e-6;
+        if ortho == self.proj_ortho {
+            return;
+        }
+        self.proj_ortho = ortho;
+        if let Some(api) = &mut self.gpu {
+            api.set_ortho_projection(ortho);
+            // 正交（2D 视图）没有可用的深度序：透视角与正交角的三角形会落进同一个
+            // GPU 批次，深度值口径不同（`1/w` vs 裁剪 z），按深度比较只会互相判掉。
+            // 2D 视图一律按画序（天空→网格→精灵→地形）呈现，深度测试关掉。
+            api.set_depth_test(self.depth_test_on && !ortho);
+        }
+    }
+
+    /// 开/关深度测试（GPU 后端转发；CPU 路径忽略）。2D 精灵段用它把深度竞争关掉。
+    pub fn set_depth_test(&mut self, on: bool) {
+        self.depth_test_on = on;
+        if let Some(api) = &mut self.gpu {
+            api.set_depth_test(on);
+        }
+    }
+
     /// 世界空间三角形，带深度测试。mvp = view_proj（不含 model，调用方先变换）。
     pub fn tri_world(&mut self, mvp: &Mat4, a: Vec3, b: Vec3, c: Vec3, color: Color) {
+        #[cfg(target_os = "android")]
+        self.dbg_world_mvp(mvp, a, b, c, "flat");
+        self.note_projection(mvp);
         let ca = Self::project(mvp, a);
         let cb = Self::project(mvp, b);
         let cc = Self::project(mvp, c);
@@ -2524,6 +2646,9 @@ impl Framebuffer {
 
     /// 带逐顶点光照的三角形：三个顶点颜色线性插值（Gouraud）。
     pub fn tri_world_g(&mut self, mvp: &Mat4, a: Vec3, ca: Color, b: Vec3, cb: Color, c: Vec3, cc: Color) {
+        #[cfg(target_os = "android")]
+        self.dbg_world_mvp(mvp, a, b, c, "gouraud");
+        self.note_projection(mvp);
         let pa = Self::project(mvp, a);
         let pb = Self::project(mvp, b);
         let pc = Self::project(mvp, c);
@@ -2571,7 +2696,7 @@ impl Framebuffer {
     }
 
     fn tri_clip_g(&mut self, ca: [f32; 4], cola: Color, cb: [f32; 4], colb: Color, cc: [f32; 4], colc: Color) {
-        if self.ext.is_some() || self.gpu.is_some() {
+        if !self.cpu_2d_force && (self.ext.is_some() || self.gpu.is_some()) {
             self.ext_flat(
                 &ca,
                 &cb,
@@ -2655,6 +2780,7 @@ impl Framebuffer {
             self.tri_world_g(mvp, a, ca, b, cb, c, cc);
             return;
         }
+        self.note_projection(mvp);
         if self.ext.is_some() || self.gpu.is_some() {
             // renderflow 无逐三角 alpha 通道；半透明贴片在 C++ 后端跳过。
             return;
@@ -2753,6 +2879,7 @@ impl Framebuffer {
         if self.uv_cpu_blocked("tri_world_uv") {
             return;
         }
+        self.note_projection(mvp);
         let ca = Self::project(mvp, a);
         let cb = Self::project(mvp, b);
         let cc = Self::project(mvp, c);
@@ -2767,7 +2894,7 @@ impl Framebuffer {
     ///
     /// - GPU（gl/vk）：调 [`GpuRaster::tri_uv3`]，由固定管线做顶点色插值（最终呈现路径）。
     /// - 外部 C++ renderflow：其 UV FFI 只有单 tint、无逐顶点色 ABI，暂退化为三色平均，
-    ///   待 FFI 扩展（见 `光照插值说明` 补丁请求）。
+    ///   待 FFI 扩展（见 `docs/port/L-第12轮-光照插值.md` 补丁请求）。
     /// - CPU 光栅（显式 `BECF_RENDER_BACKEND=rust` 或离线单测）：MT 队列与立即路径都做
     ///   三角形内重心插值（[`bary_rgb`]），不再把三色压成一个常量 tint。CPU 仅用于离线
     ///   对照/诊断，运行时不作为最终呈现；GPU 缺失且禁止 CPU 回退时直接跳过并记录错误。
@@ -2793,6 +2920,7 @@ impl Framebuffer {
         if self.uv_cpu_blocked("tri_world_uv_vc") {
             return;
         }
+        self.note_projection(mvp);
         let ca = Self::project(mvp, a);
         let cb = Self::project(mvp, b);
         let cc = Self::project(mvp, c);
@@ -2859,6 +2987,7 @@ impl Framebuffer {
         if self.uv_cpu_blocked("tri_world_uv_add") {
             return;
         }
+        self.note_projection(mvp);
         let ca = Self::project(mvp, a);
         let cb = Self::project(mvp, b);
         let cc = Self::project(mvp, c);
@@ -2968,7 +3097,9 @@ impl Framebuffer {
         tint: u32,
         vertex_colors: Option<[u32; 3]>,
     ) {
-        if self.ext.is_some() || self.gpu.is_some() {
+        // softbuffer chrome 阶段 cpu_2d_force=true：文字字形直接 CPU 光栅，
+        // 避免入 GL 队列后被交替的 CPU 矩形反复 flush 整帧回读。
+        if !self.cpu_2d_force && (self.ext.is_some() || self.gpu.is_some()) {
             // 外部/GPU 后端只支持常量 tint；逐顶点色由调用方在进入前分流
             // （GPU→tri_uv3，ext→平均退化），这里不应收到 Some。
             debug_assert!(vertex_colors.is_none());
@@ -3695,6 +3826,79 @@ mod uv_gouraud_tests {
         assert_eq!((px >> 16) & 0xFF, 156, "R={px:#08x}");
         assert_eq!((px >> 8) & 0xFF, 156, "G={px:#08x}");
         assert_eq!(px & 0xFF, 156, "B={px:#08x}");
+    }
+
+    /// 正交投影：必须把「正交」通知 GPU 后端并关掉深度测试；回到透视后恢复。
+    ///
+    /// 背景：正交下 `w` 恒为 1，深度若仍取 `1/w` 则全等，先画的天空（depthWrite）
+    /// 会把之后所有网格/精灵整块判掉——无头抓帧曾因此只剩天空。
+    #[test]
+    fn ortho_projection_disables_depth_test_for_gpu() {
+        use std::sync::{Arc, Mutex};
+
+        struct ProjGpu {
+            ortho: Arc<Mutex<Vec<bool>>>,
+            depth_test: Arc<Mutex<Vec<bool>>>,
+        }
+        impl GpuRaster for ProjGpu {
+            fn name(&self) -> &str { "proj-gpu" }
+            fn begin(&mut self, _w: i32, _h: i32, _p: &[u32], _c: (f32, f32, f32, f32)) {}
+            fn set_ortho_projection(&mut self, on: bool) {
+                self.ortho.lock().unwrap().push(on);
+            }
+            fn set_depth_test(&mut self, on: bool) {
+                self.depth_test.lock().unwrap().push(on);
+            }
+            fn tri_flat3(&mut self, _a: [f32; 4], _b: [f32; 4], _c: [f32; 4], _c0: u32, _c1: u32, _c2: u32) {}
+            fn tri_uv(&mut self, _a: [f32; 4], _b: [f32; 4], _c: [f32; 4], _ua: f32, _va: f32, _ub: f32, _vb: f32, _uc: f32, _vc: f32, _t: &Texture, _tint: u32) {}
+            fn end_frame(&mut self, _pixels: &mut [u32]) -> RfStats {
+                RfStats::default()
+            }
+        }
+
+        let ortho = Arc::new(Mutex::new(Vec::new()));
+        let depth = Arc::new(Mutex::new(Vec::new()));
+        let mut fb = Framebuffer::new(64, 64);
+        fb.attach_gpu_raster(Box::new(ProjGpu {
+            ortho: ortho.clone(),
+            depth_test: depth.clone(),
+        }));
+        let tex = white_tex();
+        let tri = |fb: &mut Framebuffer, mvp: &Mat4| {
+            fb.tri_world_g(
+                mvp,
+                Vec3::new(-1.0, -1.0, 0.0),
+                0x00FF0000,
+                Vec3::new(1.0, -1.0, 0.0),
+                0x00FF0000,
+                Vec3::new(0.0, 1.0, 0.0),
+                0x00FF0000,
+            );
+            fb.tri_world_uv(
+                mvp,
+                Vec3::new(-1.0, -1.0, 0.0), Vec3::new(1.0, -1.0, 0.0), Vec3::new(0.0, 1.0, 0.0),
+                0.0, 0.0, 1.0, 0.0, 1.0, 1.0, &tex, 0,
+            );
+        };
+
+        // 透视（初始态）：不下发正交标志（只做一次 bool 比较）；深度测试保持开。
+        tri(&mut fb, &Mat4::perspective(1.0, 1.0, 0.1, 100.0));
+        assert!(ortho.lock().unwrap().is_empty());
+        assert_eq!(*depth.lock().unwrap().last().unwrap(), true);
+
+        // 正交：通知 true 且深度测试关掉（2D 视图按画序呈现）。
+        tri(&mut fb, &Mat4::orthographic(4.0, 3.0, 0.1, 100.0));
+        assert_eq!(*ortho.lock().unwrap(), vec![true]);
+        assert_eq!(*depth.lock().unwrap().last().unwrap(), false);
+
+        // 同一投影重复提交不得反复下发（热路径只做一次 bool 比较）。
+        tri(&mut fb, &Mat4::orthographic(4.0, 3.0, 0.1, 100.0));
+        assert_eq!(ortho.lock().unwrap().len(), 1);
+
+        // 回到透视：正交标志复位、深度测试恢复。
+        tri(&mut fb, &Mat4::perspective(1.0, 1.0, 0.1, 100.0));
+        assert_eq!(*ortho.lock().unwrap(), vec![true, false]);
+        assert_eq!(*depth.lock().unwrap().last().unwrap(), true);
     }
 
     /// GPU 后端：tri_world_uv_vc 必须把三个顶点色与 depth_write 原样转发给 tri_uv3，

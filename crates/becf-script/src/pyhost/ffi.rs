@@ -578,7 +578,7 @@ unsafe fn initialize(api: &PyApi, home: &Path) -> Result<(), String> {
     }
 
     // 排障证据（仅 BECF_PY_DEBUG=1 时输出）：实际 PYTHONHOME/PYTHONPATH、
-    // python311.dll 模块句柄、冒烟源码。供 Python 运行时验证 取证。
+    // python311.dll 模块句柄、冒烟源码。供 docs/验收/E-python运行时.md 取证。
     if std::env::var_os("BECF_PY_DEBUG").is_some() {
         eprintln!(
             "[py-init] home={} PYTHONHOME={} PYTHONPATH={} dll_handle={:p} smoke=\"import json, sys, becf\\n\" start=257",

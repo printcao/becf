@@ -1,6 +1,6 @@
 //! renderflow.dll —— C++ 渲染后端（Rust 薄壳 + C++ 核心）。
 //!
-//! 分层（资产与产物格式 第 15 节）：
+//! 分层（docs/port/00-资产与产物架构.md 第 15 节）：
 //! * C++（`src/raster.cpp`，build.rs 用 cc crate `cpp(true)` 直编）承担光栅化
 //!   热点：裁剪矩形、深度缓冲、顶点色/透视 UV、纹理采样与 alpha 混合、
 //!   4 像素 SSE2 覆盖判定、按 tile 多线程分块。

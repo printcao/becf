@@ -46,7 +46,7 @@ pub const FLAG_ENCRYPTED: u32 = 0x1;
 /// flags bit1：混淆（保留，未实现）。
 pub const FLAG_OBFUSCATED: u32 = 0x2;
 
-/// 段类型。数值与 `资产与产物格式` 第 2 节一致。
+/// 段类型。数值与 `docs/port/00-资产与产物架构.md` 第 2 节一致。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum SegKind {

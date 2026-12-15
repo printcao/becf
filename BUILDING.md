@@ -127,7 +127,6 @@ cargo run -p becf
 | `crates/becf-script` | BECF / Lua / Python 脚本 VM 接入 |
 | `crates/mainstream` | 主运行时 DLL |
 | `crates/secondaryflow` | 次级运行时 DLL |
-| `crates/secondaryflow/libs/libs.bin` | 公开构建的空内嵌库容器；游戏专用库不进入引擎 |
 | `crates/launcher` | `becf.exe` 启动器 |
 | `manual/` | 引擎教程 |
 | `tools/` | 通用构建、运行、打包与诊断脚本 |

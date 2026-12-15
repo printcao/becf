@@ -48,7 +48,19 @@ pub struct Prefab {
 
 impl Prefab {
     /// 把 `world` 里 `root` 的子树存成模板。子节点按世界数组顺序展开（稳定）。
+    ///
+    /// 默认**不含**运行时对象（`Entity::runtime_only`）及其子树，见
+    /// [`Prefab::from_world_opts`]。
     pub fn from_world(world: &EntityWorld, root: EntityId) -> Result<Self, String> {
+        Self::from_world_opts(world, root, false)
+    }
+
+    /// 带选项：`include_runtime=true` 时连运行时对象一起存（编辑器"显式保存"）。
+    pub fn from_world_opts(
+        world: &EntityWorld,
+        root: EntityId,
+        include_runtime: bool,
+    ) -> Result<Self, String> {
         let root_e = world.get(root).ok_or("根实体不存在")?;
         // 子树集合（含自身）。
         let mut subtree: Vec<EntityId> = vec![root];
@@ -56,7 +68,7 @@ impl Prefab {
         while i < subtree.len() {
             let cur = subtree[i];
             for e in &world.entities {
-                if e.parent == Some(cur) {
+                if e.parent == Some(cur) && (include_runtime || !e.runtime_only) {
                     subtree.push(e.id);
                 }
             }
@@ -153,10 +165,15 @@ impl Prefab {
             let id = world.insert(&scene_id, &node.name, node.kind);
             {
                 let e = world.get_mut(id).ok_or("插入失败")?;
+                // 同 kind 的第几个快照：0 = 复用已存在实例（Mesh/Collider），1+ = 追加实例。
+                let mut seq: std::collections::BTreeMap<&'static str, usize> =
+                    std::collections::BTreeMap::new();
                 for cd in &node.components {
-                    // Transform 写既有实例；其余加默认实例后填字段。
-                    cd.apply_to(e)
+                    // Transform 写既有实例；其余按出现顺序逐条还原（多实例保序）。
+                    let nth = *seq.get(cd.kind.as_str()).unwrap_or(&0);
+                    cd.apply_to_seq(e, nth)
                         .map_err(|err| format!("节点 {} 组件还原失败: {err}", node.local_id))?;
+                    seq.insert(cd.kind.as_str(), nth + 1);
                 }
             }
             world.set_parent(id, parent_id);
@@ -232,9 +249,18 @@ impl Prefab {
                         .ok_or_else(|| format!("{ln}: 未知组件种类 {:?}", toks.get(2)))?;
                     let sch = component::schema(kind);
                     let slot = comps.entry(local).or_default();
-                    let idx = match slot.iter().position(|c| c.kind == kind) {
-                        Some(i) => i,
-                        None => {
+                    // 多实例（Script/Collider/Camera/Light/Cloud…）：**一行一个实例**，
+                    // 按出现顺序追加。Transform 是固有组件，多行只覆盖同一实例（不会出现第二个）。
+                    let idx = match kind {
+                        ComponentKind::Transform => match slot.iter().position(|c| c.kind == kind) {
+                            Some(i) => i,
+                            None => {
+                                let values = sch.fields.iter().map(|f| f.default_value()).collect();
+                                slot.push(ComponentData { kind, values });
+                                slot.len() - 1
+                            }
+                        },
+                        _ => {
                             let values = sch.fields.iter().map(|f| f.default_value()).collect();
                             slot.push(ComponentData { kind, values });
                             slot.len() - 1
@@ -561,5 +587,149 @@ mod tests {
         assert_eq!(back.nodes[0].components.len(), ComponentKind::all().len());
         // 含空格文本重新加引号后仍能读回。
         assert!(text.contains("\"开始 游戏\""));
+    }
+
+    #[test]
+    fn camera_pitch_is_written_only_when_nonzero_and_roundtrips() {
+        let mut w = EntityWorld::new("t");
+        let id = w.insert("cam", "相机", EntityKind::Camera);
+        {
+            let e = w.get_mut(id).unwrap();
+            component::add_default(e, ComponentKind::Camera).unwrap();
+        }
+        // 默认 0° 不写 token：老场景逐字节不变（M-B 兼容性护栏）。
+        let flat = Prefab::from_world(&w, id).unwrap().to_text();
+        assert!(
+            !flat.contains("pitch"),
+            "默认 0° 不应写出 pitch token：\n{flat}"
+        );
+
+        {
+            let e = w.get_mut(id).unwrap();
+            component::set_field(e, ComponentKind::Camera, 0, "pitch", FieldValue::F32(30.0))
+                .unwrap();
+        }
+        let p = Prefab::from_world(&w, id).unwrap();
+        let text = p.to_text();
+        assert!(text.contains("pitch 30"), "非零 pitch 必须落盘：\n{text}");
+        assert_eq!(Prefab::from_text(&text).unwrap(), p, "pitch 读写不闭环");
+
+        // 超限写入钳到 ±89°（schema 之外的值也不能落库）。
+        {
+            let e = w.get_mut(id).unwrap();
+            component::set_field(e, ComponentKind::Camera, 0, "pitch", FieldValue::F32(120.0))
+                .unwrap();
+            match component::get_field(e, ComponentKind::Camera, 0, "pitch").unwrap() {
+                FieldValue::F32(v) => assert!((v - 89.0).abs() < 1e-4, "钳制失败：{v}"),
+                other => panic!("pitch 应为 F32，得到 {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn animator_and_animation_fields_roundtrip() {
+        let mut w = EntityWorld::new("t");
+        let id = w.insert("char", "角色", EntityKind::Group);
+        {
+            let e = w.get_mut(id).unwrap();
+            component::add_default(e, ComponentKind::Animator).unwrap();
+            component::set_field(
+                e,
+                ComponentKind::Animator,
+                0,
+                "controller",
+                FieldValue::Text("anim/elaina.controller".into()),
+            )
+            .unwrap();
+            component::set_field(e, ComponentKind::Animator, 0, "avatar", FieldValue::Text("elaina".into()))
+                .unwrap();
+            component::set_field(e, ComponentKind::Animator, 0, "speed", FieldValue::F32(0.5))
+                .unwrap();
+            component::set_field(e, ComponentKind::Animator, 0, "apply_root_motion", FieldValue::Bool(true))
+                .unwrap();
+            component::set_field(e, ComponentKind::Animator, 0, "update_mode", FieldValue::Choice(1))
+                .unwrap();
+            component::set_field(e, ComponentKind::Animator, 0, "culling_mode", FieldValue::Choice(2))
+                .unwrap();
+            component::set_field(e, ComponentKind::Animator, 0, "enabled", FieldValue::Bool(false))
+                .unwrap();
+
+            component::add_default(e, ComponentKind::Animation).unwrap();
+            component::set_field(e, ComponentKind::Animation, 0, "clip", FieldValue::Text("Idle_Loop".into()))
+                .unwrap();
+            component::set_field(
+                e,
+                ComponentKind::Animation,
+                0,
+                "clips",
+                FieldValue::Text("Idle_Loop,Walk_Loop".into()),
+            )
+            .unwrap();
+            component::set_field(e, ComponentKind::Animation, 0, "play_on_awake", FieldValue::Bool(false))
+                .unwrap();
+            component::set_field(e, ComponentKind::Animation, 0, "wrap_mode", FieldValue::Choice(1))
+                .unwrap();
+            component::set_field(e, ComponentKind::Animation, 0, "speed", FieldValue::F32(1.25))
+                .unwrap();
+        }
+
+        let p = Prefab::from_world(&w, id).unwrap();
+        let text = p.to_text();
+        assert!(text.contains("component 0 Animator"));
+        assert!(text.contains("controller anim/elaina.controller"));
+        // Choice 以选项名落盘（cull_completely / animate_physics），读回时名称与下标都接受。
+        assert!(text.contains("update_mode animate_physics"));
+        assert!(text.contains("culling_mode cull_completely"));
+        assert!(text.contains("component 0 Animation"));
+        assert!(text.contains("clip Idle_Loop"));
+        // 逗号不是分词符，无需引号；读回仍是完整字符串。
+        assert!(text.contains("clips Idle_Loop,Walk_Loop"));
+        assert!(text.contains("wrap_mode loop"));
+
+        // 文本 → 模板 → 实例化到新世界，逐字段核对。
+        let parsed = Prefab::from_text(&text).unwrap();
+        let mut w2 = EntityWorld::new("t2");
+        let new_id = parsed.instantiate(&mut w2, None).unwrap();
+        let e = w2.get(new_id).unwrap();
+        assert_eq!(e.animators.len(), 1);
+        let a = &e.animators[0];
+        assert_eq!(a.controller, "anim/elaina.controller");
+        assert_eq!(a.avatar, "elaina");
+        assert!((a.speed - 0.5).abs() < 1e-6);
+        assert!(a.apply_root_motion);
+        assert_eq!(a.update_mode, 1);
+        assert_eq!(a.culling_mode, 2);
+        assert!(!a.enabled);
+
+        assert_eq!(e.animations.len(), 1);
+        let an = &e.animations[0];
+        assert_eq!(an.clip, "Idle_Loop");
+        assert_eq!(an.clips, "Idle_Loop,Walk_Loop");
+        assert!(!an.play_on_awake);
+        assert_eq!(an.wrap_mode, 1);
+        assert!((an.speed - 1.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn old_scene_without_animation_components_loads_with_defaults() {
+        // 旧场景：只有 Transform/Mesh，没有 Animator/Animation 行。
+        let old = "# becf prefab v1\nprefab \"old\"\nnode 0 旧角色 kind Group parent -\ncomponent 0 Transform pos 1,2,3\n";
+        let p = Prefab::from_text(old).unwrap();
+        let mut w = EntityWorld::new("old");
+        let id = p.instantiate(&mut w, None).unwrap();
+        let e = w.get(id).unwrap();
+        assert!(e.animators.is_empty());
+        assert!(e.animations.is_empty());
+        assert_eq!(e.transform.pos, [1.0, 2.0, 3.0]);
+
+        // 旧场景里若出现未知/拼写错误的动画字段，解析器跳过该字段但不致命。
+        let with_bad = "# becf prefab v1\nprefab \"old2\"\nnode 0 旧角色 kind Group parent -\ncomponent 0 Animator controller x unknown_field 9 speed 2\n";
+        let p2 = Prefab::from_text(with_bad).unwrap();
+        let mut w2 = EntityWorld::new("old2");
+        let id2 = p2.instantiate(&mut w2, None).unwrap();
+        let e2 = w2.get(id2).unwrap();
+        assert_eq!(e2.animators.len(), 1);
+        assert_eq!(e2.animators[0].controller, "x");
+        assert!((e2.animators[0].speed - 2.0).abs() < 1e-6);
     }
 }

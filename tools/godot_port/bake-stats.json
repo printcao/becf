@@ -1,0 +1,485 @@
+{
+  "total_objects": 2840,
+  "tree_count": 1002,
+  "decoration_count": 1838,
+  "decoration_drawn": 1838,
+  "skipped_no_texture": 0,
+  "used_type_count": 71,
+  "copied_texture_count": 71,
+  "copied_texture_bytes": 157487,
+  "missing_manifest": [],
+  "missing_png": [],
+  "size_mismatch": [],
+  "tree_tag_not_in_list": [],
+  "list_not_tree_tag": [],
+  "out_of_bounds_count": 0,
+  "out_of_bounds": [],
+  "f_flip_count": 1183,
+  "total_chunk_bytes": 806480,
+  "total_alpha_pixels": 612744,
+  "chunks": [
+    {
+      "row": 0,
+      "col": 0,
+      "file": "deco_r0_c0.png",
+      "bytes": 11752,
+      "alpha_pixels": 11815,
+      "object_hits": 19
+    },
+    {
+      "row": 0,
+      "col": 1,
+      "file": "deco_r0_c1.png",
+      "bytes": 13303,
+      "alpha_pixels": 6520,
+      "object_hits": 28
+    },
+    {
+      "row": 0,
+      "col": 2,
+      "file": "deco_r0_c2.png",
+      "bytes": 11408,
+      "alpha_pixels": 7928,
+      "object_hits": 26
+    },
+    {
+      "row": 0,
+      "col": 3,
+      "file": "deco_r0_c3.png",
+      "bytes": 14681,
+      "alpha_pixels": 6776,
+      "object_hits": 43
+    },
+    {
+      "row": 0,
+      "col": 4,
+      "file": "deco_r0_c4.png",
+      "bytes": 12528,
+      "alpha_pixels": 6020,
+      "object_hits": 40
+    },
+    {
+      "row": 0,
+      "col": 5,
+      "file": "deco_r0_c5.png",
+      "bytes": 15374,
+      "alpha_pixels": 8703,
+      "object_hits": 40
+    },
+    {
+      "row": 0,
+      "col": 6,
+      "file": "deco_r0_c6.png",
+      "bytes": 17223,
+      "alpha_pixels": 18536,
+      "object_hits": 31
+    },
+    {
+      "row": 0,
+      "col": 7,
+      "file": "deco_r0_c7.png",
+      "bytes": 8012,
+      "alpha_pixels": 5217,
+      "object_hits": 9
+    },
+    {
+      "row": 1,
+      "col": 0,
+      "file": "deco_r1_c0.png",
+      "bytes": 10996,
+      "alpha_pixels": 4445,
+      "object_hits": 19
+    },
+    {
+      "row": 1,
+      "col": 1,
+      "file": "deco_r1_c1.png",
+      "bytes": 23390,
+      "alpha_pixels": 12047,
+      "object_hits": 60
+    },
+    {
+      "row": 1,
+      "col": 2,
+      "file": "deco_r1_c2.png",
+      "bytes": 16467,
+      "alpha_pixels": 7750,
+      "object_hits": 46
+    },
+    {
+      "row": 1,
+      "col": 3,
+      "file": "deco_r1_c3.png",
+      "bytes": 14847,
+      "alpha_pixels": 6838,
+      "object_hits": 29
+    },
+    {
+      "row": 1,
+      "col": 4,
+      "file": "deco_r1_c4.png",
+      "bytes": 11049,
+      "alpha_pixels": 4280,
+      "object_hits": 20
+    },
+    {
+      "row": 1,
+      "col": 5,
+      "file": "deco_r1_c5.png",
+      "bytes": 8505,
+      "alpha_pixels": 4416,
+      "object_hits": 12
+    },
+    {
+      "row": 1,
+      "col": 6,
+      "file": "deco_r1_c6.png",
+      "bytes": 8594,
+      "alpha_pixels": 3725,
+      "object_hits": 12
+    },
+    {
+      "row": 1,
+      "col": 7,
+      "file": "deco_r1_c7.png",
+      "bytes": 9555,
+      "alpha_pixels": 4627,
+      "object_hits": 14
+    },
+    {
+      "row": 2,
+      "col": 0,
+      "file": "deco_r2_c0.png",
+      "bytes": 14495,
+      "alpha_pixels": 6606,
+      "object_hits": 24
+    },
+    {
+      "row": 2,
+      "col": 1,
+      "file": "deco_r2_c1.png",
+      "bytes": 43927,
+      "alpha_pixels": 45773,
+      "object_hits": 109
+    },
+    {
+      "row": 2,
+      "col": 2,
+      "file": "deco_r2_c2.png",
+      "bytes": 36767,
+      "alpha_pixels": 31641,
+      "object_hits": 90
+    },
+    {
+      "row": 2,
+      "col": 3,
+      "file": "deco_r2_c3.png",
+      "bytes": 42750,
+      "alpha_pixels": 37019,
+      "object_hits": 77
+    },
+    {
+      "row": 2,
+      "col": 4,
+      "file": "deco_r2_c4.png",
+      "bytes": 43035,
+      "alpha_pixels": 73392,
+      "object_hits": 41
+    },
+    {
+      "row": 2,
+      "col": 5,
+      "file": "deco_r2_c5.png",
+      "bytes": 19211,
+      "alpha_pixels": 10382,
+      "object_hits": 53
+    },
+    {
+      "row": 2,
+      "col": 6,
+      "file": "deco_r2_c6.png",
+      "bytes": 8469,
+      "alpha_pixels": 3640,
+      "object_hits": 11
+    },
+    {
+      "row": 2,
+      "col": 7,
+      "file": "deco_r2_c7.png",
+      "bytes": 7874,
+      "alpha_pixels": 4664,
+      "object_hits": 7
+    },
+    {
+      "row": 3,
+      "col": 0,
+      "file": "deco_r3_c0.png",
+      "bytes": 21399,
+      "alpha_pixels": 14460,
+      "object_hits": 52
+    },
+    {
+      "row": 3,
+      "col": 1,
+      "file": "deco_r3_c1.png",
+      "bytes": 36292,
+      "alpha_pixels": 28176,
+      "object_hits": 104
+    },
+    {
+      "row": 3,
+      "col": 2,
+      "file": "deco_r3_c2.png",
+      "bytes": 35131,
+      "alpha_pixels": 40257,
+      "object_hits": 161
+    },
+    {
+      "row": 3,
+      "col": 3,
+      "file": "deco_r3_c3.png",
+      "bytes": 26956,
+      "alpha_pixels": 22887,
+      "object_hits": 109
+    },
+    {
+      "row": 3,
+      "col": 4,
+      "file": "deco_r3_c4.png",
+      "bytes": 21776,
+      "alpha_pixels": 15370,
+      "object_hits": 53
+    },
+    {
+      "row": 3,
+      "col": 5,
+      "file": "deco_r3_c5.png",
+      "bytes": 13542,
+      "alpha_pixels": 8284,
+      "object_hits": 29
+    },
+    {
+      "row": 3,
+      "col": 6,
+      "file": "deco_r3_c6.png",
+      "bytes": 14680,
+      "alpha_pixels": 8292,
+      "object_hits": 28
+    },
+    {
+      "row": 3,
+      "col": 7,
+      "file": "deco_r3_c7.png",
+      "bytes": 5450,
+      "alpha_pixels": 1781,
+      "object_hits": 4
+    },
+    {
+      "row": 4,
+      "col": 0,
+      "file": "deco_r4_c0.png",
+      "bytes": 11262,
+      "alpha_pixels": 4355,
+      "object_hits": 21
+    },
+    {
+      "row": 4,
+      "col": 1,
+      "file": "deco_r4_c1.png",
+      "bytes": 18007,
+      "alpha_pixels": 15030,
+      "object_hits": 53
+    },
+    {
+      "row": 4,
+      "col": 2,
+      "file": "deco_r4_c2.png",
+      "bytes": 19779,
+      "alpha_pixels": 16603,
+      "object_hits": 90
+    },
+    {
+      "row": 4,
+      "col": 3,
+      "file": "deco_r4_c3.png",
+      "bytes": 15533,
+      "alpha_pixels": 9537,
+      "object_hits": 49
+    },
+    {
+      "row": 4,
+      "col": 4,
+      "file": "deco_r4_c4.png",
+      "bytes": 15242,
+      "alpha_pixels": 7892,
+      "object_hits": 28
+    },
+    {
+      "row": 4,
+      "col": 5,
+      "file": "deco_r4_c5.png",
+      "bytes": 8416,
+      "alpha_pixels": 4816,
+      "object_hits": 11
+    },
+    {
+      "row": 4,
+      "col": 6,
+      "file": "deco_r4_c6.png",
+      "bytes": 7860,
+      "alpha_pixels": 2992,
+      "object_hits": 10
+    },
+    {
+      "row": 4,
+      "col": 7,
+      "file": "deco_r4_c7.png",
+      "bytes": 7968,
+      "alpha_pixels": 3516,
+      "object_hits": 10
+    },
+    {
+      "row": 5,
+      "col": 0,
+      "file": "deco_r5_c0.png",
+      "bytes": 11220,
+      "alpha_pixels": 4081,
+      "object_hits": 19
+    },
+    {
+      "row": 5,
+      "col": 1,
+      "file": "deco_r5_c1.png",
+      "bytes": 13876,
+      "alpha_pixels": 7955,
+      "object_hits": 44
+    },
+    {
+      "row": 5,
+      "col": 2,
+      "file": "deco_r5_c2.png",
+      "bytes": 32181,
+      "alpha_pixels": 37481,
+      "object_hits": 86
+    },
+    {
+      "row": 5,
+      "col": 3,
+      "file": "deco_r5_c3.png",
+      "bytes": 11608,
+      "alpha_pixels": 11409,
+      "object_hits": 45
+    },
+    {
+      "row": 5,
+      "col": 4,
+      "file": "deco_r5_c4.png",
+      "bytes": 10449,
+      "alpha_pixels": 4155,
+      "object_hits": 19
+    },
+    {
+      "row": 5,
+      "col": 5,
+      "file": "deco_r5_c5.png",
+      "bytes": 7913,
+      "alpha_pixels": 3441,
+      "object_hits": 9
+    },
+    {
+      "row": 5,
+      "col": 6,
+      "file": "deco_r5_c6.png",
+      "bytes": 6882,
+      "alpha_pixels": 2444,
+      "object_hits": 8
+    },
+    {
+      "row": 5,
+      "col": 7,
+      "file": "deco_r5_c7.png",
+      "bytes": 8846,
+      "alpha_pixels": 4770,
+      "object_hits": 11
+    }
+  ],
+  "tree_by_type": {
+    "great_tree": 1,
+    "pine_a": 178,
+    "pine_b": 20,
+    "pine_c": 125,
+    "tree_a": 247,
+    "tree_b": 229,
+    "tree_c": 48,
+    "tree_d": 120,
+    "tree_dead": 1,
+    "tree_fruit": 33
+  },
+  "deco_by_type": {
+    "association": 1,
+    "banner": 2,
+    "barn": 1,
+    "barrel": 5,
+    "bench": 6,
+    "bridge_rail": 1,
+    "bush_a": 17,
+    "bush_b": 20,
+    "bush_berry": 6,
+    "cart": 3,
+    "cave_mouth": 1,
+    "crate": 4,
+    "debris_0": 1,
+    "debris_1": 1,
+    "debris_2": 1,
+    "dock": 1,
+    "doghouse": 1,
+    "fence_h": 137,
+    "fence_post": 2,
+    "fence_v": 194,
+    "flower_a": 162,
+    "flower_b": 197,
+    "flowerbed": 9,
+    "fountain": 1,
+    "grass_a": 241,
+    "grass_b": 230,
+    "grass_c": 253,
+    "hay": 6,
+    "herb_a": 27,
+    "herb_b": 42,
+    "herb_c": 16,
+    "home": 1,
+    "house_a": 1,
+    "house_b": 1,
+    "house_c": 1,
+    "house_d": 1,
+    "lamp_post": 12,
+    "laundry": 1,
+    "log": 15,
+    "mushroom_a": 12,
+    "mushroom_b": 24,
+    "mushroom_c": 20,
+    "mushroom_d": 27,
+    "notice_board": 2,
+    "reeds": 5,
+    "rock_a": 35,
+    "rock_b": 4,
+    "rock_c": 5,
+    "rock_d": 22,
+    "ruin_house": 1,
+    "ruin_pillar": 5,
+    "ruin_stone": 9,
+    "scarecrow": 5,
+    "shop": 1,
+    "signpost": 8,
+    "slime_nest": 10,
+    "stall": 1,
+    "stone_lantern": 7,
+    "stump": 9,
+    "well": 1,
+    "woodpile": 3
+  },
+  "preview": {
+    "deco_preview": "E:\\becf\\tmp\\godot-port\\deco-preview.png",
+    "deco_vs_terrain": "E:\\becf\\tmp\\godot-port\\deco-vs-terrain.png"
+  }
+}

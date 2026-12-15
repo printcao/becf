@@ -508,15 +508,184 @@ node_box "wall", 0, 1.5, -4, 8, 3, 0.2, mat_wall, {collider: true};
 - 材质字典没有 `rim`、`sss`、`grain`、`hair` 等通道。
 - 脚本侧没有 billboard、additive 混合、帧动画采样接口。
 
-## 10. 与 Lua / Python 的分工
+## 10. 组件、物理与音频
 
-- **BECF**：3D 场景节点、游戏逻辑、交互、UI 黑板。
-- **Lua 5.4**：2D UI、网络、配置等；通过黑板和事件与 BECF 通信。
-- **Python**：静态检查与打包可用，运行期执行尚未接入；需要立即生效的逻辑请用 BECF 或 Lua。
+这一节讲**运行期给实体加组件**。BECF 没有对象语法，组件 API 一律是宿主函数，签名里带实例下标 `index`。
 
-跨语言只传 `number`、`string`、`boolean`、数组、字典，不传引擎对象句柄。
+### 10.1 拿自己的实体句柄
 
-## 11. 常见错误
+```becf
+on start() {
+    var me = entity_id();   // 当前 Script 组件所在实体的 EntityId
+}
+```
+
+同一个实体可以挂多个 Script，每个脚本拿到的 `entity_id()` 都是它所在的实体。
+
+### 10.2 四个组件函数
+
+| 函数 | 返回值 | 说明 |
+|---|---|---|
+| `add_component(e, kind)` | 实例下标，失败 `-1` | 加组件；唯一组件重复加**返回已有下标**，不会产生第二个 |
+| `get_component(e, kind, index, field)` | 字段值 | 读一个字段；`index` 是该 kind 的实例序号 |
+| `set_component(e, kind, index, field, value)` | `1` 成功 / `0` 失败 | 写一个字段；字段名或类型不对返回 0，不静默改 |
+| `remove_component(e, kind, index)` | `1` / `0` | 移除指定实例；删除后同实体后续实例下标前移 |
+
+`kind` 在**脚本 API** 里只认引擎名（大小写不敏感，另有 `rigid_body`、`碰撞体` 等中文/下划线别名）：
+
+| Unity 名 | 脚本里请写 | 说明 |
+|---|---|---|
+| `AudioSource` | `Audio` | 音源，可多实例 |
+| `BoxCollider` / `SphereCollider` / `CapsuleCollider` | `Collider` | 用 `shape` 区分 0=box / 1=sphere / 2=capsule |
+| `MeshRenderer` / `MeshFilter` | `Mesh` | 渲染网格 |
+| `AudioListener` | `AudioListener`（或 `listener` / `监听器`） | 每实体唯一 |
+
+> **重要（2026-12-13 四语言实测）**：`add_component(me, "BoxCollider")`、`add_component(me, "AudioSource")` 在**脚本里**仍报“未知组件”——Unity 别名目前只在无头命令 op 层（`{ "op": "add_component", "kind": "BoxCollider" }`）可用，脚本宿主还没接（GAP-1）。所以脚本示例统一写引擎名。
+
+未知类型**安全失败**：记一条 `add_component 未知组件 "X"`，返回 `-1`，不会崩、不会加半个组件。BECF 拿 `-1`，Lua/Python 抛可捕获错误。
+
+按当前代码（`component.rs:175-187`）的唯一性：`Transform / Mesh / Ui / Terrain / Rigidbody / AudioListener` 为每实体唯一；`Camera / Light / Script / Collider / Audio / Particle / VolumeCloud` 可多实例。主相机的“全场景唯一”由 `set_main_camera` 保证，与组件唯一性是两件事。
+
+### 10.3 Rigidbody 与 Physics.gravity
+
+Rigidbody 字段（schema 名，写 `useGravity` 这类 Unity 名也会归一）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `gravity` | bool | 对应 Unity `useGravity` |
+| `mass` | number | 质量 |
+| `velocity` | [x,y,z] | 速度，用下面的函数读写 |
+| `kinematic` | bool | 对应 Unity `isKinematic` |
+
+物理专用函数：
+
+| 函数 | 说明 |
+|---|---|
+| `set_gravity(x, y, z)` / `get_gravity()` | 世界重力（Unity `Physics.gravity`），默认 `(0,-9.81,0)` |
+| `rigidbody_velocity(e)` | 读速度 `[x,y,z]` |
+| `set_rigidbody_velocity(e, x, y, z)` | 写速度 |
+| `is_grounded(e)` | 是否接地 |
+| `try_jump(e, speed)` | 接地才起跳；空中返回失败（不静默二段跳） |
+| `add_force(e, x, y, z)` / `add_impulse(e, x, y, z)` | 持续力 / 瞬时冲量 |
+
+完整示例（`scripts/jump.becf`，与 Lua / Python 版同语义）：
+
+```becf
+var JUMP_V = 7.4;
+var GRAVITY = -18.0;
+var RB = 0;
+var BOX = 0;
+var BOX_SIZE = [0.8, 1.8, 0.8];
+
+on start() {
+    var me = entity_id();
+
+    RB = add_component(me, "Rigidbody");
+    set_component(me, "Rigidbody", RB, "useGravity", true);
+    set_component(me, "Rigidbody", RB, "mass", 1.0);
+
+    BOX = add_component(me, "Collider");
+    set_component(me, "Collider", BOX, "shape", 0);      // 0 = box
+    set_component(me, "Collider", BOX, "size", BOX_SIZE);
+
+    set_gravity(0, GRAVITY, 0);
+    log("[becf] gravity = " + get_gravity());
+}
+
+on key(code) {
+    if (code == "Space" or code == "W" or code == "ArrowUp") {
+        var me = entity_id();
+        if (is_grounded(me)) {
+            if (try_jump(me, JUMP_V)) {
+                log("[becf] jumped, v = " + rigidbody_velocity(me));
+            }
+        }
+    }
+}
+```
+
+> 注意 `shape` 用的是数字枚举 `0 = box`。**脚本里没有 `BoxCollider` 这个别名**（2026-12-13 实测报“未知组件”），必须写 `Collider` + `shape`；`BoxCollider` 只在无头 op 层可用。
+
+### 10.4 AudioSource 与 AudioListener
+
+AudioSource 字段（Unity 名，脚本层自动归一）：
+
+| 字段 | 说明 |
+|---|---|
+| `clip` | 音频文件，项目相对路径（如 `audio/bgm_home.ogg`） |
+| `volume` | 音量，默认 1.0 |
+| `pitch` | 音高，默认 1.0 |
+| `loop` / `looping` | 循环 |
+| `mute` | 静音 |
+| `play_on_awake` | 进场自动播放 |
+| `spatial_blend` | 0 = 2D，1 = 3D |
+| `min_distance` / `max_distance` | 3D 衰减范围 |
+
+播放控制：
+
+| 函数 | 说明 |
+|---|---|
+| `audio_play(e)` | 播放该实体第 0 个 AudioSource；`clip` 空/文件不存在/解码失败返回 0 并带原因 |
+| `audio_stop(e)` / `audio_pause(e)` / `audio_resume(e)` | 停 / 暂停 / 继续；只清运行态，不改场景数据 |
+| `audio_play_one_shot(e, clip, volume)` | 一次性音效，不占 AudioSource 播放槽 |
+| `audio_state(e)` | 返回播放状态（是否在播、时间、clip） |
+| `audio_listener_volume()` / `set_audio_listener_volume(v)` | 全局监听器音量 0..1 |
+| `audio_stats()` | 播放统计（plays/stops/one_shots/voices/dropped） |
+
+```becf
+var CLIP_BGM = "audio/bgm_home.ogg";
+var CLIP_HIT = "audio/sfx/hit.ogg";
+
+on start() {
+    var me = entity_id();
+    var a = add_component(me, "Audio");
+    set_component(me, "Audio", a, "clip", CLIP_BGM);
+    set_component(me, "Audio", a, "volume", 0.8);
+    set_component(me, "Audio", a, "loop", true);
+
+    set_audio_listener_volume(0.7);
+    log("[becf] play = " + audio_play(me));
+    log("[becf] one_shot = " + audio_play_one_shot(me, CLIP_HIT, 0.9));
+}
+```
+
+支持的编码：Ogg/Opus（已验证）、WAV PCM 8/16 bit（已验证）、WAV float32（代码路径）。WAV 24/32 bit 与 `WAVE_FORMAT_EXTENSIBLE` 返回明确错误，不当静音（GAP）。
+
+无输出设备时 Play 打印 `[audio] 无输出设备：<原因>（Play 内不出声；离线混音/导出 WAV 仍可用）`，离线混音不受影响。
+
+### 10.5 运行期组件会不会写回 `.bscene`
+
+- 设计语义：脚本 `add_component` 产生的实例标 `runtime`；`save_scene()` 默认 `include_runtime:false`，**不写回**；`Stop` 走 Play 前快照回滚。
+- 当前实现（2026-12-13）：`EntityHost::add_component` 直接调 `component::add_default`，**没有**记进 `RuntimeApi.created`；因此 Play 期间手动保存场景仍可能把运行期组件写进 `.bscene`。这是**部分 GAP**，以“初场景干净、Stop 回滚”为准，不要依赖运行期组件被自动持久化。
+- 需要留档时用 `save_runtime_scene()` / 无头的 `save_runtime`，而不是普通保存。
+
+### 10.6 已验证 / 未验证 / GAP（BECF 视角）
+
+**已验证**
+
+- BECF 组件契约（`g_script_components_becf`，5 项）与音频契约（`g_script_components_audio`，5 项）。
+- BECF 无头 Play 真机：`Rigidbody`、`Collider` 进入 `EntityWorld`，未知组件返回 `-1`（日志 `[becf] add_component(Rigidbody) -> 0`）。
+- 引擎侧 `RuntimeApi`（7 项）与物理运行时（9 项）单测：唯一组件去重、字段读写、重力、速度、跳跃、二段跳拒绝。
+- 音频离线混音与 WAV 导出（10 条音频单测）。
+
+**未验证 / GAP**
+
+- **四语言联跑（`four_lang_v3.json`，2026-12-13）：`exit 0` 但 `started=2 failed=2`**——BECF 报 `BoxCollider` 未知、Lua 的 `set_component` 失败、Python 仍 Stub、C# 全部 `E_UNKNOWN_FN`。所以“四语言组件都通”不成立；BECF 侧能确定可用的是 `Rigidbody` + `Collider` 引擎名。
+- 运行期加的 Rigidbody/Collider 参与真实物理步进与**画面位移**：无头 Play 60 帧后 `pos` 仍是 `(0,3,0)`，未下落（GAP-2）。
+- 脚本侧 `add_component` 绕过 `RuntimeApi`，保存泄漏（见 10.5）。
+- C# / Python 端到端的组件与音频宿主调用未接线（`E_UNKNOWN_FN`）。
+- 3D 位置衰减、多普勒、AudioMixer 声道组未做。
+- 运行期新增 Script 组件不会获得当前 Play 的 `on_start`。
+
+## 11. 与 Lua / Python 的分工
+
+- **BECF**：3D 场景节点、游戏逻辑、交互、组件、物理、UI 黑板。
+- **Lua 5.4**：2D UI/HUD、配置、组件与物理/音频调用；通过黑板和事件与 BECF 通信。3D 几何创建（`node_box` 等）仍属 BECF。
+- **Python**：由 pyflow 后端执行（内嵌 CPython 3.11.9，正式包固定带 `pyflow.dll`）；事件与组件 API 与 Lua 同名，打包为 `.pybe`。编辑器/无头 Play 的 `.py` 派发仍按待验证项处理。
+
+跨语言只传 `number`、`string`、`boolean`、数组、字典；实体用 `Entity` 引用传递（Lua/Python 通过 `Entity.self()` 拿当前实体）。
+
+## 12. 常见错误
 
 **顶层变量不跨帧**
 
@@ -542,7 +711,7 @@ BECF 不支持闭包捕获。把需要的值作为参数传进去，或写到黑
 
 BECF 的 `/` 和 `%` 除零一律返回 `0`，与 JavaScript 的 `Infinity` / `NaN` 不同。
 
-## 12. 完整示例：移动与计分
+## 13. 完整示例：移动与计分
 
 ```becf
 // scripts/player.becf
@@ -592,3 +761,65 @@ on tick(dt) {
 - 用 `camera_set` 跟随玩家。
 
 把脚本挂到任意实体上，事件填 `tick`，运行场景即可看到效果。
+
+## 15. 2026-12-13 管道小鸟3D 无头实测补充
+
+以下内容来自 `E:\becf\projects\管道小鸟3D` 的真实无头创建、编辑、Play 与 UI 抓帧；只记录本次实际执行成功的调用。
+
+### 15.1 项目与场景
+
+```powershell
+& E:\becf\target\release\becf.exe `
+  --new-project E:\becf\projects\管道小鸟3D `
+  --name 管道小鸟3D --template 3d --scripts becf,lua,py
+
+& E:\becf\target\release\becf.exe `
+  --edit-script E:\becf\projects\管道小鸟3D\pipelines\bind_scripts.json
+```
+
+`--edit-script` 的 `scene` / `save` 建议写绝对路径；命令脚本位于 `pipelines\` 时，相对场景路径会按命令脚本目录解析。
+
+本次场景实体 ID 由无头编辑日志固定：`Main Camera=0`、`Bird=3`、三组管道为 `4/5`、`6/7`、`8/9`。`set_pos_of`、`set_yaw_of` 使用数字实体 ID；UI 函数可以直接使用 UI 名称。
+
+### 15.2 已验证的事件、状态与输入
+
+- `on start()`：Play 开始时执行一次，用于重置分数、位置、管道和 UI。
+- `on update(dt)`：绑定事件名 `update`；无头 Play 日志中每帧会调用 BECF、Lua、Python 各一次。
+- 同一脚本 VM 的顶层 `var` 在 `on start` 后跨帧保留。管道小鸟用它保存 `bird_y`、`bird_vy`、`score`、管道 X 坐标和计分标记；不要在每帧 `update` 中重新初始化这些变量。
+- `key_pressed("space")`、`key_pressed("r")`、`key_pressed("p")` 在 `--play-script` 的 `input` 帧注入下实测有效。
+- 当前无头按键名表 `script_input::key_from_name` 尚未收录 `c`；直接注入 `c` 会报“键名不认识”。管道小鸟同时判断 `key_pressed("c") or key_pressed("p")`，其中 `p` 已在无头链路验证；真实窗口中的 C 键仍需引擎组确认事件接线。
+- `ui_clicked("FlapButton")` 在 `--ui-capture` 的合成鼠标按下/抬起后实测有效：状态从 `READY` 变为 `PLAY`，`ReadyHUD` 被隐藏。
+
+### 15.3 已验证的变换、UI 与字符串
+
+```becf
+set_pos_of(BIRD_ID, BIRD_X, bird_y, 0.0);
+set_yaw_of(CAMERA_ID, 3.14159265);
+ui_set_text("ScoreBridge", "" + score);
+ui_set_text("ScoreHUD", "SCORE " + score);
+ui_visible("FlapButton", true);
+log("BIRD_SCORE score=" + score);
+```
+
+- 数字与字符串用 `+` 拼接时会自动转成字符串；本次 release 中 `str(score)` 曾在日志里得到 `nil`，因此管道小鸟没有使用 `str()`。
+- `ui_set_text` 的文本参数应传字符串；数字请先通过 `"" + score` 或字符串拼接转换。
+- `ui_visible(name, true/false)` 可切换按钮和提示文本。
+- 隐藏的桥接文本（如 `ScoreBridge`、`StateBridge`）可作为 BECF 到 Lua/Python 的单向状态通道；Lua/Python 用 `ui_get_text` 读取。
+
+### 15.4 玩法实现口径
+
+管道小鸟没有依赖物理刚体或碰撞事件，而是在 BECF `update` 中完成：
+
+1. 空格/按钮触发扇翅速度；
+2. 重力积分与 Y 轴边界处理；
+3. 管道 X 移动、回收和缺口 AABB 判定；
+4. 越过管道中心时计分；
+5. 死亡后写入 `OVER`，按 R 或点击重开按钮重置；
+6. 相机在固定/跟随模式间切换。
+
+实测证据位于 `E:\becf\docs\验收\pipeline-bird-20261213\`：300 帧得分 2、900 帧得分 9 且保持 `PLAY`、无输入落地后 `BIRD_DEAD reason=ground`、R 后回到 `READY`。
+
+### 15.5 本次未验证或仍需引擎组确认
+
+- `bb_set_world`、`bb_get_world`、`flag_set`、`flag_get`、`camera_set`、`on key` 未在管道小鸟的 `SceneRuntime` 无头链路中使用；不能把旧教程里的 C#/其他宿主示例直接视为当前 BECF 3D 宿主已验证。
+- `--play-script` 只验证了键盘帧注入；`--ui-capture` 验证了合成鼠标点击。真实窗口鼠标事件到 `SceneRuntime::ui_pointer_input` 的接线、以及正式包运行时键盘输入，需要以打包后的实际窗口/冒烟日志继续确认。

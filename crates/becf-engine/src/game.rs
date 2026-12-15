@@ -43,6 +43,53 @@ pub struct PropRowDef {
     pub value: String,
 }
 
+/// 这一帧"世界由谁画"的**显式枚举**（2026-12-14 P0，Unity 语义收口）。
+///
+/// 旧实现让宿主靠 `FrameCtx::editor_view.is_some()` 猜这一帧属于 Scene 还是 Game，
+/// 于是"Play + Scene → 游戏后台继续跑又看不见"、"Edit + Game 无世界可画"、
+/// "HUD 画到 Scene 上"三件事全缠在一起。现在由引擎在帧首判定一次并显式下发：
+///
+/// * [`WorldSource::Scene`]   —— 编辑器相机画编辑世界（Edit / Play 都可停在 Scene），
+///   **不画 HUD**、不吃游戏输入；
+/// * [`WorldSource::Game`]    —— Play 中的游戏画面：运行时世界 + 场景主相机 + HUD，
+///   游戏输入归游戏；
+/// * [`WorldSource::Preview`] —— Edit 态的 Game 视图：编辑世界 + 场景主相机 + HUD，
+///   脚本不 tick、物理不步进（Unity 的预览语义）；
+/// * [`WorldSource::Host`]    —— 非编辑器（独立游戏 / release-only 包）由宿主播主画面。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorldSource {
+    Scene,
+    Game,
+    Preview,
+    Host,
+}
+
+impl WorldSource {
+    /// 本帧是否由**游戏**画面占屏（Play+Game 或 Edit 预览）。
+    pub fn is_game(&self) -> bool {
+        matches!(self, Self::Game | Self::Preview)
+    }
+
+    /// 本帧是否画世界 UI（Canvas/HUD）。Unity：只有 Game 视图有 HUD。
+    pub fn draws_world_ui(&self) -> bool {
+        self.is_game()
+    }
+
+    /// 本帧是否推进模拟（只有真 Play 才跑脚本/物理）。
+    pub fn steps_simulation(&self) -> bool {
+        matches!(self, Self::Game)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Scene => "scene",
+            Self::Game => "game",
+            Self::Preview => "preview",
+            Self::Host => "host",
+        }
+    }
+}
+
 /// 编辑器视口的真实 3D 相机描述（由宿主填充；引擎据此做屏幕射线反投影与 AABB 投影）。
 ///
 /// 坐标系与 `becf_core::math` 一致（右手、Y 上、深度 [-1,1]）。`aspect` 由视口矩形
@@ -54,6 +101,57 @@ pub struct EditorCamera {
     pub up: Vec3,
     /// 垂直视场角（弧度）。
     pub fov_y: f32,
+    /// 正交半高（世界单位）。`Some(h)` = 2D 正交视图，此时 `fov_y` 不参与投影。
+    ///
+    /// 2D 项目的 Scene 视图只有正交相机：投影、拾取射线、AABB 投影必须共用这一个
+    /// 字段，避免"画是正交、点是透视"的错位。
+    pub ortho_half_h: Option<f32>,
+}
+
+impl EditorCamera {
+    /// 透视相机（3D 自由视图，编辑器默认）。
+    pub fn perspective(eye: Vec3, target: Vec3, up: Vec3, fov_y: f32) -> Self {
+        Self {
+            eye,
+            target,
+            up,
+            fov_y,
+            ortho_half_h: None,
+        }
+    }
+
+    /// 正交相机（2D 视图）：宽由视口宽高比推导。
+    pub fn orthographic(eye: Vec3, target: Vec3, up: Vec3, ortho_half_h: f32) -> Self {
+        Self {
+            eye,
+            target,
+            up,
+            fov_y: 60.0_f32.to_radians(),
+            ortho_half_h: Some(ortho_half_h.max(1e-3)),
+        }
+    }
+
+    pub fn is_ortho(&self) -> bool {
+        matches!(self.ortho_half_h, Some(h) if h > 0.0)
+    }
+
+    /// 视口宽高比对应的正交半宽。
+    pub fn ortho_half_w(&self, aspect: f32) -> f32 {
+        self.ortho_half_h.unwrap_or(0.0) * aspect.max(1e-4)
+    }
+
+    /// 转成抓帧报告 `camera` 字段口径：`[eye.x, eye.y, eye.z, target.x, target.y, target.z]`，
+    /// 与 `capture::parse_camera`（CLI/env）顺序一致。2D 视图下 eye 在 +Z 侧、target 为原点。
+    pub fn to_capture_array(&self) -> [f32; 6] {
+        [
+            self.eye.x,
+            self.eye.y,
+            self.eye.z,
+            self.target.x,
+            self.target.y,
+            self.target.z,
+        ]
+    }
 }
 
 /// 视口相机语义（Unity Scene 视图）：两台相机、两套状态，互不混用。
@@ -132,11 +230,13 @@ pub struct FrameCtx<'a> {
     pub editor: bool,
     /// B21：编辑器正在拖 gizmo；宿主相机不得把同一左键手势当成环绕拖拽。
     pub editor_gizmo_drag: bool,
-    /// 本帧编辑器视口相机覆盖（仅 Edit 态为 `Some`）。
+    /// 本帧世界由谁画（显式枚举，取代 `editor_view.is_some()` 推断）。
+    pub world_source: WorldSource,
+    /// 本帧编辑器视口相机覆盖。
     ///
-    /// 由引擎 `EditorCamController` 计算后注入；宿主（engine）在 `!playing` 时用它
-    /// 覆盖自己的轨道/固定机位来绘制世界与拾取。Play 态恒为 `None`——视口只走
-    /// Game 相机，禁止拿 Editor 相机顶替。
+    /// 由引擎 `EditorCamController` 计算后注入：Edit 态恒为 `Some`；Play 态只有
+    /// 停在 Scene 标签时才为 `Some`（Scene 用编辑器相机看编辑世界）。Play + Game
+    /// 标签恒为 `None`，视口走 Game 相机，禁止拿 Editor 相机顶替。
     pub editor_view: Option<EditorCamera>,
     /// 编辑器相机 near/far（宿主可按场景覆盖；默认 0.1/1000）。
     pub editor_near_far: (f32, f32),
@@ -192,6 +292,22 @@ pub trait Game {
     /// 逻辑与绘制（小游戏逻辑量小，合并更直接）
     fn update(&mut self, ctx: &mut FrameCtx);
 
+    /// 正式版（`game-only`）的 **3D 世界绘制接缝**（2026-12-13 新增）。
+    ///
+    /// 调用时机：sky pass 之后、HUD overlay 之前，直接画进主帧缓冲（GPU 三角
+    /// 走已挂载的 raster，CPU 诊断后端写软光栅）。在此之前 game-only 只有
+    /// `update` 一个口，而 `update` 跑在 HUD overlay 层里——3D 三角画进去不会
+    /// 参与合成（实测：正式包里 HUD/天空正常、模型全消失）。
+    ///
+    /// 编辑器（`app.rs`）路径不调用本钩子：那边宿主在 `update` 里自己画。
+    fn draw_world_3d(
+        &mut self,
+        _fb: &mut becf_core::framebuffer::Framebuffer,
+        _rect: becf_core::math::Rect,
+        _camera: Option<&EditorCamera>,
+    ) {
+    }
+
     fn reset(&mut self) {}
 
     /// 编辑器大纲数据
@@ -218,7 +334,7 @@ pub trait Game {
     fn set_3d(&mut self, _on: bool) {}
 
     /// 编辑器写入“脚本槽”前的能力校验。Err(消息) 表示拒绝写入（如 Lua 绑 3D）。
-    /// 默认放行；游戏实现应复用加载期同一套规则（资产与产物格式 第 10 节）。
+    /// 默认放行；游戏实现应复用加载期同一套规则（docs/port/00 第 10 节）。
     fn validate_script_binding(&self, _sel: usize, _path: &str) -> Result<(), String> {
         Ok(())
     }
@@ -380,6 +496,38 @@ pub trait Game {
     fn capture_source(&mut self) -> Option<&mut dyn crate::capture::CaptureSource> {
         None
     }
+
+    /// P0-SKY：Play/抓帧阶段的场景天空。默认 procedural；宿主（mainstream/项目）可覆盖为
+    /// 场景里的 `EntityWorld.sky`，**不要每个游戏自己写天空绘制**——统一走
+    /// [`crate::skybox::draw_skybox`]。
+    /// 场景世界：宿主返回自己加载的 `EntityWorld`，Play / `--capture` 就会直接用场景里的
+    /// `world.sky`（而不是只停在底层 hook 的默认值）。不实现 = 回落到 `skybox()`。
+    fn scene_world(&self) -> Option<&crate::entity::EntityWorld> {
+        None
+    }
+
+    /// Play / `--capture` 实际使用的天空：**场景优先**，其次宿主覆盖的 `skybox()`。
+    /// 两个入口都调这一个函数，场景里改过的天空才能在运行期生效。
+    fn effective_sky(&self) -> crate::skybox::SkyboxSettings {
+        sky_for(self.scene_world(), self.skybox())
+    }
+
+    fn skybox(&self) -> crate::skybox::SkyboxSettings {
+        crate::skybox::SkyboxSettings::default()
+    }
+}
+
+/// 场景天空的**唯一**优先级规则：有场景就用 `world.sky`，否则用宿主给的回落值。
+///
+/// Play 与 `--capture` 都经 [`Game::effective_sky`] 调这里，避免两条路径各判一次。
+pub fn sky_for(
+    world: Option<&crate::entity::EntityWorld>,
+    fallback: crate::skybox::SkyboxSettings,
+) -> crate::skybox::SkyboxSettings {
+    match world {
+        Some(w) => w.sky.clone(),
+        None => fallback,
+    }
 }
 
 /// 屏幕点（与视口 `Rect` 同一坐标系，y 向下）→ 世界射线 `(origin, dir)`，dir 已归一化。
@@ -390,10 +538,16 @@ pub fn screen_ray(vp: Rect, point: Vec2, cam: EditorCamera) -> (Vec3, Vec3) {
     let right = forward.cross(cam.up).normalized();
     let up = right.cross(forward);
     let aspect = if vp.h > 1e-6 { vp.w / vp.h } else { 1.0 };
-    let tan_half = (cam.fov_y * 0.5).tan();
     let ndc_x = ((point.x - vp.x) / vp.w) * 2.0 - 1.0;
     // 屏幕 y 向下，NDC y 向上，故取反。
     let ndc_y = 1.0 - ((point.y - vp.y) / vp.h) * 2.0;
+    // 正交：所有像素射线同向，起点平移到该像素对应的世界位置（半宽/半高来自相机）。
+    if let Some(hh) = cam.ortho_half_h.filter(|h| *h > 0.0) {
+        let hw = hh * aspect;
+        let origin = cam.eye + right * (ndc_x * hw) + up * (ndc_y * hh);
+        return (origin, forward);
+    }
+    let tan_half = (cam.fov_y * 0.5).tan();
     let dir = (forward
         + right * (ndc_x * tan_half * aspect)
         + up * (ndc_y * tan_half))
@@ -567,12 +721,7 @@ mod pick_tests {
     #[test]
     fn screen_center_ray_points_forward() {
         let vp = Rect::new(0.0, 0.0, 100.0, 100.0);
-        let cam = EditorCamera {
-            eye: Vec3::new(0.0, 0.0, 5.0),
-            target: Vec3::new(0.0, 0.0, 0.0),
-            up: Vec3::UP,
-            fov_y: std::f32::consts::FRAC_PI_2,
-        };
+        let cam = EditorCamera::perspective(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, 0.0), Vec3::UP, std::f32::consts::FRAC_PI_2);
         let (o, d) = screen_ray(vp, Vec2::new(50.0, 50.0), cam);
         assert!((o.z - 5.0).abs() < 1e-6);
         assert!((d.z + 1.0).abs() < 1e-5, "中心射线应朝 -z，实际 {:?}", d);
@@ -582,12 +731,7 @@ mod pick_tests {
     #[test]
     fn aabb_projects_to_center_screen_rect() {
         let vp = Rect::new(0.0, 0.0, 100.0, 100.0);
-        let cam = EditorCamera {
-            eye: Vec3::new(0.0, 0.0, 5.0),
-            target: Vec3::new(0.0, 0.0, 0.0),
-            up: Vec3::UP,
-            fov_y: std::f32::consts::FRAC_PI_2,
-        };
+        let cam = EditorCamera::perspective(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, 0.0), Vec3::UP, std::f32::consts::FRAC_PI_2);
         // 薄盒（z≈0）使各角深度近似恒定 5；若用有深度的盒，前表面会更大（透视近大远小）。
         let r = project_aabb_screen(vp, cam, [-1.0, -1.0, -0.01], [1.0, 1.0, 0.01])
             .expect("盒在相机前方应可投影");
@@ -596,5 +740,32 @@ mod pick_tests {
         assert!((r.center().y - 50.0).abs() < 0.5, "y 中心 {}", r.center().y);
         assert!((r.w - 20.0).abs() < 0.5, "宽 {}", r.w);
         assert!((r.h - 20.0).abs() < 0.5, "高 {}", r.h);
+    }
+
+    /// 正交相机：所有像素射线同向（平行），起点按半宽/半高平移。
+    ///
+    /// 2D 项目的点击拾取靠这条：投影是正交、射线也必须正交，否则点选的实体和
+    /// 画面上看到的位置对不上。
+    #[test]
+    fn ortho_screen_ray_is_parallel_and_offset() {
+        let vp = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let cam = EditorCamera::orthographic(
+            Vec3::new(0.0, 0.0, 10.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::UP,
+            2.0,
+        );
+        assert!(cam.is_ortho());
+        let (o_c, d_c) = screen_ray(vp, Vec2::new(50.0, 50.0), cam);
+        assert!((o_c.x).abs() < 1e-6 && (o_c.y).abs() < 1e-6, "中心 origin={o_c:?}");
+        assert!((d_c.z + 1.0).abs() < 1e-5);
+        // 右上角：origin 偏移 (+half_w, +half_h)，方向不变。
+        let (o_r, d_r) = screen_ray(vp, Vec2::new(100.0, 0.0), cam);
+        assert!((o_r.x - 2.0).abs() < 1e-4, "半宽应为 2，实际 {}", o_r.x);
+        assert!((o_r.y - 2.0).abs() < 1e-4, "半高应为 2，实际 {}", o_r.y);
+        assert!(
+            (d_r - d_c).len() < 1e-6,
+            "正交射线必须平行：{d_c:?} vs {d_r:?}"
+        );
     }
 }

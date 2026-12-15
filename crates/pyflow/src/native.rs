@@ -8,6 +8,9 @@ use std::ptr;
 
 use crate::HOST_VTABLE;
 
+#[cfg(not(windows))]
+use crate::LocalFree;
+
 const PY_API_VERSION: c_int = 1013;
 const HOST_ABI_VERSION: u32 = 1;
 
@@ -136,6 +139,7 @@ extern "C" {
     fn PyLong_FromLong(value: c_int) -> *mut PyObject;
     fn PyUnicode_FromString(value: *const c_char) -> *mut PyObject;
     fn PyModule_Create2(def: *mut PyModuleDef, api_version: c_int) -> *mut PyObject;
+    #[cfg(windows)]
     fn LocalFree(ptr: *mut c_void) -> *mut c_void;
 }
 

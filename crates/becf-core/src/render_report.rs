@@ -258,6 +258,13 @@ pub struct RenderReport {
     pub attribution_source: Option<String>,
     pub width: usize,
     pub height: usize,
+    /// 本帧抓的是哪个视图：`scene`（编辑态相机）/ `game`（Play 视图）。
+    /// `--capture-view both` 会写两份报告，用这个字段区分。
+    pub view: Option<String>,
+    /// 项目维度：`2d` / `3d`（由项目 template/mode_3d 自动判）。
+    pub dimension: Option<String>,
+    /// 非黑断言：与帧内众数颜色不同的像素占比。低于 0.5% 视为「空帧」。
+    pub ink_ratio: Option<f32>,
     pub camera: Option<[f32; 6]>,
     pub rendered: Vec<RenderedNode>,
     pub not_rendered: Vec<NotRenderedNode>,
@@ -456,6 +463,9 @@ impl RenderReport {
             attribution_source: None,
             width,
             height,
+            view: None,
+            dimension: None,
+            ink_ratio: None,
             camera: None,
             rendered: Vec::new(),
             not_rendered: Vec::new(),
@@ -497,6 +507,9 @@ impl RenderReport {
         );
         write_usize_field(&mut out, 1, "width", self.width);
         write_usize_field(&mut out, 1, "height", self.height);
+        write_opt_str_field(&mut out, 1, "view", self.view.as_deref());
+        write_opt_str_field(&mut out, 1, "dimension", self.dimension.as_deref());
+        write_opt_f32_field(&mut out, 1, "ink_ratio", self.ink_ratio);
         write_opt_f32_array(
             &mut out,
             1,

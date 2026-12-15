@@ -3,7 +3,7 @@
 //!
 //! 为什么不用 cmake：本机 MSVC 19.44 在 E:\VSBuildTools（cl.exe 不在 PATH），
 //! cc 能找到 MSVC 并把它传给 cl.exe；cmake/ninja 未安装。口径见
-//! 资产与产物格式 第 15 节。
+//! docs/port/00-资产与产物架构.md 第 15 节。
 //!
 //! 约束：/EHsc 只作用于 C++ 内部；所有 `extern "C"` 入口内部 catch(...) 后
 //! 返回错误码，异常不跨 DLL 边界。

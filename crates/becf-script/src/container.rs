@@ -1,6 +1,6 @@
 //! `.luabe` / `.pybe` 发布容器（零第三方依赖）。
 //!
-//! 布局见 `资产与产物格式` 第 12 / 12.1 节：
+//! 布局见 `docs/port/00-资产与产物架构.md` 第 12 / 12.1 节：
 //!
 //! ```text
 //! LUABE: magic(8) "LUABE01" | version u32 | flags u32 | sha256[32] | body_len u64 | body | crc32(body)

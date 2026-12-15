@@ -9,6 +9,7 @@ pub mod mesh;
 pub mod raster_ext;
 pub mod render_report;
 pub mod text;
+pub mod text_sdf;
 pub mod texture;
 
 pub mod prelude {

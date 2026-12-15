@@ -1,7 +1,7 @@
 //! HUD 字体图集（glyph atlas）：把 `FontSet` 的字形覆盖率位图烘进一张 RGBA 纹理，
 //! 供 [`crate::ui_batch::UiBatch`] 用“逐字四边形”方式在 GPU 上画文字。
 //!
-//! 口径（`渲染后端约束`：“HUD/文字不许 CPU 软光栅出最终帧，必须
+//! 口径（`docs/port/红线-渲染后端.md`：“HUD/文字不许 CPU 软光栅出最终帧，必须
 //! GPU 纹理四边形 + 字体图集”）：
 //! * 图集纹素是 `(255,255,255,coverage)`，GPU 侧 `GL_MODULATE` 用顶点色染色，
 //!   因此一套字形可以按需上任意颜色/透明度；
@@ -217,7 +217,9 @@ impl TextAtlas {
         if self.tex.is_none() || self.tex_rev != self.rev {
             let tex = Texture::new(ATLAS_W, ATLAS_H, self.rgba.clone())
                 .expect("图集尺寸与像素长度必须自洽")
-                .with_filter(FilterMode::Linear)
+                // 字形是 1:1 贴到屏幕（不做缩放），**必须 Nearest**：线性采样会把
+            // 覆盖率在位图边缘再模糊一次，和旧 `FontSet` 直 blit 出现整圈 1px 差异。
+            .with_filter(FilterMode::Nearest)
                 .with_wrap(WrapMode::Clamp);
             self.tex_rev = self.rev;
             self.tex = Some(tex);
@@ -228,6 +230,12 @@ impl TextAtlas {
     /// 已烘焙字形数（日志/验收用）。
     pub fn baked(&self) -> u64 {
         self.baked
+    }
+
+    /// 缓存的字形 key 数（含空白/缺字占位；累积，不随帧清空）。
+    /// 性能回归用：若该值随帧数线性增长，说明 key 含帧号/未量化字号。
+    pub fn cells_len(&self) -> usize {
+        self.cells.len()
     }
 
     /// 打包溢出数（必须 0；非 0 说明图集放不下，需要加图集尺寸）。

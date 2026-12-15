@@ -6,6 +6,9 @@
 //!
 //! 注意：C# 源码严格停在 C# 5（本机 csc 4.8.9221.0），不要用字符串插值/元组等。
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use becf_script::{
     csharp, BackendError, BackendRegistry, Capabilities, Host, Maturity, Value,
 };
@@ -14,6 +17,35 @@ struct NoHost;
 impl Host for NoHost {
     fn call(&mut self, _name: &str, _args: &[Value]) -> Value {
         Value::Nil
+    }
+}
+
+/// 记录 log、并让 self_pos 返回三维数组的测试宿主（驱动文件信箱桥）。
+struct MailboxHost {
+    logs: Vec<String>,
+}
+
+impl MailboxHost {
+    fn new() -> Self {
+        MailboxHost { logs: Vec::new() }
+    }
+}
+
+impl Host for MailboxHost {
+    fn call(&mut self, name: &str, args: &[Value]) -> Value {
+        match name {
+            "log" => {
+                let msg = args.first().map(Value::as_str).unwrap_or_default();
+                self.logs.push(msg);
+                Value::Num(1.0)
+            }
+            "self_pos" => Value::Arr(Rc::new(RefCell::new(vec![
+                Value::Num(1.0),
+                Value::Num(2.0),
+                Value::Num(3.0),
+            ]))),
+            _ => Value::Nil,
+        }
     }
 }
 
@@ -56,9 +88,14 @@ fn info_is_experimental_but_honest_caps() {
     assert_eq!(info.extensions, &["cs"]);
     assert_eq!(info.maturity, Maturity::Experimental);
     assert!(info.executable, "已打通编译+字符串事件，应标记 executable=true");
-    // 宿主反向桥未通：8 个宿主子系统位均为 false，且不宣称 3D。
-    assert_eq!(info.caps, Capabilities::NONE);
-    assert!(!info.caps.supports_3d());
+    // 2026-12-13：文件信箱 + P/Invoke 反向桥已通，3D 节点 API 与 UI 位打开。
+    assert!(info.caps.supports_3d(), "反向桥已通，应宣称 3d_node_api");
+    assert!(info.caps.has(Capabilities::NODE_3D_API));
+    assert!(info.caps.has(Capabilities::UI));
+    // 未逐项验证的子系统不许谎报。
+    assert!(!info.caps.has(Capabilities::NET));
+    assert!(!info.caps.has(Capabilities::SAVE));
+    assert!(!info.caps.has(Capabilities::AI_DECIDE));
 }
 
 #[test]
@@ -270,4 +307,123 @@ fn complex_arg_is_rejected_not_stringified() {
         .call_event("a", &[arr], &mut NoHost)
         .unwrap_err();
     assert!(matches!(err, BackendError::Unsupported(_)), "实际: {err:?}");
+}
+
+/// 真实 csc 编译 + CLR Dispatch：C# `BecfHost.Log` / `BecfHost.Call("self_pos")`
+/// 经文件信箱回调 Rust Host，脚本拼接后的返回值必须出现在 result 文件里
+/// （call_event 从 result 文件解码得到）。
+///
+/// csc 不可用时显式 eprintln 跳过，绝不假装通过。
+#[test]
+fn csharp_host_mailbox_roundtrip_with_real_csc() {
+    if !csharp_ready() {
+        eprintln!(
+            "skip csharp_host_mailbox_roundtrip_with_real_csc: csc.exe 不可用（BECF_CSC 未设置且默认路径不存在）"
+        );
+        return;
+    }
+
+    let src = r#"
+public static class HostMailboxProbe {
+    public static string on_run(string s) {
+        BecfHost.Log("hi-from-csharp");
+        string p = BecfHost.Call("self_pos", "");
+        return "pos=" + p;
+    }
+
+    public static string on_unknown(string s) {
+        return BecfHost.Call("totally_missing_fn", "");
+    }
+}
+"#;
+    let mut script = compile_ok(src);
+    let mut host = MailboxHost::new();
+
+    // 1) log + self_pos：脚本返回 "pos=[1,2,3]"，证明请求/响应文件往返成功。
+    let out = script
+        .call_event("run", &[], &mut host)
+        .unwrap_or_else(|e| panic!("on_run Dispatch 应成功：{e}"))
+        .expect("应有返回值");
+    assert_eq!(as_str(&out), "pos=[1,2,3]");
+    assert_eq!(host.logs, vec!["hi-from-csharp"]);
+
+    // 2) 未知名：Rust 回 E<msg>，C# 原样带回，Dispatch 状态仍为 0（不抛托管异常）。
+    let unknown = script
+        .call_event("unknown", &[], &mut host)
+        .unwrap_or_else(|e| panic!("on_unknown 不应把 E 当托管异常：{e}"))
+        .expect("应有返回值");
+    let text = as_str(&unknown);
+    assert!(
+        text.starts_with('E'),
+        "未知名应原样回 E 行，实际 result 解码为：{text}"
+    );
+    assert!(
+        text.contains("totally_missing_fn"),
+        "E 消息应带函数名：{text}"
+    );
+}
+
+/// 打包预检查公开 API：`csharp::check_source` / `CsDiag` / `csc_available`。
+#[test]
+fn check_source_public_export_reports_errors() {
+    if !csharp::csc_available() {
+        eprintln!("skip check_source_public_export: csc.exe 不可用");
+        return;
+    }
+    csharp::check_source("public static class A { }", "a.cs").unwrap();
+
+    let errs: Vec<csharp::CsDiag> = csharp::check_source(
+        "public static class B {\n    void x() { undefinedName(); }\n}\n",
+        "proj/b.cs",
+    )
+    .unwrap_err();
+    let d = errs
+        .iter()
+        .find(|d| d.line >= 1 && d.code.starts_with("CS"))
+        .expect("应至少一条带行号的 CS 诊断");
+    assert_eq!(d.line, 2, "用户源第 2 行，实际 {}", d.line);
+    assert!(d.file.ends_with("b.cs"), "file 应回显逻辑名：{}", d.file);
+}
+
+/// 模拟 becf-script 单独测试（进程里没有可导出 `becf_cs_host_call` 的宿主 cdylib）：
+/// C# `Becf.Host.Call` 的 DllImport 失败必须被 C# 自己 catch 成 JSON 错误信封，
+/// Dispatch 仍返回状态 0，绝不能让进程崩溃或把异常抛成托管异常状态 1。
+#[test]
+fn pinvoke_missing_cdylib_returns_json_error_not_crash() {
+    if !csharp_ready() {
+        eprintln!("skip pinvoke_missing_cdylib: csc.exe 不可用");
+        return;
+    }
+
+    // 强制一个确定不存在的宿主 DLL 名（harness 编译期读取该环境变量）。
+    let prev = std::env::var_os("BECF_CSHARP_HOST_DLL");
+    std::env::set_var("BECF_CSHARP_HOST_DLL", "becf_missing_host_xyz.dll");
+
+    let src = r#"
+public static class PiMissingProbe {
+    public static string on_pi(string s) {
+        return Becf.Host.Call("log", "hi");
+    }
+}
+"#;
+    let compile = csharp::backend().compile(src);
+
+    // 编译完成后立即恢复环境（DLL 名已固化进 IL）。
+    match prev {
+        Some(v) => std::env::set_var("BECF_CSHARP_HOST_DLL", v),
+        None => std::env::remove_var("BECF_CSHARP_HOST_DLL"),
+    }
+
+    let mut script = compile.unwrap_or_else(|e| panic!("编译应成功：{e}"));
+    let out = script
+        .call_event("pi", &[], &mut NoHost)
+        .unwrap_or_else(|e| panic!("DllNotFound 应在 C# 内被捕获，不应变成 Rust Err：{e}"))
+        .expect("应有返回值");
+    let reply = as_str(&out);
+    eprintln!("[pinvoke-missing] C# 原始返回：{reply}");
+    assert!(reply.contains("\"ok\":false"), "应为错误 JSON 信封：{reply}");
+    assert!(
+        reply.contains("DllNotFoundException") || reply.contains("err"),
+        "应明确报告 DLL/符号缺失：{reply}"
+    );
 }

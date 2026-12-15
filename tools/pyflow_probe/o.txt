@@ -1,0 +1,43 @@
+[probe] dll=E:\becf\tools\pyflow_probe\pyflow.dll
+[probe] version=1.0.0 abi3.11-becf1
+[probe] vtable size=128 register=0
+[probe] 基线：
+[probe] iter=500：
+[probe] iter=1000：
+[probe] iter=1500：
+[probe] iter=2000：
+[probe] iter=2500：
+[probe] iter=3000：
+[probe] iter=3500：
+[probe] iter=4000：
+[probe] iter=4500：
+[probe] iter=5000：
+[probe] iter=5500：
+[probe] iter=6000：
+[probe] iter=6500：
+[probe] iter=7000：
+[probe] iter=7500：
+[probe] iter=8000：
+[probe] iter=8500：
+[probe] iter=9000：
+[probe] 结束 iter=9000 最后结果=null：
+REF None=4458
+REF None=4413
+REF None=4413
+REF None=4413
+REF None=4413
+REF None=4413
+REF None=4413
+REF None=4413
+REF None=4413
+REF None=4413
+REF None=4413
+REF None=4413
+REF None=4413
+REF None=4413
+REF None=4413
+REF None=4413
+REF None=4413
+REF None=4413
+REF None=4413
+REF None=4413

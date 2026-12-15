@@ -1,0 +1,579 @@
+[py] backend=pyflow path=pyflow.dll version=1.0.0 abi3.11-becf1 init=0 register_host=0
+[runlog] 本次运行日志：logs\run\hub-20261214215008.log
+[runlog] 机读日志：logs\run\hub-20261214215008.jsonl
+[render] aa requested=msaa4 source=engine.render.aa (engine/config="msaa4", BECF_AA=None, --aa=None)
+[editor-view] dimension=empty mode_3d=true projection=persp ortho_half_h=None eye=(0.000,3.000,8.000) target=(0.000,1.000,0.000)
+[pixels-valid] clear 非直显分支置 true seq=0 c=0x00000000
+   0: std::backtrace_rs::backtrace::win64::trace
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\..\..\backtrace\src\backtrace\win64.rs:85
+   1: std::backtrace_rs::backtrace::trace_unsynchronized
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\..\..\backtrace\src\backtrace\mod.rs:66
+   2: std::backtrace::Backtrace::create
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\backtrace.rs:331
+   3: std::backtrace::Backtrace::force_capture
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\backtrace.rs:312
+   4: becf_core::framebuffer::Framebuffer::clear
+             at E:\becf\crates\becf-core\src\framebuffer.rs:1222
+   5: becf_core::framebuffer::Framebuffer::new
+             at E:\becf\crates\becf-core\src\framebuffer.rs:677
+   6: becf_engine::app::App::new
+             at E:\becf\crates\becf-engine\src\app.rs:745
+   7: becf_engine::app::run_impl
+             at E:\becf\crates\becf-engine\src\app.rs:3092
+   8: becf_engine::app::run_with_hub
+             at E:\becf\crates\becf-engine\src\app.rs:3041
+   9: mainstream::becf_run
+             at E:\becf\crates\mainstream\src\lib.rs:546
+  10: becf::main
+             at E:\becf\crates\launcher\src\main.rs:76
+  11: core::ops::function::FnOnce::call_once
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/core\src\ops\function.rs:250
+  12: std::sys::backtrace::__rust_begin_short_backtrace<void (*)(),tuple$<> >
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\sys\backtrace.rs:166
+  13: std::rt::lang_start::closure$0<tuple$<> >
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\rt.rs:206
+  14: std::rt::lang_start_internal::closure$0
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\rt.rs:175
+  15: std::panicking::catch_unwind::do_call
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\panicking.rs:583
+  16: std::panicking::catch_unwind
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\panicking.rs:551
+  17: std::panic::catch_unwind
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\panic.rs:359
+  18: std::rt::lang_start_internal
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\rt.rs:171
+  19: main
+  20: invoke_main
+             at D:\a\_work\1\s\src\vctools\crt\vcstartup\src\startup\exe_common.inl:78
+  21: __scrt_common_main_seh
+             at D:\a\_work\1\s\src\vctools\crt\vcstartup\src\startup\exe_common.inl:288
+  22: BaseThreadInitThunk
+  23: RtlUserThreadStart
+
+[grass-gpu] GL_VERSION=4.6.0 - Build 32.0.101.8993
+[render] backend=gl gpu=gpu-gl cpu_fallback=forbidden assert_no_cpu_fallback=ok
+[render] aa requested=msaa4 active=msaa4 samples=4 depth_samples=4 ssaa=false note=None
+[pixels-valid] clear 非直显分支置 true seq=1 c=0x00000000
+   0: std::backtrace_rs::backtrace::win64::trace
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\..\..\backtrace\src\backtrace\win64.rs:85
+   1: std::backtrace_rs::backtrace::trace_unsynchronized
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\..\..\backtrace\src\backtrace\mod.rs:66
+   2: std::backtrace::Backtrace::create
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\backtrace.rs:331
+   3: std::backtrace::Backtrace::force_capture
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\backtrace.rs:312
+   4: becf_core::framebuffer::Framebuffer::clear
+             at E:\becf\crates\becf-core\src\framebuffer.rs:1222
+   5: becf_core::framebuffer::Framebuffer::resize
+             at E:\becf\crates\becf-core\src\framebuffer.rs:828
+   6: becf_engine::app::App::sync_size
+             at E:\becf\crates\becf-engine\src\app.rs:920
+   7: becf_engine::app::impl$3::resumed
+             at E:\becf\crates\becf-engine\src\app.rs:2741
+   8: winit::event_loop::dispatch_event_for_app
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\event_loop.rs:646
+   9: winit::event_loop::impl$6::run_app::closure$0
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\event_loop.rs:265
+  10: winit::platform_impl::windows::event_loop::impl$3::run_on_demand::closure$0<tuple$<>,winit::event_loop::impl$6::run_app::closure_env$0<tuple$<>,becf_engine::app::App> >
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop.rs:264
+  11: alloc::boxed::impl$41::call_mut
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/alloc\src\boxed.rs:2463
+  12: winit::platform_impl::windows::event_loop::runner::impl$3::call_event_handler::closure$0
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop\runner.rs:236
+  13: core::panic::unwind_safe::impl$24::call_once
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/core\src\panic\unwind_safe.rs:272
+  14: std::panicking::catch_unwind::do_call
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\panicking.rs:583
+  15: std::panicking::catch_unwind
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\panicking.rs:551
+  16: std::panic::catch_unwind
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\panic.rs:359
+  17: winit::platform_impl::windows::event_loop::runner::EventLoopRunner::catch_unwind<winit::platform_impl::windows::event_loop::UserEventPlaceholder,tuple$<>,winit::platform_impl::windows::event_loop::runner::impl$3::call_event_handler::closure_env$0<winit::pl
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop\runner.rs:173
+  18: winit::platform_impl::windows::event_loop::runner::EventLoopRunner::call_event_handler<winit::platform_impl::windows::event_loop::UserEventPlaceholder>
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop\runner.rs:230
+  19: winit::platform_impl::windows::event_loop::runner::EventLoopRunner::call_new_events
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop\runner.rs:355
+  20: winit::platform_impl::windows::event_loop::runner::EventLoopRunner::move_state_to<winit::platform_impl::windows::event_loop::UserEventPlaceholder>
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop\runner.rs:294
+  21: winit::platform_impl::windows::event_loop::runner::EventLoopRunner::prepare_wait
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop\runner.rs:201
+  22: winit::platform_impl::windows::event_loop::EventLoop::wait_for_messages
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop.rs:382
+  23: winit::platform_impl::windows::event_loop::EventLoop::run_on_demand<tuple$<>,winit::event_loop::impl$6::run_app::closure_env$0<tuple$<>,becf_engine::app::App> >
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop.rs:270
+  24: winit::platform_impl::windows::event_loop::EventLoop::run
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop.rs:233
+  25: winit::event_loop::EventLoop::run_app
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\event_loop.rs:265
+  26: becf_engine::app::run_impl
+             at E:\becf\crates\becf-engine\src\app.rs:3105
+  27: becf_engine::app::run_with_hub
+             at E:\becf\crates\becf-engine\src\app.rs:3041
+  28: mainstream::becf_run
+             at E:\becf\crates\mainstream\src\lib.rs:546
+  29: becf::main
+             at E:\becf\crates\launcher\src\main.rs:76
+  30: core::ops::function::FnOnce::call_once
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/core\src\ops\function.rs:250
+  31: std::sys::backtrace::__rust_begin_short_backtrace<void (*)(),tuple$<> >
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\sys\backtrace.rs:166
+  32: std::rt::lang_start::closure$0<tuple$<> >
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\rt.rs:206
+  33: std::rt::lang_start_internal::closure$0
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\rt.rs:175
+  34: std::panicking::catch_unwind::do_call
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\panicking.rs:583
+  35: std::panicking::catch_unwind
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\panicking.rs:551
+  36: std::panic::catch_unwind
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\panic.rs:359
+  37: std::rt::lang_start_internal
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\rt.rs:171
+  38: main
+  39: invoke_main
+             at D:\a\_work\1\s\src\vctools\crt\vcstartup\src\startup\exe_common.inl:78
+  40: __scrt_common_main_seh
+             at D:\a\_work\1\s\src\vctools\crt\vcstartup\src\startup\exe_common.inl:288
+  41: BaseThreadInitThunk
+  42: RtlUserThreadStart
+
+[window] physical=1280x800 dpi=1.000 render_scale=1.00 framebuffer=1280x800
+[dpi-probe] scale_factor=1.000 physical=1280x800 logical_fb=1280x800 render_scale=1.00 (150%/200% 真机需用户改系统显示缩放；--render-scale 不代表 DPI)
+[window] restore+foreground iconic=0 client=1280x800 outer=(286,286)-(1582,1125)
+[pixels-valid] clear 非直显分支置 true seq=2 c=0x000B0D10
+   0: std::backtrace_rs::backtrace::win64::trace
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\..\..\backtrace\src\backtrace\win64.rs:85
+   1: std::backtrace_rs::backtrace::trace_unsynchronized
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\..\..\backtrace\src\backtrace\mod.rs:66
+   2: std::backtrace::Backtrace::create
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\backtrace.rs:331
+   3: std::backtrace::Backtrace::force_capture
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\backtrace.rs:312
+   4: becf_core::framebuffer::Framebuffer::clear
+             at E:\becf\crates\becf-core\src\framebuffer.rs:1222
+   5: becf_engine::app::App::update_hub
+             at E:\becf\crates\becf-engine\src\app.rs:1236
+   6: becf_engine::app::App::frame
+             at E:\becf\crates\becf-engine\src\app.rs:1480
+   7: becf_engine::app::impl$3::window_event
+             at E:\becf\crates\becf-engine\src\app.rs:2802
+   8: winit::event_loop::dispatch_event_for_app
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\event_loop.rs:642
+   9: winit::event_loop::impl$6::run_app::closure$0
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\event_loop.rs:265
+  10: winit::platform_impl::windows::event_loop::impl$3::run_on_demand::closure$0<tuple$<>,winit::event_loop::impl$6::run_app::closure_env$0<tuple$<>,becf_engine::app::App> >
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop.rs:264
+  11: alloc::boxed::impl$41::call_mut
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/alloc\src\boxed.rs:2463
+  12: winit::platform_impl::windows::event_loop::runner::impl$3::call_event_handler::closure$0
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop\runner.rs:236
+  13: core::panic::unwind_safe::impl$24::call_once
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/core\src\panic\unwind_safe.rs:272
+  14: std::panicking::catch_unwind::do_call
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\panicking.rs:583
+  15: std::panicking::catch_unwind
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\panicking.rs:551
+  16: std::panic::catch_unwind
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\panic.rs:359
+  17: winit::platform_impl::windows::event_loop::runner::EventLoopRunner::catch_unwind<winit::platform_impl::windows::event_loop::UserEventPlaceholder,tuple$<>,winit::platform_impl::windows::event_loop::runner::impl$3::call_event_handler::closure_env$0<winit::pl
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop\runner.rs:173
+  18: winit::platform_impl::windows::event_loop::runner::EventLoopRunner::call_event_handler
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop\runner.rs:230
+  19: winit::platform_impl::windows::event_loop::runner::EventLoopRunner::send_event<winit::platform_impl::windows::event_loop::UserEventPlaceholder>
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop\runner.rs:210
+  20: winit::platform_impl::windows::event_loop::public_window_callback_inner::closure$4
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop.rs:1257
+  21: core::ops::function::FnOnce::call_once
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/core\src\ops\function.rs:250
+  22: core::panic::unwind_safe::impl$24::call_once
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/core\src\panic\unwind_safe.rs:272
+  23: std::panicking::catch_unwind::do_call
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\panicking.rs:583
+  24: std::panicking::catch_unwind
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\panicking.rs:551
+  25: std::panic::catch_unwind
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\panic.rs:359
+  26: winit::platform_impl::windows::event_loop::runner::EventLoopRunner::catch_unwind<winit::platform_impl::windows::event_loop::UserEventPlaceholder,tuple$<>,winit::platform_impl::windows::event_loop::public_window_callback_inner::closure_env$4>
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop\runner.rs:173
+  27: winit::platform_impl::windows::event_loop::public_window_callback_inner
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop.rs:2439
+  28: winit::platform_impl::windows::event_loop::public_window_callback
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop.rs:1098
+  29: CallWindowProcW
+  30: SendMessageW
+  31: GetWindowDpiAwarenessContext
+  32: KiUserCallbackDispatcher
+  33: NtUserDispatchMessage
+  34: IsWindowUnicode
+  35: winit::platform_impl::windows::event_loop::EventLoop::dispatch_peeked_messages<tuple$<> >
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop.rs:419
+  36: winit::platform_impl::windows::event_loop::EventLoop::run_on_demand<tuple$<>,winit::event_loop::impl$6::run_app::closure_env$0<tuple$<>,becf_engine::app::App> >
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop.rs:277
+  37: winit::platform_impl::windows::event_loop::EventLoop::run
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\platform_impl\windows\event_loop.rs:233
+  38: winit::event_loop::EventLoop::run_app
+             at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.9\src\event_loop.rs:265
+  39: becf_engine::app::run_impl
+             at E:\becf\crates\becf-engine\src\app.rs:3105
+  40: becf_engine::app::run_with_hub
+             at E:\becf\crates\becf-engine\src\app.rs:3041
+  41: mainstream::becf_run
+             at E:\becf\crates\mainstream\src\lib.rs:546
+  42: becf::main
+             at E:\becf\crates\launcher\src\main.rs:76
+  43: core::ops::function::FnOnce::call_once
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/core\src\ops\function.rs:250
+  44: std::sys::backtrace::__rust_begin_short_backtrace<void (*)(),tuple$<> >
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\sys\backtrace.rs:166
+  45: std::rt::lang_start::closure$0<tuple$<> >
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\rt.rs:206
+  46: std::rt::lang_start_internal::closure$0
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\rt.rs:175
+  47: std::panicking::catch_unwind::do_call
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\panicking.rs:583
+  48: std::panicking::catch_unwind
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\panicking.rs:551
+  49: std::panic::catch_unwind
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\panic.rs:359
+  50: std::rt::lang_start_internal
+             at /rustc/cb1dc3302d6e598161c726988f4a6257fe5f2a74/library/std\src\rt.rs:171
+  51: main
+  52: invoke_main
+             at D:\a\_work\1\s\src\vctools\crt\vcstartup\src\startup\exe_common.inl:78
+  53: __scrt_common_main_seh
+             at D:\a\_work\1\s\src\vctools\crt\vcstartup\src\startup\exe_common.inl:288
+  54: BaseThreadInitThunk
+  55: RtlUserThreadStart
+
+[fr] mode-switch from=init to=softbuffer 原因=直显 attach/swap 失败 attach_ok=false swap_ok=false direct_enabled=true direct_avail=false capture=false
+[fr] frame=10 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.61
+[fr] frame=20 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.65
+[fr] frame=30 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.67
+[fr] frame=40 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.66
+[fr] frame=50 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.00
+[fr] frame=60 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.60
+[fr] frame=70 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.99
+[fr] frame=80 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.49
+[fr] frame=90 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.33
+[fr] frame=100 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.53
+[fr] frame=110 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.99
+[fr] frame=120 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.73
+[fr] frame=130 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.52
+[fr] frame=140 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.83
+[fr] frame=150 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.80
+[fr] frame=160 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.80
+[fr] frame=170 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.65
+[fr] frame=180 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.70
+[fr] frame=190 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.97
+[fr] frame=200 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.01
+[fr] frame=210 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.93
+[fr] frame=220 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.80
+[fr] frame=230 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.73
+[fr] frame=240 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.68
+[fr] frame=250 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.61
+[fr] frame=260 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.30
+[fr] frame=270 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.19
+[fr] frame=280 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.47
+[fr] frame=290 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.63
+[fr] frame=300 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.41
+[fr] frame=310 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.37
+[fr] frame=320 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.65
+[fr] frame=330 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=11.53
+[fr] frame=340 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.86
+[fr] frame=350 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.54
+[fr] frame=360 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.59
+[fr] frame=370 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.93
+[fr] frame=380 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.46
+[fr] frame=390 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.75
+[fr] frame=400 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.53
+[fr] frame=410 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.89
+[fr] frame=420 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=12.15
+[fr] frame=430 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=19.27
+[fr] frame=440 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=15.12
+[fr] frame=450 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=14.06
+[fr] frame=460 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.65
+[fr] frame=470 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=18.31
+[fr] frame=480 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.56
+[fr] frame=490 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=16.98
+[fr] frame=500 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=11.29
+[fr] frame=510 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=10.26
+[fr] frame=520 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=15.29
+[fr] frame=530 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=19.08
+[fr] frame=540 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=19.60
+[fr] frame=550 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.58
+[fr] frame=560 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.26
+[fr] frame=570 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.71
+[fr] frame=580 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.75
+[fr] frame=590 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.79
+[fr] frame=600 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.69
+[fr] frame=610 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.71
+[fr] frame=620 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.41
+[fr] frame=630 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.74
+[fr] frame=640 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.46
+[fr] frame=650 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.57
+[fr] frame=660 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.43
+[fr] frame=670 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.68
+[fr] frame=680 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.23
+[fr] frame=690 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.14
+[fr] frame=700 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.48
+[fr] frame=710 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.89
+[fr] frame=720 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.88
+[fr] frame=730 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=15.84
+[fr] frame=740 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.76
+[fr] frame=750 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.21
+[fr] frame=760 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.14
+[fr] frame=770 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.85
+[fr] frame=780 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=12.51
+[fr] frame=790 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=13.17
+[fr] frame=800 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=15.77
+[fr] frame=810 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.34
+[fr] frame=820 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=22.12
+[fr] frame=830 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.66
+[fr] frame=840 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.43
+[fr] frame=850 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.79
+[fr] frame=860 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.87
+[fr] frame=870 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.61
+[fr] frame=880 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.93
+[fr] frame=890 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=10.66
+[fr] frame=900 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.90
+[fr] frame=910 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.97
+[fr] frame=920 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.03
+[fr] frame=930 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.55
+[fr] frame=940 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=11.49
+[fr] frame=950 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.95
+[fr] frame=960 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.26
+[fr] frame=970 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.23
+[fr] frame=980 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.55
+[fr] frame=990 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.43
+[fr] frame=1000 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.59
+[fr] frame=1010 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.68
+[fr] frame=1020 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=12.50
+[fr] frame=1030 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.04
+[fr] frame=1040 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.33
+[fr] frame=1050 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.79
+[fr] frame=1060 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.94
+[fr] frame=1070 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.81
+[fr] frame=1080 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.17
+[fr] frame=1090 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.66
+[fr] frame=1100 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.65
+[fr] frame=1110 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.31
+[fr] frame=1120 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.15
+[fr] frame=1130 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.91
+[fr] frame=1140 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.44
+[fr] frame=1150 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.46
+[fr] frame=1160 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.56
+[fr] frame=1170 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.60
+[fr] frame=1180 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.71
+[fr] frame=1190 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.53
+[fr] frame=1200 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.42
+[fr] frame=1210 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.67
+[fr] frame=1220 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.04
+[fr] frame=1230 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.52
+[fr] frame=1240 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.71
+[fr] frame=1250 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.92
+[fr] frame=1260 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.19
+[fr] frame=1270 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.68
+[fr] frame=1280 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.42
+[fr] frame=1290 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.71
+[fr] frame=1300 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.18
+[fr] frame=1310 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.64
+[fr] frame=1320 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.51
+[fr] frame=1330 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.72
+[fr] frame=1340 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.49
+[fr] frame=1350 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.80
+[fr] frame=1360 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.87
+[fr] frame=1370 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.90
+[fr] frame=1380 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.42
+[fr] frame=1390 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=12.03
+[fr] frame=1400 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=10.51
+[fr] frame=1410 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.64
+[fr] frame=1420 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.46
+[fr] frame=1430 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.11
+[fr] frame=1440 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.04
+[fr] frame=1450 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.97
+[fr] frame=1460 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.33
+[fr] frame=1470 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=11.37
+[fr] frame=1480 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=10.56
+[fr] frame=1490 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=13.59
+[fr] frame=1500 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.79
+[fr] frame=1510 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.48
+[fr] frame=1520 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.60
+[fr] frame=1530 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=10.25
+[fr] frame=1540 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.45
+[fr] frame=1550 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.54
+[fr] frame=1560 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.13
+[fr] frame=1570 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.65
+[fr] frame=1580 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.70
+[fr] frame=1590 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=15.58
+[fr] frame=1600 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=17.61
+[fr] frame=1610 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=18.59
+[fr] frame=1620 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.41
+[fr] frame=1630 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=10.64
+[fr] frame=1640 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.67
+[fr] frame=1650 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.11
+[fr] frame=1660 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.88
+[fr] frame=1670 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.52
+[fr] frame=1680 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.01
+[fr] frame=1690 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.07
+[fr] frame=1700 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=14.69
+[fr] frame=1710 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.82
+[fr] frame=1720 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.94
+[fr] frame=1730 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.26
+[fr] frame=1740 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.29
+[fr] frame=1750 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.34
+[fr] frame=1760 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.61
+[fr] frame=1770 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.65
+[fr] frame=1780 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.40
+[fr] frame=1790 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.99
+[fr] frame=1800 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.17
+[fr] frame=1810 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.36
+[fr] frame=1820 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=10.49
+[fr] frame=1830 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=10.84
+[fr] frame=1840 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.81
+[fr] frame=1850 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.03
+[fr] frame=1860 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.74
+[fr] frame=1870 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.60
+[fr] frame=1880 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.63
+[fr] frame=1890 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.01
+[fr] frame=1900 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.73
+[fr] frame=1910 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.89
+[fr] frame=1920 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=17.09
+[fr] frame=1930 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.36
+[fr] frame=1940 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.57
+[fr] frame=1950 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.24
+[fr] frame=1960 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.05
+[fr] frame=1970 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.86
+[fr] frame=1980 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.76
+[fr] frame=1990 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.49
+[fr] frame=2000 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.19
+[fr] frame=2010 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.69
+[fr] frame=2020 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.11
+[fr] frame=2030 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.15
+[fr] frame=2040 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.79
+[fr] frame=2050 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.89
+[fr] frame=2060 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.12
+[fr] frame=2070 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.65
+[fr] frame=2080 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=12.93
+[fr] frame=2090 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=13.03
+[fr] frame=2100 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=14.21
+[fr] frame=2110 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=11.07
+[fr] frame=2120 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=14.34
+[fr] frame=2130 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=10.79
+[fr] frame=2140 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.35
+[fr] frame=2150 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=16.93
+[fr] frame=2160 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.51
+[fr] frame=2170 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.81
+[fr] frame=2180 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.06
+[fr] frame=2190 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.78
+[fr] frame=2200 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.73
+[fr] frame=2210 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.82
+[fr] frame=2220 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.77
+[fr] frame=2230 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.58
+[fr] frame=2240 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.59
+[fr] frame=2250 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.54
+[fr] frame=2260 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.30
+[fr] frame=2270 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.71
+[fr] frame=2280 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=15.37
+[fr] frame=2290 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.29
+[fr] frame=2300 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.91
+[fr] frame=2310 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.02
+[fr] frame=2320 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.15
+[fr] frame=2330 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.41
+[fr] frame=2340 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.01
+[fr] frame=2350 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.99
+[fr] frame=2360 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.38
+[fr] frame=2370 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=17.34
+[fr] frame=2380 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.48
+[fr] frame=2390 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.93
+[fr] frame=2400 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.66
+[fr] frame=2410 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.84
+[fr] frame=2420 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.84
+[fr] frame=2430 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.91
+[fr] frame=2440 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.57
+[fr] frame=2450 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.72
+[fr] frame=2460 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.29
+[fr] frame=2470 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=12.07
+[fr] frame=2480 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=12.49
+[fr] frame=2490 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.45
+[fr] frame=2500 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=11.07
+[fr] frame=2510 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.05
+[fr] frame=2520 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.71
+[fr] frame=2530 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.02
+[fr] frame=2540 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=11.57
+[fr] frame=2550 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.58
+[fr] frame=2560 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.90
+[fr] frame=2570 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=12.17
+[fr] frame=2580 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.18
+[fr] frame=2590 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.03
+[fr] frame=2600 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.67
+[fr] frame=2610 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.25
+[fr] frame=2620 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.86
+[fr] frame=2630 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.01
+[fr] frame=2640 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.68
+[fr] frame=2650 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.56
+[fr] frame=2660 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.52
+[fr] frame=2670 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.03
+[fr] frame=2680 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.15
+[fr] frame=2690 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.83
+[fr] frame=2700 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.33
+[fr] frame=2710 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=10.84
+[fr] frame=2720 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=11.06
+[fr] frame=2730 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.58
+[fr] frame=2740 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.84
+[fr] frame=2750 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.39
+[fr] frame=2760 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.83
+[fr] frame=2770 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.62
+[fr] frame=2780 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.67
+[fr] frame=2790 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.71
+[fr] frame=2800 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.04
+[fr] frame=2810 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.51
+[fr] frame=2820 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=10.14
+[fr] frame=2830 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.10
+[fr] frame=2840 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.10
+[fr] frame=2850 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.43
+[fr] frame=2860 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.35
+[fr] frame=2870 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.54
+[fr] frame=2880 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.65
+[fr] frame=2890 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=10.18
+[fr] frame=2900 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=11.20
+[fr] frame=2910 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.38
+[fr] frame=2920 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=12.14
+[fr] frame=2930 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.72
+[fr] frame=2940 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.67
+[fr] frame=2950 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.24
+[fr] frame=2960 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.16
+[fr] frame=2970 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.94
+[fr] frame=2980 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.56
+[fr] frame=2990 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.58
+[fr] frame=3000 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.91
+[fr] frame=3010 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=11.11
+[fr] frame=3020 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.95
+[fr] frame=3030 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.19
+[fr] frame=3040 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.21
+[fr] frame=3050 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.25
+[fr] frame=3060 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.58
+[fr] frame=3070 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.86
+[fr] frame=3080 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.47
+[fr] frame=3090 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.84
+[fr] frame=3100 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.45
+[fr] frame=3110 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.59
+[fr] frame=3120 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.05
+[fr] frame=3130 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.02
+[fr] frame=3140 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.80
+[fr] frame=3150 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=7.07
+[fr] frame=3160 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.58
+[fr] frame=3170 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.67
+[fr] frame=3180 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.92
+[fr] frame=3190 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.89
+[fr] frame=3200 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=8.14
+[fr] frame=3210 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.88
+[fr] frame=3220 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.69
+[fr] frame=3230 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.45
+[fr] frame=3240 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=6.84
+[fr] frame=3250 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.43
+[fr] frame=3260 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.71
+[fr] frame=3270 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.49
+[fr] frame=3280 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=9.99
+[fr] frame=3290 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.98
+[fr] frame=3300 mode=softbuffer attach_ok=false swap_ok=false resolve_ssaa=msaa4 readback_px=0 overlay=0x0 overlay_writes=0 chrome=editor pixels_valid=true glErr=none submit_ms=0.00 frame_ms=5.64

@@ -4,7 +4,7 @@
 //! - `bake --scene <name> --manifest <json> --out <file.bf>`
 //! - `info <file.bf>`
 //!
-//! 烘焙规则见 `资产与产物格式` 第 3 节：只烘清单引用的模型/纹理；
+//! 烘焙规则见 `docs/port/00-资产与产物架构.md` 第 3 节：只烘清单引用的模型/纹理；
 //! 单卷目标 ≤30MB，超过按 `_a/_b` 拆分；纹理解码失败回退占位色并告警。
 
 use becf_assets::bf::{BfVolume, SegKind, BfWriter};
@@ -48,6 +48,8 @@ fn run(args: &[String]) -> Result<(), CliError> {
         "bake" => cmd_bake(rest),
         "bake-dir" => cmd_bake_dir(rest),
         "bake-audio" => cmd_bake_audio(rest),
+        "bundle-audio" => cmd_bundle_audio(rest),
+        "inspect-audio" => cmd_inspect_audio(rest),
         "reencode" => cmd_reencode(rest),
         "index-dir" => cmd_index_dir(rest),
         "volume-index" => cmd_volume_index(rest),
@@ -58,7 +60,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
             Ok(())
         }
         other => Err(CliError(format!(
-            "未知子命令 {other}（bake/bake-dir/bake-audio/reencode/index-dir/scene-audit/info）"
+            "未知子命令 {other}（bake/bake-dir/bake-audio/bundle-audio/inspect-audio/reencode/index-dir/scene-audit/info）"
         ))),
     }
 }
@@ -71,6 +73,8 @@ fn print_help() {
          bfasset bake --manifest <scene.json> [--scene <name>] --out <file.bf>\n  \
          bfasset bake-dir --dir <assets 根> [--out-dir <dir>] [--report <csv>] [--skip-existing] [--merge-index]\n  \
          bfasset bake-audio --dir <audio 根> [--out-dir <dir>] [--report <csv>] [--skip-existing]\n  \
+         bfasset bundle-audio --project <项目根> --files <list.json> --out <dir>\\assets\n  \
+         bfasset inspect-audio <assets 文件>\n  \
          bfasset reencode --dir <旧 .bf 目录> --out-dir <新目录> [--report <csv>] [--skip-existing]\n  \
          bfasset info <file.bf>\n"
     );
@@ -768,6 +772,236 @@ fn cmd_bake_audio(args: &[String]) -> Result<(), CliError> {
         return Err(CliError(format!("--dir 不是目录: {}", root.display())));
     }
     run_bake_audio(root, &out_dir, &report, kv.contains_key("skip-existing")).map(|_| ())
+}
+
+// ============================ bundle-audio（全部音频 → 单个 assets 文件） ============================
+//
+// 口径（2026-12-13）：打包期把 wav/ogg/opus 统一解码成 PCM s16le，写进
+// BECFAST1 容器（magic/段表/16B 对齐/CRC32）。段键 `audio/<相对路径>` 与
+// `<asset_id>` 双键；解不了的格式显式失败，绝不静默跳过。
+
+use becf_assets::audio_bundle::{self, AudioBundle, BundleInput};
+
+/// `--out` 既可以是完整文件路径（…\assets），也可以是目录（自动补 `assets`）。
+fn resolve_bundle_out(out: &str) -> PathBuf {
+    let p = PathBuf::from(out);
+    if p.is_dir() {
+        p.join("assets")
+    } else if p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case("assets"))
+        .unwrap_or(false)
+    {
+        p
+    } else {
+        p.join("assets")
+    }
+}
+
+/// 从源文件同目录的 v2 asset.json 读 importer.settings.looping/volume 默认值。
+fn audio_asset_defaults(source_abs: &Path) -> (Option<bool>, Option<f32>) {
+    let json_path = source_abs.parent().map(|d| d.join("asset.json"));
+    let Some(json_path) = json_path.filter(|p| p.is_file()) else {
+        return (None, None);
+    };
+    let Ok(text) = std::fs::read_to_string(&json_path) else {
+        return (None, None);
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return (None, None);
+    };
+    let settings = v
+        .get("importer")
+        .and_then(|i| i.get("settings"))
+        .or_else(|| v.get("settings"));
+    let looping = settings
+        .and_then(|s| s.get("looping"))
+        .and_then(|x| x.as_bool());
+    let volume = settings
+        .and_then(|s| s.get("volume"))
+        .and_then(|x| x.as_f64())
+        .map(|f| f as f32);
+    (looping, volume)
+}
+
+/// 把 files 清单（数组或 {files:[...]}）解析成带字节的 BundleInput。
+fn build_bundle_inputs(
+    project_root: &Path,
+    arr: &[serde_json::Value],
+) -> Result<Vec<BundleInput>, CliError> {
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        // 字符串条目：只给路径。
+        let (rel, asset_id, loop_override, vol_override) = if let Some(s) = item.as_str() {
+            (s.to_string(), None, None, None)
+        } else if let Some(obj) = item.as_object() {
+            let pick = |keys: &[&str]| -> Option<String> {
+                for k in keys {
+                    if let Some(v) = obj.get(*k).and_then(|x| x.as_str()) {
+                        if !v.trim().is_empty() {
+                            return Some(v.to_string());
+                        }
+                    }
+                }
+                None
+            };
+            let rel = pick(&["path", "file", "src", "source", "rel"]).ok_or_else(|| {
+                CliError(format!("files[{i}] 缺少 path/file/src 字段"))
+            })?;
+            let asset_id = pick(&["asset_id", "id"]);
+            let loop_override = obj
+                .get("looping")
+                .or_else(|| obj.get("loop"))
+                .and_then(|x| x.as_bool());
+            let vol_override = obj
+                .get("volume")
+                .or_else(|| obj.get("vol"))
+                .and_then(|x| x.as_f64())
+                .map(|f| f as f32);
+            (rel, asset_id, loop_override, vol_override)
+        } else {
+            return Err(CliError(format!("files[{i}] 必须是字符串或对象")));
+        };
+
+        let abs = if Path::new(&rel).is_absolute() {
+            PathBuf::from(&rel)
+        } else {
+            project_root.join(&rel)
+        };
+        let bytes = std::fs::read(&abs)
+            .map_err(|e| CliError(format!("读取音频 {} 失败: {e}", abs.display())))?;
+
+        // 清单未显式给 looping/volume 时，回退 asset.json 的导入设置。
+        let (def_loop, def_vol) = audio_asset_defaults(&abs);
+        let looping = loop_override.or(def_loop).unwrap_or(false);
+        let volume = vol_override.or(def_vol).unwrap_or(1.0);
+
+        let mut input = BundleInput::new(rel.replace('\\', "/"), bytes);
+        input.asset_id = asset_id;
+        input.looping = looping;
+        input.volume = volume;
+        out.push(input);
+    }
+    Ok(out)
+}
+
+fn cmd_bundle_audio(args: &[String]) -> Result<(), CliError> {
+    let kv = parse_kv(args)?;
+    let project = kv
+        .get("project")
+        .ok_or_else(|| CliError("bundle-audio 需要 --project <项目根>".into()))?;
+    let files_json = kv
+        .get("files")
+        .ok_or_else(|| CliError("bundle-audio 需要 --files <list.json>".into()))?;
+    let out_arg = kv
+        .get("out")
+        .ok_or_else(|| CliError("bundle-audio 需要 --out <dir>\\assets".into()))?;
+
+    let project_root = PathBuf::from(project);
+    if !project_root.is_dir() {
+        return Err(CliError(format!(
+            "--project 不是目录: {}",
+            project_root.display()
+        )));
+    }
+
+    let list_text = std::fs::read_to_string(files_json)
+        .map_err(|e| CliError(format!("读 files 清单 {files_json} 失败: {e}")))?;
+    let list: serde_json::Value = serde_json::from_str(&list_text)
+        .map_err(|e| CliError(format!("files 清单 JSON 解析失败: {e}")))?;
+
+    // 兼容顶层数组，或 {files|clips|audio:[...]}。
+    let arr: Vec<serde_json::Value> = if let Some(a) = list.as_array() {
+        a.clone()
+    } else {
+        let mut found = None;
+        for key in ["files", "clips", "audio"] {
+            if let Some(a) = list.get(key).and_then(|v| v.as_array()) {
+                found = Some(a.clone());
+                break;
+            }
+        }
+        found.ok_or_else(|| {
+            CliError("files 清单必须是数组，或含 files/clips/audio 数组字段".into())
+        })?
+    };
+
+    let inputs = build_bundle_inputs(&project_root, &arr)?;
+    if inputs.is_empty() {
+        return Err(CliError("files 清单为空，拒绝生成空 assets 包".into()));
+    }
+
+    println!(
+        "== bundle-audio ==\nproject: {}\nclips: {}\noutput: {}",
+        project_root.display(),
+        inputs.len(),
+        out_arg
+    );
+    for (i, f) in inputs.iter().enumerate() {
+        println!(
+            "  [{i}] {} id={} loop={} vol={:.2} {}B",
+            f.project_rel,
+            f.asset_id.as_deref().unwrap_or("-"),
+            f.looping,
+            f.volume,
+            f.source.len()
+        );
+    }
+
+    let bytes = audio_bundle::encode_bundle(&inputs)
+        .map_err(|e| CliError(format!("编码 BECFAST1 失败: {e}")))?;
+
+    let out_path = resolve_bundle_out(out_arg);
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            CliError(format!("创建输出目录 {} 失败: {e}", parent.display()))
+        })?;
+    }
+    std::fs::write(&out_path, &bytes)
+        .map_err(|e| CliError(format!("写 {} 失败: {e}", out_path.display())))?;
+
+    // 验收要求的固定末行（organizer/打包脚本按此解析）。
+    println!(
+        "[audio] bundle=assets clips={} bytes={}",
+        inputs.len(),
+        bytes.len()
+    );
+    Ok(())
+}
+
+fn cmd_inspect_audio(args: &[String]) -> Result<(), CliError> {
+    let path = args
+        .first()
+        .ok_or_else(|| CliError("inspect-audio 需要 <assets 文件>".into()))?;
+    let bytes = std::fs::read(path)
+        .map_err(|e| CliError(format!("读 {path} 失败: {e}")))?;
+    let bundle = AudioBundle::open(bytes)
+        .map_err(|e| CliError(format!("{path}: {e}")))?;
+
+    println!(
+        "[audio] bundle={path} clips={} bytes={}",
+        bundle.clips().len(),
+        std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+    );
+    for (i, m) in bundle.clips().iter().enumerate() {
+        println!(
+            "  [{i}] key={} id={} codec={} ch={} sr={} bits={} frames={} dur={}ms loop={} vol={:.3} pcm={}B crc={:08x}",
+            m.path_key,
+            if m.asset_id.is_empty() { "-" } else { &m.asset_id },
+            m.codec_name,
+            m.channels,
+            m.sample_rate,
+            m.bits,
+            m.frames,
+            m.duration_ms,
+            m.looping,
+            m.volume,
+            m.pcm_bytes,
+            m.crc32
+        );
+    }
+    Ok(())
 }
 
 fn cmd_bake_dir(args: &[String]) -> Result<(), CliError> {

@@ -25,6 +25,7 @@ use crate::vm::{Host, Value};
 // Py_single_input=256 / Py_file_input=257 / Py_eval_input=258。
 // 传非法值（如 2/3）会让解析器内部空指针解引用，进程级 0xc0000005。
 const PY_FILE_INPUT: c_int = 257;
+const PY_EVAL_INPUT: c_int = 258;
 /// 事件调用默认超时 5s（任务口径）；可用环境变量 `BECF_PY_TIMEOUT_MS` 覆盖，
 /// 测试用 [`set_event_timeout_ms`] 临时调小。
 static EVENT_TIMEOUT_MS: AtomicU64 = AtomicU64::new(5000);
@@ -57,19 +58,24 @@ static PRINT_METHOD: PyMethodDef = PyMethodDef {
     ml_doc: b"forward to Rust print/log host\0".as_ptr() as *const c_char,
 };
 
-/// 已编译的 Python 脚本。
+/// 已编译的 Python 脚本（pyflow 持久 globals）。
+///
+/// 运行时**只**走同目录 `pyflow.dll` 的六个 C ABI：`pyflow_run_source` 在
+/// pyflow 内部的持久 `__main__` globals 中执行源码，后续 `on_*` 调用继续用
+/// 同一份 globals。不会再加载 `python311.dll`，也不依赖
+/// `runtime/python` / `third_party/python`。
 pub struct PyScript {
-    globals: *mut PyObject,
     events: HashSet<String>,
     file_name: String,
+    /// `on_start` 由场景加载期调用，此时 .level 玩法宿主尚未接管；
+    /// 延迟到首个 `update`（宿主已就绪）再执行，避免 `becf.call` 早于宿主绑定。
+    start_pending: bool,
 }
 
 impl Drop for PyScript {
     fn drop(&mut self) {
-        if let Ok(api) = super::ffi::ensure() {
-            let _g = GilGuard::ensure(api);
-            unsafe { (api.Py_DecRef)(self.globals) };
-        }
+        // pyflow 的 globals 属于 DLL 生命周期；单个脚本析构不释放它，
+        // 避免多个脚本共享解释器时被提前清空。
     }
 }
 
@@ -81,94 +87,35 @@ impl PyScript {
 
     /// 同 [`Self::compile`]，但指定 traceback 中显示的文件名（如 `.pybe` 路径）。
     pub fn compile_named(source: &str, file_name: &str) -> Result<Self, BackendError> {
-        let api = super::ffi::ensure().map_err(BackendError::Unsupported)?;
-        let _g = GilGuard::ensure(api);
-        bridge::clear_dim3();
-
-        let code = compile_code(api, source, file_name, PY_FILE_INPUT)
-            .map_err(|info| compile_error(&info))?;
-
-        let globals = new_globals(api)?;
-        let eval_result = unsafe { (api.PyEval_EvalCode)(code, globals, globals) };
-        unsafe { (api.Py_DecRef)(code) };
-        if eval_result.is_null() {
-            unsafe { (api.Py_DecRef)(globals) };
-            let info = fetch(api).unwrap_or_else(|| PyErrInfo {
-                filename: file_name.to_string(),
+        let ms = event_timeout_ms() as u32;
+        super::run_source(source, file_name, PY_FILE_INPUT, ms).map_err(|e| {
+            BackendError::Compile {
+                backend: "python".into(),
                 line: 0,
-                message: "顶层执行失败（无错误详情）".into(),
-                kind: String::new(),
-            });
-            return Err(runtime_error(&info));
-        }
-        unsafe { (api.Py_DecRef)(eval_result) };
+                col: 0,
+                msg: format!("{file_name}: {e}"),
+            }
+        })?;
 
-        let events = scan_events(api, globals);
-        install_print(api, globals);
+        let events = discover_events(file_name, ms)?;
+        eprintln!("[py] script={file_name} events={events:?}");
+        let start_pending = events.contains("start");
+        Ok(PyScript { events, file_name: file_name.to_string(), start_pending })
+    }
 
-        Ok(PyScript {
-            globals,
-            events,
-            file_name: file_name.to_string(),
+    pub fn compile_marshaled(body: &[u8], file: &str) -> Result<Self, BackendError> {
+        Err(BackendError::Compile {
+            backend: "python".into(),
+            line: 0,
+            col: 0,
+            msg: format!(
+                "{file}: marshal body 必须经 compile_pybe 走 pyflow 容器路径（body {} 字节）",
+                body.len()
+            ),
         })
     }
 
-    /// 从 CPython marshal code object 加载（`.pybe` 真字节码路径）。
-    pub fn compile_marshaled(body: &[u8], file: &str) -> Result<Self, BackendError> {
-        let api = super::ffi::ensure().map_err(BackendError::Unsupported)?;
-        let _g = GilGuard::ensure(api);
-        bridge::clear_dim3();
-        if body.is_empty() {
-            return Err(BackendError::Compile {
-                backend: "python".into(),
-                line: 0,
-                col: 0,
-                msg: format!("{file}: PYBE body 为空"),
-            });
-        }
-        let code = unsafe {
-            (api.PyMarshal_ReadObjectFromString)(
-                body.as_ptr() as *const c_char,
-                body.len() as isize,
-            )
-        };
-        if code.is_null() {
-            let info = fetch(api).unwrap_or_else(|| PyErrInfo {
-                filename: file.to_string(),
-                line: 0,
-                message: "marshal code object 解析失败（无错误详情）".into(),
-                kind: String::new(),
-            });
-            return Err(BackendError::Compile {
-                backend: "python".into(),
-                line: info.line,
-                col: 0,
-                msg: format!("{}:{}: {}", info.filename, info.line, info.message),
-            });
-        }
-        let globals = new_globals(api)?;
-        let eval_result = unsafe { (api.PyEval_EvalCode)(code, globals, globals) };
-        unsafe { (api.Py_DecRef)(code) };
-        if eval_result.is_null() {
-            unsafe { (api.Py_DecRef)(globals) };
-            let info = fetch(api).unwrap_or_else(|| PyErrInfo {
-                filename: file.to_string(),
-                line: 0,
-                message: "顶层执行失败（无错误详情）".into(),
-                kind: String::new(),
-            });
-            return Err(BackendError::Runtime(format!(
-                "{}:{}: {}",
-                info.filename, info.line, info.message
-            )));
-        }
-        unsafe { (api.Py_DecRef)(eval_result) };
-        let events = scan_events(api, globals);
-        install_print(api, globals);
-        Ok(PyScript { globals, events, file_name: file.to_string() })
-    }
-
-    /// 从 `.pybe` 容器 body 加载：源码载荷走 compile；marshal/PyCode 走 compile_marshaled。
+    /// 从 `.pybe` 容器 body 加载：源码载荷走 compile；marshal/PyCode 明确拒绝。
     pub fn compile_body(body: &[u8], file: &str) -> Result<Self, BackendError> {
         if let Ok(src) = std::str::from_utf8(body) {
             Self::compile_named(src, file)
@@ -200,11 +147,47 @@ impl PyScript {
                 col: 0,
                 msg: e.to_string(),
             })?;
+            let script = Self::compile_body(&chunk.body, file)?;
+            return Ok(Box::new(script));
         }
 
-        let script = Self::compile_body(&chunk.body, file)?;
-        Ok(Box::new(script))
+        // 真 CPython marshal：整容器交给 pyflow 解析并执行，函数留在其持久
+        // MAIN_GLOBALS；随后在同一个 globals 里发现 on_* 事件。
+        let ms = event_timeout_ms() as u32;
+        super::run_pybe_once(bytes, ms).map_err(|e| BackendError::Compile {
+            backend: "python".into(),
+            line: 0,
+            col: 0,
+            msg: format!("{file}: pyflow marshal 执行失败：{e}"),
+        })?;
+        let events = discover_events(file, ms)?;
+        eprintln!("[py] script={file} events={events:?} artifact=marshal");
+        let start_pending = events.contains("start");
+        Ok(Box::new(PyScript { events, file_name: file.to_string(), start_pending }))
     }
+}
+
+/// 在 pyflow 的持久 globals 里发现 `on_*` 可调用函数（返回去掉 `on_` 的事件名）。
+fn discover_events(file: &str, timeout_ms: u32) -> Result<HashSet<String>, BackendError> {
+    let expr = "[n for n in globals() if n.startswith('on_') and callable(globals()[n])]";
+    let text = super::run_source(expr, "<pyflow-events>", PY_EVAL_INPUT, timeout_ms)
+        .map_err(BackendError::Unsupported)?;
+    let json = becf_json::parse(&text).map_err(|e| BackendError::Runtime(format!(
+        "{file}: on_* 事件清单解析失败：{e}"
+    )))?;
+    let mut events = HashSet::new();
+    if let becf_json::Json::Arr(items) = json {
+        for item in items {
+            if let becf_json::Json::Str(s) = item {
+                if let Some(ev) = s.strip_prefix("on_") {
+                    if !ev.is_empty() {
+                        events.insert(ev.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(events)
 }
 
 impl CompiledScript for PyScript {
@@ -218,87 +201,147 @@ impl CompiledScript for PyScript {
         args: &[Value],
         host: &mut dyn Host,
     ) -> Result<Option<Value>, BackendError> {
-        let api = super::ffi::ensure().map_err(BackendError::Unsupported)?;
-        let _g = GilGuard::ensure(api);
-        bridge::clear_dim3();
-
+        if name == "start" {
+            // 2026-12-15 修复：start 由 scene_runtime.play() 在已创建并绑定
+            // EntityHost 后派发（scene_runtime.rs:3228-3258），必须立即执行，
+            // 与 BECF/Lua 后端一致。旧实现无条件把 on_start 延迟到首个 update，
+            // 但只声明 on_start、没有 on_update 的脚本会因 uses_update=false
+            // 被 update 派发跳过（scene_runtime.rs:3169-3176），导致 on_start
+            // 永不执行、report.started 却已 +1（embedded_python 真机单测因此红）。
+            // start_pending 仍保留：仅当外部未经 start 事件、直接派发 update 时兜底补跑。
+            self.start_pending = false;
+            let r = self.invoke("on_start", &[], host);
+            if let Err(e) = &r {
+                eprintln!("[py] event start 失败: {e}");
+            }
+            return r;
+        }
+        if self.start_pending {
+            self.start_pending = false;
+            if let Err(e) = self.invoke("on_start", &[], host) {
+                eprintln!("[py] event start 失败: {e}");
+                return Err(e);
+            }
+        }
         let fname = format!("on_{name}");
-        let c_fname = CString::new(fname.clone()).unwrap();
-        let func = unsafe { (api.PyDict_GetItemString)(self.globals, c_fname.as_ptr()) };
-        if func.is_null() || unsafe { (api.PyCallable_Check)(func) } == 0 {
+        let r = self.invoke(&fname, args, host);
+        if let Err(e) = &r {
+            eprintln!("[py] event {name} 失败: {e}");
+        }
+        r
+    }
+}
+
+impl PyScript {
+    fn invoke(
+        &mut self,
+        fname: &str,
+        args: &[Value],
+        host: &mut dyn Host,
+    ) -> Result<Option<Value>, BackendError> {
+        let name = fname.strip_prefix("on_").unwrap_or(fname);
+        if !self.events.contains(name) {
             return Err(BackendError::Runtime(format!(
                 "Python 事件 {name} 不存在或不是函数"
             )));
         }
-        // GetItemString 返回借用引用；调用期间若脚本自身改动 globals，
-        // 显式 incref 防止函数对象被提前释放。
-        unsafe { (api.Py_IncRef)(func) };
+        let args_src = args
+            .iter()
+            .map(value_to_py_literal)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(BackendError::Runtime)?
+            .join(", ");
+        let call_src = format!("{fname}({args_src})");
 
-        let tuple = unsafe { (api.PyTuple_New)(args.len() as isize) };
-        if tuple.is_null() {
-            unsafe { (api.Py_DecRef)(func) };
-            return Err(BackendError::Runtime("参数元组分配失败（PyTuple_New 返回空）".into()));
-        }
-        for (i, v) in args.iter().enumerate() {
-            let py_v = match value_to_py(api, v) {
-                Ok(p) => p,
-                Err(e) => {
-                    // 已装入前 i 个槽位（PyTuple_SetItem 窃取引用），随 tuple 一起释放。
-                    unsafe { (api.Py_DecRef)(tuple) };
-                    unsafe { (api.Py_DecRef)(func) };
-                    return Err(BackendError::Runtime(format!(
-                        "事件 {name} 第 {i} 个参数跨语言转换失败：{e}"
-                    )));
-                }
-            };
-            // PyTuple_SetItem 窃取 py_v 引用，此处不再 DecRef。
-            unsafe { (api.PyTuple_SetItem)(tuple, i as isize, py_v) };
-        }
-
+        // pyflow 的 host_call 回调读 thread-local 当前 Host；
+        // 调用期间绑定，结束后清空，避免串到下一次脚本。
         let erased: *mut (dyn Host + 'static) = unsafe {
             std::mem::transmute::<*mut dyn Host, *mut (dyn Host + 'static)>(host as *mut dyn Host)
         };
         bridge::set_host(erased);
-
-        let ms = event_timeout_ms();
-        let (ret, timed_out) =
-            call_with_timeout(api, ms, || unsafe { (api.PyObject_CallObject)(func, tuple) });
-
+        let ms = event_timeout_ms() as u32;
+        // pyflow 的 host_call 走 pyhost 模块的 CURRENT_HOST；组件桥走 bridge 的
+        // CURRENT_HOST。两套都要绑定，否则 `becf.call` 报“宿主函数未绑定”。
+        let result = super::with_embed_host(host, || {
+            super::run_source(&call_src, &self.file_name, PY_EVAL_INPUT, ms)
+        });
         bridge::clear_host();
-        // 调用已结束：释放参数元组与函数的额外引用（ret 由下方按分支释放）。
-        unsafe { (api.Py_DecRef)(tuple) };
-        unsafe { (api.Py_DecRef)(func) };
 
-        if ret.is_null() {
-            if timed_out {
-                let _ = fetch(api); // 清掉 KeyboardInterrupt
-                return Err(BackendError::Runtime(format!(
-                    "timeout（Python 事件 {name} 超过 {ms}ms）"
-                )));
-            }
-            let info = fetch(api).unwrap_or_else(|| PyErrInfo {
-                filename: self.file_name.clone(),
-                line: 0,
-                message: "事件执行失败（无错误详情）".into(),
-                kind: String::new(),
-            });
-            if let Some(fn_name) = bridge::take_dim3_name() {
-                return Err(BackendError::Dim3Call {
+        let text = result.map_err(|e| {
+            if let Some(fn_name) = e.strip_prefix("BECF_DIM3_CALL\t") {
+                return BackendError::Dim3Call {
                     language: "Python".into(),
-                    line: info.line,
-                    fn_name,
-                });
+                    line: 0,
+                    fn_name: fn_name.lines().next().unwrap_or("").to_string(),
+                };
             }
-            return Err(runtime_error(&info));
-        }
+            BackendError::Runtime(format!("{}: {e}", self.file_name))
+        })?;
 
-        bridge::clear_dim3();
-        // 无论转换成功与否都先释放返回值，避免错误路径泄漏。
-        let converted = py_to_value(api, ret);
-        unsafe { (api.Py_DecRef)(ret) };
-        let value = converted.map_err(BackendError::Runtime)?;
+        let json = becf_json::parse(&text)
+            .map_err(|e| BackendError::Runtime(format!("{}: 返回值解析失败：{e}", self.file_name)))?;
+        let value = super::json_to_value(&json).map_err(BackendError::Runtime)?;
         Ok(Some(value))
     }
+}
+
+/// 把 BECF `Value` 转成 Python 表达式字面量（只用于事件参数）。
+fn value_to_py_literal(v: &Value) -> Result<String, String> {
+    Ok(match v {
+        Value::Nil => "None".to_string(),
+        Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+        Value::Num(n) => {
+            if n.is_nan() {
+                "float('nan')".to_string()
+            } else if *n == f64::INFINITY {
+                "float('inf')".to_string()
+            } else if *n == f64::NEG_INFINITY {
+                "float('-inf')".to_string()
+            } else {
+                format!("{n:?}")
+            }
+        }
+        Value::Str(s) => python_string_literal(s),
+        Value::Arr(items) => {
+            let inner = items
+                .borrow()
+                .iter()
+                .map(value_to_py_literal)
+                .collect::<Result<Vec<_>, _>>()?
+                .join(", ");
+            format!("[{inner}]")
+        }
+        Value::Map(map) => {
+            let inner = map
+                .borrow()
+                .iter()
+                .map(|(k, v)| Ok(format!("{}: {}", python_string_literal(k), value_to_py_literal(v)?)))
+                .collect::<Result<Vec<String>, String>>()?
+                .join(", ");
+            format!("{{{inner}}}")
+        }
+        Value::Func(_) | Value::HostFn(_) | Value::Builtin(_) => {
+            return Err("函数/宿主函数不能作为 Python 事件参数".to_string())
+        }
+    })
+}
+
+fn python_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// 编译源码为 code 对象（新引用）；失败返回提取后的 Python 错误。
@@ -362,6 +405,14 @@ pub(crate) fn new_globals(api: &PyApi) -> Result<*mut PyObject, BackendError> {
         }
     }
     Ok(globals)
+}
+
+/// 注册组件/音频 C 桥并执行 prelude（Entity/Physics/AudioListener）。
+/// 失败时调用方负责释放 globals/code；这里只负责把错误转成 BackendError。
+fn inject_component_layer(api: &PyApi, globals: *mut PyObject) -> Result<(), BackendError> {
+    super::component_bridge::inject(api, globals).map_err(|e| {
+        BackendError::Runtime(format!("Python 组件前置层注入失败: {e}"))
+    })
 }
 
 fn scan_events(api: &PyApi, globals: *mut PyObject) -> HashSet<String> {

@@ -275,6 +275,33 @@ impl Mat4 {
         Mat4 { m: r }
     }
 
+    /// 正交投影（2D 相机）。`half_w/half_h` 为可见半宽/半高（世界单位），
+    /// `near/far` 为沿视线方向的深度范围（相机朝 -Z；允许负 near）。
+    ///
+    /// 与 [`Self::perspective`] 同口径：近裁面映射到 `-1`、远裁面映射到 `+1`，
+    /// `w=1`。引擎深度比较是“越大越近”（`GL_GREATER`，深度初值 0），因此位于
+    /// `z=0` 的平面会与初值相等而**测不过深度**；2D 精灵应沿视线方向轻微前移
+    /// （见 `becf_engine::sprite2d`），不要靠本函数去补偿。
+    pub fn orthographic(half_w: f32, half_h: f32, near: f32, far: f32) -> Self {
+        let hw = if half_w.abs() < 1e-6 { 1.0 } else { half_w };
+        let hh = if half_h.abs() < 1e-6 { 1.0 } else { half_h };
+        let (n, f) = if (far - near).abs() < 1e-6 {
+            (near, near + 1.0)
+        } else {
+            (near, far)
+        };
+        let mut r = [[0.0f32; 4]; 4];
+        r[0][0] = 1.0 / hw;
+        r[1][1] = 1.0 / hh;
+        // 与 [`Self::perspective`] 严格同口径：近裁面 → -1，远裁面 → +1（相机朝 -Z）。
+        // 反号写成 `-2/(f-n)` / `-(f+n)/(f-n)`：若写成 `+`，近裁面会变 +1，
+        // 与透视相机/深度初值口径相反，2D 场景会被深度测试整块剔掉。
+        r[2][2] = -2.0 / (f - n);
+        r[3][2] = -(f + n) / (f - n);
+        r[3][3] = 1.0;
+        Mat4 { m: r }
+    }
+
     pub fn look_at(eye: Vec3, center: Vec3, up: Vec3) -> Self {
         let f = (center - eye).normalized();
         let s = f.cross(up).normalized();
@@ -406,4 +433,44 @@ pub fn approach(cur: f32, target: f32, delta: f32) -> f32 {
 /// 帧率无关的指数趋近。
 pub fn damp(cur: f32, target: f32, rate: f32, dt: f32) -> f32 {
     target + (cur - target) * (-rate * dt).exp()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 正交与透视必须同口径：相机朝 -Z 时，`z = -near` 映射到 -1、`z = -far` 映射到 +1。
+    ///
+    /// 两者反号会让 2D 场景（正交相机）的深度与引擎「越大越近 + 深度初值 0」相反，
+    /// 整块被深度测试剔掉——精灵四边形全部提交却一个像素都不落。
+    #[test]
+    fn orthographic_matches_perspective_depth_convention() {
+        let (near, far) = (0.1f32, 100.0f32);
+        let o = Mat4::orthographic(5.0, 5.0, near, far);
+        let p = Mat4::perspective(60f32.to_radians(), 16.0 / 9.0, near, far);
+
+        let at_near = o.transform_point(Vec3::new(0.0, 0.0, -near));
+        let at_far = o.transform_point(Vec3::new(0.0, 0.0, -far));
+        assert!((at_near.z + 1.0).abs() < 1e-3, "正交近裁面应到 -1，实得 {}", at_near.z);
+        assert!((at_far.z - 1.0).abs() < 1e-3, "正交远裁面应到 +1，实得 {}", at_far.z);
+
+        let pn = p.transform_point(Vec3::new(0.0, 0.0, -near));
+        let pf = p.transform_point(Vec3::new(0.0, 0.0, -far));
+        assert!(pn.z < 0.0, "透视近裁面应在负半区，实得 {}", pn.z);
+        assert!(pf.z > 0.0, "透视远裁面应在正半区，实得 {}", pf.z);
+
+        // 单调：越远越大（与「越大越近」相反，正是引擎的反向深度口径）。
+        let mid = o.transform_point(Vec3::new(0.0, 0.0, -10.0));
+        assert!(mid.z > at_near.z && mid.z < at_far.z);
+    }
+
+    /// 正交投影不随视口宽高比缩放深度，半宽半高只影响 x/y。
+    #[test]
+    fn orthographic_maps_half_extent_to_unit_square() {
+        let m = Mat4::orthographic(4.0, 2.0, 0.1, 100.0);
+        let right = m.transform_point(Vec3::new(4.0, 0.0, -1.0));
+        let top = m.transform_point(Vec3::new(0.0, 2.0, -1.0));
+        assert!((right.x - 1.0).abs() < 1e-4);
+        assert!((top.y - 1.0).abs() < 1e-4);
+    }
 }

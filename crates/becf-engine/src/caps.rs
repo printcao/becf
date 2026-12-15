@@ -423,11 +423,12 @@ impl CapabilityRegistry {
                 CapabilityCategory::Shadow,
                 ApplyMode::NeedsReload,
                 true,
-                "当前为软光栅地面投影：大件家具沿主光方向投影到 y=0 的多层软边贴片，投影描述首帧一次性缓存（实测 32 层、约 0.15ms/帧），按相机深度远→近排序并由深度测试遮挡。game.rs 读取 render.shadow（off=关，low/mid/high=开）与旧 render.shadows；面板写入后重进场景/重启生效（NeedsReload）。注意：这不是 CSM/实时方向阴影，高精度阴影仍待 GPU 场景管线。",
+                "3D Game/Play 视图走 GPU 场景通道的方向光阴影贴图（scene_gl::render_shadow_maps，每帧一次；low=1024 / mid=2048 / high=4096，PCF 软边），太阳方向取场景里第一盏 cast_shadow 的方向光，实体 Mesh/Light 的 cast_shadow 决定是否投射。Scene 视图仍是 CPU 顶点着色（无阴影）。关闭方式：本项选 off，或环境变量 BECF_SHADOW_QUALITY=off。",
                 &[
-                    "becf-engine::dynworld::make_ground_shadow",
-                    "becf-engine::dynworld::draw_soft_ground_shadow",
-                    "becf-engine::dynworld::shadow_cache",
+                    "becf-gpu::scene_gl::set_shadow_quality",
+                    "becf-gpu::scene_gl::render_shadow_maps",
+                    "becf-engine::scene_gpu::GpuSceneRenderer",
+                    "becf-engine::editor_render::EditorSceneRenderer::try_gpu_scene",
                     "becf-engine::config::EngineConfig::shadow_enabled",
                 ],
                 vec![ParamSchema::new(

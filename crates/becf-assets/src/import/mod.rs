@@ -1,17 +1,24 @@
-//! 模型 / 纹理导入：GLB、OBJ(+MTL)、FBX(二进制/ASCII)、PNG。
+//! 模型 / 纹理导入：GLB、OBJ(+MTL)、FBX(二进制/ASCII)、PNG/JPEG/BMP/TGA。
 //!
 //! 统一输出 [`CpuMesh`]（pos3 + normal3 + uv2 + u32 索引 + 可选骨骼权重）。
 //! 不支持的特性返回 [`AssetError::Unsupported`]，不 panic。
 
+pub mod archive;
 pub mod asset;
+pub mod bmp_tex;
 pub mod fbx;
 pub mod glb;
 pub mod jpeg_tex;
 pub mod obj;
 pub mod png_tex;
+pub mod tga_tex;
+pub mod unity_mat;
 
 pub use asset::{
     AnimationInfo, AssetStats, EmbeddedImage, GlbImport, MeshBinding, PbrMaterial, SkinInfo,
+};
+pub use fbx::{
+    load_fbx, load_fbx_rig_anim, FbxMaterialInfo, FbxRigAnim, FbxSkinSummary,
 };
 pub use glb::{
     load_glb, load_glb_full, parse_glb_clips_mapped, parse_glb_rig,
@@ -88,6 +95,9 @@ impl Texture {
 
 /// 按扩展名分发模型解析。`path` 仅用于判断扩展名与错误信息。
 pub fn load_model_file(path: &str, bytes: &[u8]) -> Result<Vec<CpuMesh>> {
+    // 先做真实容器/格式校验：扩展名谎报（如 .zip 实为 7z、.obj 实为 FBX）
+    // 必须在这里明确报错，不能静默按错误格式解析。
+    archive::verify_extension(path, bytes)?;
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".glb") {
         glb::load_glb(bytes)
@@ -108,18 +118,105 @@ pub fn load_model_file(path: &str, bytes: &[u8]) -> Result<Vec<CpuMesh>> {
     }
 }
 
-/// 按扩展名解码纹理（PNG 直接解；WebP 等返回 Unsupported，由烘焙层回退占位色）。
+/// 按扩展名解码纹理（PNG / JPEG / BMP / TGA 直接解；WebP 等返回 Unsupported，
+/// 由烘焙层回退占位色）。
+///
+/// 判定顺序：**先看魔数、再看扩展名**。理由是美术工具经常把 JPEG 存成 `.bmp`、
+/// 把带 alpha 的 PNG 存成 `.tga`；只看扩展名会解出「格式不支持」或错色。
+/// TGA 没有可靠魔数（文件尾 `TRUEVISION-XFILE` 是可选的），所以 TGA 只能靠扩展名。
 pub fn load_texture_file(path: &str, bytes: &[u8]) -> Result<Texture> {
     let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".png") || png_tex::is_png(bytes) {
-        png_tex::decode_png(bytes, path)
-    } else if lower.ends_with(".webp") {
-        Err(AssetError::Unsupported(
+    // 1) 魔数优先（只看字节，不看扩展名）：PNG / JPEG / BMP 都能自证身份。
+    if png_tex::is_png(bytes) {
+        return png_tex::decode_png(bytes, path);
+    }
+    if jpeg_tex::is_jpeg(bytes) {
+        return jpeg_tex::decode_jpeg(bytes, path);
+    }
+    if bmp_tex::is_bmp(bytes) {
+        return bmp_tex::decode_bmp(bytes, path);
+    }
+    // 2) 无魔数或魔数不识别：按扩展名兜底（TGA 只能走这条路）。
+    if lower.ends_with(".png") {
+        return png_tex::decode_png(bytes, path);
+    }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        return jpeg_tex::decode_jpeg(bytes, path);
+    }
+    if lower.ends_with(".bmp") {
+        return bmp_tex::decode_bmp(bytes, path);
+    }
+    if lower.ends_with(".tga") {
+        return tga_tex::decode_tga(bytes, path);
+    }
+    if lower.ends_with(".webp") {
+        return Err(AssetError::Unsupported(
             "WebP 解码 v1 未接入（烘焙阶段将回退占位纹理）".into(),
-        ))
-    } else {
-        Err(AssetError::Unsupported(format!(
-            "不支持的纹理格式: {path}（v1 仅 PNG）"
-        )))
+        ));
+    }
+    Err(AssetError::Unsupported(format!(
+        "不支持的纹理格式: {path}（支持 PNG / JPG / JPEG / BMP / TGA）"
+    )))
+}
+
+#[cfg(test)]
+mod tex_dispatch_tests {
+    use super::*;
+
+    /// 36 字节的 1×1 24 位 BMP（左下角一个白点）。
+    fn tiny_bmp() -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"BM");
+        v.extend_from_slice(&58u32.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&54u32.to_le_bytes());
+        v.extend_from_slice(&40u32.to_le_bytes());
+        v.extend_from_slice(&1i32.to_le_bytes());
+        v.extend_from_slice(&1i32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&24u16.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&4u32.to_le_bytes());
+        v.extend_from_slice(&2835u32.to_le_bytes());
+        v.extend_from_slice(&2835u32.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&[255, 255, 255, 0]);
+        v
+    }
+
+    /// 18 字节头的 1×1 32 位 TGA（顶向下，红色）。
+    fn tiny_tga() -> Vec<u8> {
+        let mut v = vec![0u8; 18];
+        v[2] = 2;
+        v[12..14].copy_from_slice(&1u16.to_le_bytes());
+        v[14..16].copy_from_slice(&1u16.to_le_bytes());
+        v[16] = 32;
+        v[17] = 0x20;
+        v.extend_from_slice(&[0, 0, 255, 255]);
+        v
+    }
+
+    #[test]
+    fn bmp_decodes_by_magic_even_with_wrong_extension() {
+        // 美术把 BMP 存成 .png 是常见失误：魔数优先应当仍解出像素。
+        let t = load_texture_file("assets/hero.png", &tiny_bmp()).expect("应按 BMP 解出");
+        assert_eq!((t.width, t.height), (1, 1));
+        assert_eq!(&t.rgba[0..4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn tga_decodes_by_extension() {
+        let t = load_texture_file("assets/hero.TGA", &tiny_tga()).expect("应按 TGA 解出");
+        assert_eq!((t.width, t.height), (1, 1));
+        assert_eq!(&t.rgba[0..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn webp_and_unknown_are_explicitly_unsupported() {
+        let e = load_texture_file("a.webp", b"RIFFxxxxWEBP").unwrap_err().to_string();
+        assert!(e.contains("WebP"), "{e}");
+        let e = load_texture_file("a.gif", b"GIF89a").unwrap_err().to_string();
+        assert!(e.contains("支持 PNG / JPG / JPEG / BMP / TGA"), "{e}");
     }
 }

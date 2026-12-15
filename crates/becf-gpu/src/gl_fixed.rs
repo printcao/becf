@@ -20,6 +20,146 @@ use becf_core::raster_ext::{GpuRaster, RfStats};
 use becf_core::texture::{FilterMode, Texture, WrapMode};
 use becf_platform::window::{create_window, Window, WindowDesc};
 
+use crate::clip::ClipVtx;
+
+/// `0xRRGGBB` → 浮点通道（近平面裁剪要按 w 插值顶点色）。
+fn col_f(v: u32) -> [f32; 4] {
+    [
+        ((v >> 16) & 0xFF) as f32,
+        ((v >> 8) & 0xFF) as f32,
+        (v & 0xFF) as f32,
+        255.0,
+    ]
+}
+
+/// 裁剪空间 → 深度（越大越近，GL_GREATER）。
+///
+/// **修复**：旧实现透视分支直接用 `1/w` 当深度。`1/w` 在 `w<1` 时 >1，
+/// 超出 NDC 深度范围，GPU 会把「离相机 1 米内」的地面/武器整块裁掉——
+/// 玩家移动或低头时表现为地面突然变黑（露出清屏底色）。透视投影的
+/// NDC z 已经是非线性深度（近 -1、远 +1），这里统一映射成「近 1、远 0」。
+fn screen_depth(p: [f32; 4], ortho: bool) -> f32 {
+    let ndc = if p[3].abs() > 1e-6 { p[2] / p[3] } else { 0.0 };
+    let _ = ortho;
+    if ndc > 1.0 {
+        // 相机背后（正交/透视同口径）：压到最远，避免把后续几何判掉。
+        0.0
+    } else {
+        (0.5 - 0.5 * ndc).clamp(0.0, 1.0)
+    }
+}
+
+/// 浮点通道 → `0xRRGGBB`（裁剪交点可能落在两色之间，四舍五入回 8bit）。
+fn col_u(c: [f32; 4]) -> u32 {
+    let ch = |i: usize| c[i].clamp(0.0, 255.0).round() as u32;
+    (ch(0) << 16) | (ch(1) << 8) | ch(2)
+}
+
+// ---- Android 黑屏取证（run12）：FBO/视口/裁剪/深度/混合/剔除状态 + property 开关 ----
+#[cfg(target_os = "android")]
+#[link(name = "GLESv2")]
+extern "C" {
+    fn glGetIntegerv(pname: u32, params: *mut i32);
+    fn glCheckFramebufferStatus(target: u32) -> u32;
+    /// GLES 的清深度入口。桌面 `glClearDepth` 不在 GLESv2 导出，Android 侧
+    /// 只有一个空桩（`win32_android_stubs.c`），调用等于没清 → 深度缓冲保持
+    /// 默认 1.0，而本后端深度函数是 `GL_GREATER`，所有片元都会被判掉（黑屏）。
+    fn glClearDepthf(d: f32);
+}
+
+#[cfg(target_os = "android")]
+#[link(name = "c")]
+extern "C" {
+    fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
+}
+
+/// 读一个 Android system property（如 `debug.becf.force_draw`）。
+#[cfg(target_os = "android")]
+fn android_prop(name: &str) -> Option<String> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    let mut buf = [0u8; 92]; // PROP_VALUE_MAX
+    let n = unsafe {
+        __system_property_get(cname.as_ptr(), buf.as_mut_ptr() as *mut std::ffi::c_char)
+    };
+    if n <= 0 {
+        return None;
+    }
+    let s = std::str::from_utf8(&buf[..n as usize]).ok()?.trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// 打印当前 GL 帧缓冲/视口/裁剪/深度/混合/剔除状态。用于确认 draw 与 readback
+/// 落在同一个 FBO、clear 未被空 scissor 跳过、以及混合/深度是否丢弃片元。
+#[cfg(target_os = "android")]
+fn dbg_gl_state(tag: &str) {
+    unsafe {
+        let mut fb = 0i32;
+        glGetIntegerv(0x8CA6, &mut fb); // GL_FRAMEBUFFER_BINDING
+        let mut vp = [0i32; 4];
+        glGetIntegerv(0x0BA2, vp.as_mut_ptr()); // GL_VIEWPORT
+        let mut sc = [0i32; 4];
+        glGetIntegerv(0x0C10, sc.as_mut_ptr()); // GL_SCISSOR_BOX
+        let mut sc_en = 0i32;
+        glGetIntegerv(0x0C11, &mut sc_en); // GL_SCISSOR_TEST
+        let mut depth_en = 0i32;
+        glGetIntegerv(0x0B71, &mut depth_en); // GL_DEPTH_TEST
+        let mut dfunc = 0i32;
+        glGetIntegerv(0x0B74, &mut dfunc); // GL_DEPTH_FUNC
+        let mut blend_en = 0i32;
+        glGetIntegerv(0x0BE2, &mut blend_en); // GL_BLEND
+        let mut bs = 0i32;
+        glGetIntegerv(0x0BE1, &mut bs); // GL_BLEND_SRC
+        let mut bd = 0i32;
+        glGetIntegerv(0x0BE0, &mut bd); // GL_BLEND_DST
+        let mut cull_en = 0i32;
+        glGetIntegerv(0x0B44, &mut cull_en); // GL_CULL_FACE
+        let mut front = 0i32;
+        glGetIntegerv(0x0B46, &mut front); // GL_FRONT_FACE
+        let status = glCheckFramebufferStatus(0x8D40); // GL_FRAMEBUFFER
+        becf_platform::android_log::info(&format!(
+            "[gl-state] {tag} fb={fb} fbo_status=0x{status:04X} vp=({},{}) {}x{} \
+             scissor_en={sc_en} box=({},{}) {}x{} depth_en={depth_en} dfunc=0x{dfunc:X} \
+             blend_en={blend_en} src=0x{bs:X} dst=0x{bd:X} cull_en={cull_en} front=0x{front:X}",
+            vp[0], vp[1], vp[2], vp[3], sc[0], sc[1], sc[2], sc[3]
+        ));
+    }
+}
+
+/// 前 3 帧的第一个三角形：打印 CPU 投影后的屏幕坐标/深度与正交 NDC，
+/// 用于判断几何是否被投影到屏幕外（相机/矩阵口径错误）。
+#[cfg(target_os = "android")]
+fn dbg_first_tri(
+    tag: &str,
+    frame: u32,
+    tris: u64,
+    w: i32,
+    h: i32,
+    sa: [f32; 3],
+    sb: [f32; 3],
+    sc: [f32; 3],
+) {
+    if frame > 2 || tris != 0 {
+        return;
+    }
+    let (wf, hf) = (w.max(1) as f32, h.max(1) as f32);
+    let f = |p: [f32; 3]| {
+        format!(
+            "({:.1},{:.1},z{:.3})ndc({:.2},{:.2})",
+            p[0],
+            p[1],
+            p[2],
+            2.0 * p[0] / wf - 1.0,
+            1.0 - 2.0 * p[1] / hf
+        )
+    };
+    becf_platform::android_log::info(&format!(
+        "[first-tri] {tag} frame={frame} a={} b={} c={}",
+        f(sa),
+        f(sb),
+        f(sc)
+    ));
+}
+
 use crate::aa::{AaActual, AaMode};
 use crate::grass_gpu::{GrassBatch, GrassFrame, GrassRenderer};
 
@@ -49,6 +189,7 @@ const GL_RGBA: u32 = 0x1908;
 const GL_UNSIGNED_BYTE: u32 = 0x1401;
 const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+const GL_LINEAR_MIPMAP_LINEAR: i32 = 0x2703;
 const GL_TEXTURE_WRAP_S: u32 = 0x2802;
 const GL_TEXTURE_WRAP_T: u32 = 0x2803;
 const GL_NEAREST: i32 = 0x2600;
@@ -73,6 +214,15 @@ const GL_RENDERBUFFER: u32 = 0x8D41;
 const GL_DEPTH_COMPONENT24: u32 = 0x81A6;
 const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
 const GL_RGBA8: u32 = 0x8058;
+
+/// `glTexImage2D` 的 internalformat。GLES3 不再接受 ES2 遗留的数值 `4`
+/// （=GL_RGBA 的旧枚举值），否则 Adreno 报 GL_INVALID_ENUM(0x0500) 且纹理
+/// 上传失败（首 3 帧懒上传期累计 15 个错误、模型贴图全黑）。Android 用 sized
+/// RGBA8；桌面保留字面量 4（与 RGBA8 等价），PC 行为零变化。
+#[cfg(target_os = "android")]
+const TEX_INTERNAL_RGBA: i32 = GL_RGBA8 as i32;
+#[cfg(not(target_os = "android"))]
+const TEX_INTERNAL_RGBA: i32 = 4;
 
 /// 隐藏 GL 上下文/默认帧缓冲的最小容量（物理像素）。
 /// 应用在窗口创建前按 1920x1080 初始化，但 21:9（2560x1080）/原生（2560x1440）
@@ -148,6 +298,10 @@ pub struct GlFixedRaster {
     /// 当前正在录制的批次状态：None=没开批次，Some((tex, depth_write))。
     open: Option<(usize, bool)>,
     depth_write: bool,
+    /// 当前几何是否为正交投影（`clip.w` 恒为 1，见 `GpuRaster::set_ortho_projection`）。
+    /// 正交下深度不能再取 `1/w`（每个顶点都是 1，深度全等 → 天空之后的几何被整块剔掉），
+    /// 改用裁剪 z 映射成「近大远小」。
+    ortho: bool,
     /// 顶点数组批次（位置 3f / 颜色 4ub / UV 2f），一次 glDrawArrays 提交。
     vpos: Vec<f32>,
     vcol: Vec<u8>,
@@ -176,6 +330,8 @@ pub struct GlFixedRaster {
     prof_batch_calls: u64,
     /// 累计纹理上传次数（纹理按 id 缓存，正常应只在首帧增长）。
     prof_tex_uploads: u64,
+    /// 适配器信息（GL_VERSION / GL_RENDERER / GL_VENDOR），供运行日志记录。
+    info_line: String,
     /// 描边批是否处于“正面剔除已开、顶点累积中”状态（整段批量，避免每三角一次 draw）。
     outline_cull: bool,
     frames: u32,
@@ -220,6 +376,14 @@ pub struct GlFixedRaster {
     /// GAP-GRASS-2：GLSL 实例化草渲染器；None 时 `grass_error` 必须明确上报。
     grass: Option<GrassRenderer>,
     grass_error: Option<String>,
+    /// Android 路线 A：GLES3 shader 立即模式提交器（VAO/VBO + u_mvp）。
+    /// 仅 android 编译；PC 为 None 且不使用。
+    #[cfg(target_os = "android")]
+    android_imm: Option<crate::android_immediate::AndroidImmediate>,
+    /// Android：本帧逻辑尺寸→真实 EGL surface 的视口缩放（用于把 1280x720
+    /// 逻辑帧拉伸铺满 3048x1440 surface；PC 恒为 SSAA 倍数）。
+    vp_sx: f32,
+    vp_sy: f32,
 }
 
 /// FBO / blit 扩展函数指针（GL_EXT_framebuffer_object 或 ARB 版）。
@@ -270,6 +434,12 @@ impl GlFixedRaster {
         aa_mode: AaMode,
         render_scale: f32,
     ) -> Result<(Self, AaActual), String> {
+        // Android：EGL 上下文已由 app.rs 预初始化（android_egl 单例），容量按
+        // ANativeWindow 实际像素（竖屏 1080x2400）。Windows 仍用请求尺寸+4K 下限。
+        #[cfg(target_os = "android")]
+        let (width, height) = crate::android_egl::current()
+            .map(|e| (e.width, e.height))
+            .unwrap_or((width, height));
         // 上下文容量取请求尺寸与 4K 下限的较大者（隐藏窗，不影响屏幕显示）。
         let cap_w = width.max(MIN_CAP_W);
         let cap_h = height.max(MIN_CAP_H);
@@ -281,16 +451,42 @@ impl GlFixedRaster {
             resizable: false,
             vsync: false,
         };
-        let window = create_window(&desc).map_err(|e| format!("创建 GPU 窗口失败: {e}"))?;
-        let hwnd = match window.native() {
-            becf_platform::window::NativeWindowHandle::Win32 { hwnd, .. } => hwnd,
-            _ => return Err("GPU 后端仅支持 Win32 窗口".to_string()),
+        // Android 不建 Win32 隐藏窗/DC/WGL；只保留一个承载 ANativeWindow 的
+        // 占位 Window，hdc/hglrc 置空，真正的上下文是 android_egl 单例。
+        #[cfg(target_os = "android")]
+        let (window, hwnd, hdc, mut hglrc): (
+            Box<dyn Window>,
+            isize,
+            *mut c_void,
+            *mut c_void,
+        ) = {
+            let anw = crate::android_egl::current()
+                .map(|e| e.native_window())
+                .unwrap_or(std::ptr::null_mut());
+            if anw.is_null() {
+                return Err("Android EGL 单例未初始化（ANativeWindow 为空）".to_string());
+            }
+            let w = becf_platform::window::create_android_window(anw);
+            (w, 0, std::ptr::null_mut(), std::ptr::null_mut())
         };
-        let hdc = unsafe { becf_platform::win32::window_dc(hwnd) };
-        let mut hglrc: *mut c_void = std::ptr::null_mut();
-        if hdc.is_null() {
-            return Err("GetDC 失败".to_string());
-        }
+        #[cfg(not(target_os = "android"))]
+        let (window, hwnd, hdc, mut hglrc): (
+            Box<dyn Window>,
+            isize,
+            *mut c_void,
+            *mut c_void,
+        ) = {
+            let window = create_window(&desc).map_err(|e| format!("创建 GPU 窗口失败: {e}"))?;
+            let hwnd = match window.native() {
+                becf_platform::window::NativeWindowHandle::Win32 { hwnd, .. } => hwnd,
+                _ => return Err("GPU 后端仅支持 Win32 窗口".to_string()),
+            };
+            let hdc = unsafe { becf_platform::win32::window_dc(hwnd) };
+            if hdc.is_null() {
+                return Err("GetDC 失败".to_string());
+            }
+            (window, hwnd, hdc, std::ptr::null_mut())
+        };
 
         // 决定是否走 SSAA FBO：显式 ssaa2，或 MSAA 请求但 ARB 协商不到采样。
         let want_msaa = aa_mode.requested_samples();
@@ -298,10 +494,22 @@ impl GlFixedRaster {
         let mut depth_samples = 1u32;
         let mut note: Option<String> = None;
         let mut use_ssaa = aa_mode.is_ssaa();
+        // 运行日志（P1）：适配器信息在上下文建立后落一次，供 `[runlog] render` 记录。
+        let mut gl_info = String::new();
 
+        // Android：EGL config 已在 android_egl 协商（RGBA8+DEPTH24），没有 WGL
+        // ARB/MSAA 像素格式概念；本轮先关闭 MSAA/SSAA FBO，保证默认帧缓冲直显。
+        #[cfg(target_os = "android")]
+        {
+            let _ = want_msaa;
+            use_ssaa = false;
+            note = Some("Android EGL 直显：本轮不启用 WGL MSAA/SSAA FBO（默认 FB）".to_string());
+        }
         // 1) 先在真实 DC 上用普通 PFD 占位会导致无法再选 ARB 格式，因此先用
         //    临时 dummy 窗口/上下文装载 wglChoosePixelFormatARB。
+        #[cfg(not(target_os = "android"))]
         let mut chosen_fmt: Option<i32> = None;
+        #[cfg(not(target_os = "android"))]
         if want_msaa > 0 {
             match arb_choose_msaa_format(hdc, want_msaa) {
                 Some((fmt, samples)) => {
@@ -317,36 +525,55 @@ impl GlFixedRaster {
                 }
             }
         }
+        #[cfg(not(target_os = "android"))]
         if aa_mode.is_ssaa() {
             note = Some("显式 ssaa2：2× FBO 渲染 + GPU 线性下采样".to_string());
         }
 
         unsafe {
-            let mut pfd: PIXELFORMATDESCRIPTOR = std::mem::zeroed();
-            pfd.n_size = std::mem::size_of::<PIXELFORMATDESCRIPTOR>() as u16;
-            pfd.n_version = 1;
-            pfd.dw_flags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
-            pfd.i_pixel_type = PFD_TYPE_RGBA;
-            pfd.c_color_bits = 32;
-            pfd.c_alpha_bits = 8;
-            pfd.c_depth_bits = 24;
-            pfd.c_stencil_bits = 8;
-            pfd.i_layer_type = PFD_MAIN_PLANE;
-            let pf = chosen_fmt.unwrap_or_else(|| ChoosePixelFormat(hdc, &pfd));
-            if pf == 0 {
-                return Err("ChoosePixelFormat 失败（无可用 GL 像素格式）".to_string());
+            // Windows：PFD + wgl 建上下文。Android：上下文已由 android_egl 建立并
+            // current，跳过整段 WGL。
+            #[cfg(not(target_os = "android"))]
+            {
+                let mut pfd: PIXELFORMATDESCRIPTOR = std::mem::zeroed();
+                pfd.n_size = std::mem::size_of::<PIXELFORMATDESCRIPTOR>() as u16;
+                pfd.n_version = 1;
+                pfd.dw_flags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+                pfd.i_pixel_type = PFD_TYPE_RGBA;
+                pfd.c_color_bits = 32;
+                pfd.c_alpha_bits = 8;
+                pfd.c_depth_bits = 24;
+                pfd.c_stencil_bits = 8;
+                pfd.i_layer_type = PFD_MAIN_PLANE;
+                let pf = chosen_fmt.unwrap_or_else(|| ChoosePixelFormat(hdc, &pfd));
+                if pf == 0 {
+                    return Err("ChoosePixelFormat 失败（无可用 GL 像素格式）".to_string());
+                }
+                if SetPixelFormat(hdc, pf, &pfd) == 0 {
+                    return Err("SetPixelFormat 失败".to_string());
+                }
+                hglrc = wglCreateContext(hdc);
+                if hglrc.is_null() {
+                    return Err("wglCreateContext 失败".to_string());
+                }
+                if wglMakeCurrent(hdc, hglrc) == 0 {
+                    return Err("wglMakeCurrent 失败".to_string());
+                }
             }
-            if SetPixelFormat(hdc, pf, &pfd) == 0 {
-                return Err("SetPixelFormat 失败".to_string());
-            }
-            hglrc = wglCreateContext(hdc);
-            if hglrc.is_null() {
-                return Err("wglCreateContext 失败".to_string());
-            }
-            if wglMakeCurrent(hdc, hglrc) == 0 {
-                return Err("wglMakeCurrent 失败".to_string());
+            #[cfg(target_os = "android")]
+            {
+                // 确保当前线程持有 EGL 上下文（构造在主线程，通常已 current）。
+                if let Some(e) = crate::android_egl::current() {
+                    e.make_current();
+                }
             }
             let ver = gl_get_string(0x1F02); // GL_VERSION
+            gl_info = format!(
+                "GL_VERSION={} GL_RENDERER={} GL_VENDOR={}",
+                ver,
+                gl_get_string(0x1F01),
+                gl_get_string(0x1F00)
+            );
             log_line(&format!(
                 "[gpu] GL 上下文就绪 容量{}x{} (请求{}x{}) | aa={} samples={} ssaa={} | {}",
                 cap_w,
@@ -364,18 +591,34 @@ impl GlFixedRaster {
             glDepthFunc(GL_GREATER);
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            glEnable(GL_TEXTURE_2D);
-            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE as i32);
+            // GLES3 移除了固定纹理环境：glEnable(GL_TEXTURE_2D)/glTexEnvi 会置
+            // GL_INVALID_ENUM。纹理采样改由 android_immediate shader 的 u_use_tex
+            // 控制；桌面保留原固定管线状态。
+            #[cfg(not(target_os = "android"))]
+            {
+                glEnable(GL_TEXTURE_2D);
+                glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE as i32);
+            }
             glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
             if actual_samples > 0 {
                 glEnable(GL_MULTISAMPLE);
             }
         }
+        crate::gl_check!("init-fixed-state");
 
         // GAP-GRASS-2：草的 GLSL 实例化路径必须在当前 GL 上下文上装载。
         // 失败只记录具体缺失 API/着色器日志；游戏层每帧显式上报，禁止静默退回
         // CPU 预烘焙摆动。
+        // Android：GrassRenderer::load 内部对缺失 GL 函数/着色器用了 panic 路径，
+        // 本轮 EGL 直显先跳过该可选效果（None + 明确错误），不影响主光栅出帧；
+        // 后续把 load 的 panic 改成 Err 后再启用。
+        #[cfg(target_os = "android")]
+        let (grass, grass_error): (Option<GrassRenderer>, Option<String>) = (
+            None,
+            Some("Android EGL：GrassRenderer 未移植（load 会 panic），本轮跳过草效果".to_string()),
+        );
+        #[cfg(not(target_os = "android"))]
         let (grass, grass_error) = match GrassRenderer::load() {
             Ok(renderer) => (Some(renderer), None),
             Err(err) => {
@@ -455,6 +698,7 @@ impl GlFixedRaster {
                 read: vec![0u8; px * 4],
                 open: None,
                 depth_write: true,
+            ortho: false,
                 vpos: Vec::with_capacity(4096 * 3),
                 vcol: Vec::with_capacity(4096 * 4),
                 vuv: Vec::with_capacity(4096 * 2),
@@ -474,6 +718,7 @@ impl GlFixedRaster {
                 prof_end_outline: 0,
                 prof_batch_calls: 0,
                 prof_tex_uploads: 0,
+                info_line: gl_info,
                 outline_cull: false,
                 frames: 0,
                 frame_active: false,
@@ -500,6 +745,10 @@ impl GlFixedRaster {
                 clears_in_frame: 0,
                 grass,
                 grass_error,
+                #[cfg(target_os = "android")]
+                android_imm: None,
+                vp_sx: 1.0,
+                vp_sy: 1.0,
             },
             aa,
         ))
@@ -618,18 +867,29 @@ impl GlFixedRaster {
                 self.hud_tex = 0;
             }
             // FBO/渲染缓冲随上下文删除一并回收（未单独装载 delete 扩展）。
-            wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
-            if !self.hglrc.is_null() {
-                wglDeleteContext(self.hglrc);
+            // WGL/DC 回收仅 Windows；Android EGL 上下文由 android_egl 单例管理。
+            #[cfg(windows)]
+            {
+                wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
+                if !self.hglrc.is_null() {
+                    wglDeleteContext(self.hglrc);
+                    self.hglrc = std::ptr::null_mut();
+                }
+                if !self.hdc.is_null() {
+                    becf_platform::win32::release_window_dc(self.hwnd, self.hdc);
+                    self.hdc = std::ptr::null_mut();
+                }
+                // G6.1：可见窗 DC 是 GetDC 借来的，必须单独 ReleaseDC（与隐藏窗不同 HWND）。
+                if !self.visible_hdc.is_null() && self.visible_hwnd != 0 {
+                    becf_platform::win32::release_window_dc(self.visible_hwnd, self.visible_hdc);
+                    self.visible_hdc = std::ptr::null_mut();
+                    self.visible_hwnd = 0;
+                }
+            }
+            #[cfg(not(windows))]
+            {
                 self.hglrc = std::ptr::null_mut();
-            }
-            if !self.hdc.is_null() {
-                becf_platform::win32::release_window_dc(self.hwnd, self.hdc);
                 self.hdc = std::ptr::null_mut();
-            }
-            // G6.1：可见窗 DC 是 GetDC 借来的，必须单独 ReleaseDC（与隐藏窗不同 HWND）。
-            if !self.visible_hdc.is_null() && self.visible_hwnd != 0 {
-                becf_platform::win32::release_window_dc(self.visible_hwnd, self.visible_hdc);
                 self.visible_hdc = std::ptr::null_mut();
                 self.visible_hwnd = 0;
             }
@@ -640,6 +900,12 @@ impl GlFixedRaster {
     fn flush_batch(&mut self) {
         if self.vcount > 0 {
             let t0 = Instant::now();
+            // Android 路线 A：客户端数组/固定纹理环境在 GLES3 已移除，改走
+            // android_immediate 的 VAO/VBO shader 提交（几何仍是本函数累积的
+            // 关卡真实顶点）。PC 分支保持原固定管线，行为零变化。
+            #[cfg(target_os = "android")]
+            self.android_submit_triangles();
+            #[cfg(not(target_os = "android"))]
             unsafe {
                 glEnableClientState(GL_VERTEX_ARRAY);
                 glEnableClientState(GL_COLOR_ARRAY);
@@ -656,19 +922,22 @@ impl GlFixedRaster {
                     }
                 }
                 glDrawArrays(GL_TRIANGLES, 0, self.vcount);
-                self.drawn_v += self.vcount as u64;
-                self.prof_flush_calls += 1;
-                if self.vcount == 3 {
-                    self.prof_flush_v3 += 1;
-                }
                 glDisableClientState(GL_VERTEX_ARRAY);
                 glDisableClientState(GL_COLOR_ARRAY);
                 glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-                // 描边段的最后一批提交后，恢复默认（关闭正面剔除），避免污染后续主几何。
-                if self.outline_cull {
+            }
+            self.drawn_v += self.vcount as u64;
+            self.prof_flush_calls += 1;
+            if self.vcount == 3 {
+                self.prof_flush_v3 += 1;
+            }
+            // 描边段的最后一批提交后，恢复默认（关闭正面剔除），避免污染后续主几何。
+            // CULL_FACE 在 GLES3 仍合法，两平台都保留。
+            if self.outline_cull {
+                unsafe {
                     glDisable(GL_CULL_FACE);
-                    self.outline_cull = false;
                 }
+                self.outline_cull = false;
             }
             self.draw_ms += t0.elapsed().as_secs_f32() * 1000.0;
             self.vpos.clear();
@@ -676,6 +945,71 @@ impl GlFixedRaster {
             self.vuv.clear();
             self.vcount = 0;
         }
+    }
+
+    /// Android：把当前累积的三角形批通过 GLES3 shader（VAO/VBO + u_mvp）提交。
+    /// 纹理批 key 即 GL 纹理 id（见 `batch()`/`texture()`）；无纹理时不启用 UV。
+    #[cfg(target_os = "android")]
+    fn android_submit_triangles(&mut self) {
+        let count = self.vcount;
+        if count <= 0 {
+            return;
+        }
+        if self.android_imm.is_none() {
+            match crate::android_immediate::AndroidImmediate::new() {
+                Ok(imm) => self.android_imm = Some(imm),
+                Err(e) => {
+                    becf_platform::android_log::error(&format!(
+                        "[gl-shader] 三角形批提交失败（program 不可用）: {e}"
+                    ));
+                    return;
+                }
+            }
+        }
+        let tex = match self.open {
+            Some((t, _)) if t != 0 => t as u32,
+            _ => 0,
+        };
+        // 仅当确实累积了 UV（纹理批）时才传；否则 shader 走纯色分支。
+        let uv = if tex != 0 && self.vuv.len() == (count as usize) * 2 {
+            Some(self.vuv.as_slice())
+        } else {
+            None
+        };
+        // run12：每个 draw 前记录 FBO/viewport/状态（仅前 3 帧），并支持
+        // `setprop debug.becf.force_draw 1` 临时关闭混合/深度/颜色掩码，验证
+        // “alpha=0 被混合丢弃”或“深度测试丢弃”假设。
+        #[cfg(target_os = "android")]
+        if self.frames <= 2 {
+            dbg_gl_state("draw");
+            static FORCE_LOGGED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if android_prop("debug.becf.force_draw").as_deref() == Some("1") {
+                unsafe {
+                    glDisable(GL_BLEND);
+                    glDisable(GL_DEPTH_TEST);
+                    glDepthMask(1);
+                    glColorMask(1, 1, 1, 1);
+                }
+                if !FORCE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    becf_platform::android_log::info(
+                        "[force-draw] debug.becf.force_draw=1：已关 BLEND/DEPTH、colorMask=all",
+                    );
+                }
+            }
+        }
+        if let Some(imm) = self.android_imm.as_mut() {
+            imm.draw(
+                self.vpos.as_slice(),
+                self.vcol.as_slice(),
+                uv,
+                count,
+                GL_TRIANGLES,
+                tex,
+                [1.0, 1.0, 1.0, 1.0],
+            );
+        }
+        crate::gl_check!("android-flush-draw");
     }
 
     /// 结束反向壳描边段：把累积的描边顶点一次提交，并关闭正面剔除。
@@ -704,6 +1038,9 @@ impl GlFixedRaster {
         self.flush_batch();
         unsafe {
             glDepthMask(if depth_write { 1 } else { 0 });
+            // GLES3 无纹理单元 enable/disable 开关（由 shader uniform 决定采样），
+            // glDisable(GL_TEXTURE_2D) 会置 INVALID_ENUM，故仅桌面保留。
+            #[cfg(not(target_os = "android"))]
             if tex_key == 0 {
                 glDisable(GL_TEXTURE_2D);
             }
@@ -727,7 +1064,22 @@ impl GlFixedRaster {
                 FilterMode::Nearest => GL_NEAREST,
                 FilterMode::Linear => GL_LINEAR,
             };
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+            // 大平面贴图（地面 60×60m）在掠射角下没有 mip 会严重走样：细网格
+            // 线与暗色格子被欠采样成游动的黑/蓝色带（实机"地面黑纹"）。
+            // 线性过滤的纹理由下面 `glGenerateMipmap` 生成 mip 链并切三线性；
+            // 生成失败（旧驱动/尺寸非法）则退回单层 `GL_LINEAR`。
+            let nomip = std::env::var_os("BECF_TEX_NOMIP").is_some();
+            let min_filter = match tex.filter {
+                FilterMode::Nearest => GL_NEAREST,
+                FilterMode::Linear => {
+                    if nomip {
+                        GL_LINEAR
+                    } else {
+                        GL_LINEAR_MIPMAP_LINEAR
+                    }
+                }
+            };
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
             let wrap = match tex.wrap {
                 WrapMode::Clamp => GL_CLAMP_TO_EDGE,
@@ -747,7 +1099,7 @@ impl GlFixedRaster {
             // 渲染器里都不可见，不可能是有效覆盖度），上传时 alpha 补 255。
             // 正常带覆盖度的贴图（发丝/睫毛等 cutout）不受影响。
             // 长期修法：bfpack 对无 alpha 源图写 RGB8（format=2），见
-            // 世界可见性与主相机 UI 约定。
+            // docs/port/编辑器升级-世界可见性与UI绑定主相机-20261212.md。
             let px = tex.rgba.len() / 4;
             let mut repaired: Option<Vec<u8>> = None;
             if px > 0 {
@@ -772,7 +1124,7 @@ impl GlFixedRaster {
             glTexImage2D(
                 GL_TEXTURE_2D,
                 0,
-                4, // RGBA8
+                TEX_INTERNAL_RGBA,
                 tex.width as i32,
                 tex.height as i32,
                 0,
@@ -780,6 +1132,75 @@ impl GlFixedRaster {
                 GL_UNSIGNED_BYTE,
                 data_ptr as *const c_void,
             );
+            // mip 链：软件生成后逐级 glTexImage2D 上传（核心 GL 1.1 接口，
+            // 不依赖 glGenerateMipmap/扩展，任何驱动都能得到完整 mip）。
+            // 地面是 60×60m 一整张 512 网格贴图：没有 mip 时低头/掠射角必然出现
+            // 摩尔纹与游动的黑带，只靠驱动生成 mip 在部分卡上并不可靠。
+            if matches!(tex.filter, FilterMode::Linear)
+                && tex.width >= 2
+                && tex.height >= 2
+                && std::env::var_os("BECF_TEX_NOMIP").is_none()
+            {
+                let src: &[u8] = match &repaired {
+                    Some(v) => v.as_slice(),
+                    None => tex.rgba.as_slice(),
+                };
+                let mut cur: Vec<u8> = src.to_vec();
+                let mut w = tex.width as usize;
+                let mut h = tex.height as usize;
+                let mut lvl = 1i32;
+                while (w > 1 || h > 1) && lvl <= 12 {
+                    let nw = (w / 2).max(1);
+                    let nh = (h / 2).max(1);
+                    let mut dst = vec![0u8; nw * nh * 4];
+                    for y in 0..nh {
+                        for x in 0..nw {
+                            let mut acc = [0u32; 4];
+                            for dy in 0..2usize {
+                                let sy = (2 * y + dy).min(h - 1);
+                                for dx in 0..2usize {
+                                    let sx = (2 * x + dx).min(w - 1);
+                                    let o = (sy * w + sx) * 4;
+                                    for c in 0..4 {
+                                        acc[c] += cur[o + c] as u32;
+                                    }
+                                }
+                            }
+                            let o = (y * nw + x) * 4;
+                            for c in 0..4 {
+                                dst[o + c] = (acc[c] / 4) as u8;
+                            }
+                        }
+                    }
+                    glTexImage2D(
+                        GL_TEXTURE_2D,
+                        lvl,
+                        TEX_INTERNAL_RGBA,
+                        nw as i32,
+                        nh as i32,
+                        0,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        dst.as_ptr() as *const c_void,
+                    );
+                    if glGetError() != 0 {
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                        break;
+                    }
+                    cur = dst;
+                    w = nw;
+                    h = nh;
+                    lvl += 1;
+                }
+                if has_aniso_ext() {
+                    // 掠射角只看 mip 仍会沿长轴欠采样，各向异性过滤把采样核拉长。
+                    if let Some(p) = proc_addr("glTexParameterf") {
+                        let f: unsafe extern "system" fn(u32, u32, f32) = std::mem::transmute(p);
+                        f(GL_TEXTURE_2D, 0x84FE, 8.0);
+                        glGetError();
+                    }
+                }
+            }
             glBindTexture(GL_TEXTURE_2D, id);
         }
         self.textures.insert(key, id);
@@ -818,17 +1239,29 @@ impl GlFixedRaster {
     ///
     /// 绑定可见 HWND 后用可见 DC；否则回退隐藏窗 DC（仅诊断）。
     /// 主帧接线仍需 L 组 framebuffer 暴露呈现钩子 + 独立 HUD 层，见
-    /// `SSAA 重建与直显约定`。
+    /// `docs/port/C-第15轮-SSAA重建与直显钩子.md`。
     pub fn swap_buffers(&self) -> bool {
-        let hdc = if !self.visible_hdc.is_null() {
-            self.visible_hdc
-        } else {
-            self.hdc
-        };
-        if hdc.is_null() {
-            return false;
+        // Android：EGL surface 已在 android_egl 单例，直接 eglSwapBuffers。
+        #[cfg(target_os = "android")]
+        {
+            let ok = crate::android_egl::current()
+                .map(|e| e.swap_buffers())
+                .unwrap_or(false);
+            crate::gl_check!("swap");
+            return ok;
         }
-        unsafe { SwapBuffers(hdc) != 0 }
+        #[cfg(not(target_os = "android"))]
+        {
+            let hdc = if !self.visible_hdc.is_null() {
+                self.visible_hdc
+            } else {
+                self.hdc
+            };
+            if hdc.is_null() {
+                return false;
+            }
+            unsafe { SwapBuffers(hdc) != 0 }
+        }
     }
 
     /// G6.1：把已建 WGL 上下文绑定到应用【可见窗口】HWND。
@@ -838,6 +1271,18 @@ impl GlFixedRaster {
     /// 成功后本线程的 GL 绘制/回读都落在可见窗默认帧缓冲；`--capture` 路径不得调用。
     /// 重复绑定同一 HWND 幂等；换 HWND 时释放旧可见 DC。
     pub fn bind_visible_hwnd(&mut self, hwnd: *mut c_void) -> bool {
+        // Android：EGL window surface 在创建时已绑定到 ANativeWindow，无需
+        // DC/PixelFormat/wglMakeCurrent；这里幂等返回成功并记录一个非零句柄。
+        #[cfg(target_os = "android")]
+        {
+            let _ = hwnd;
+            self.visible_hwnd = 1;
+            self.visible_hdc = std::ptr::null_mut();
+            self.last_swap_ok = false;
+            return true;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
         if hwnd.is_null() {
             return false;
         }
@@ -894,6 +1339,7 @@ impl GlFixedRaster {
         self.last_swap_ok = false;
         log_line(&format!("[present] GL 上下文已绑定可见 HWND={new_hwnd} pf={pf}"));
         true
+        } // #[cfg(not(target_os = "android"))]
     }
 
     /// G6.1：切换"整帧渲染到可见窗 DC"。app 在探测 attach 成功并开启直显时置 true；
@@ -976,32 +1422,68 @@ impl GlFixedRaster {
             glDisable(GL_DEPTH_TEST);
             glDepthMask(0);
             glDisable(GL_CULL_FACE);
-            glDisable(GL_LIGHTING);
-            glDisable(GL_FOG);
+            // GL_LIGHTING/GL_FOG 在 GLES3 已移除（固定功能），android 不调用。
+            #[cfg(not(target_os = "android"))]
+            {
+                glDisable(GL_LIGHTING);
+                glDisable(GL_FOG);
+            }
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            // fixed-function 纹理片元 = 当前颜色 × 纹理；上一次 3D 绘制可能留下
-            // 黑色/半透明 current color，必须复位为白色，否则 HUD 纹理被乘成黑色。
-            glColor4f(1.0, 1.0, 1.0, 1.0);
-            if selftest {
-                glDisable(GL_TEXTURE_2D);
-                glColor4f(1.0, 0.0, 0.0, 1.0);
-            } else {
-                glEnable(GL_TEXTURE_2D);
-                glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE as i32);
-                glBindTexture(GL_TEXTURE_2D, self.hud_tex);
+            // Android：HUD 走 GLES3 shader（4 顶点颜色 + UV + 纹理 uniform）。
+            // 几何是 hud_quad_clip 输出的像素坐标，复用 begin 写入的正交 MVP。
+            #[cfg(target_os = "android")]
+            {
+                let col: [u8; 16] = if selftest {
+                    [255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255]
+                } else {
+                    [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]
+                };
+                if self.android_imm.is_none() {
+                    match crate::android_immediate::AndroidImmediate::new() {
+                        Ok(imm) => self.android_imm = Some(imm),
+                        Err(e) => becf_platform::android_log::error(&format!(
+                            "[gl-shader] HUD 提交失败: {e}"
+                        )),
+                    }
+                }
+                if let Some(imm) = self.android_imm.as_mut() {
+                    imm.draw(
+                        pos.as_slice(),
+                        &col,
+                        Some(uv.as_slice()),
+                        4,
+                        GL_TRIANGLE_STRIP,
+                        if selftest { 0 } else { self.hud_tex },
+                        [1.0, 1.0, 1.0, 1.0],
+                    );
+                }
+                crate::gl_check!("android-hud-draw");
             }
-            glEnableClientState(GL_VERTEX_ARRAY);
-            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-            glVertexPointer(3, GL_FLOAT, 0, pos.as_ptr() as *const c_void);
-            glTexCoordPointer(2, GL_FLOAT, 0, uv.as_ptr() as *const c_void);
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-            let err = glGetError();
-            if err != 0 && std::env::var_os("BECF_PRESENT_LOG").is_some() {
-                eprintln!("[present] HUD quad glErr=0x{err:04X} selftest={selftest}");
+            // 桌面：固定管线纹理片元 = current color × 纹理。
+            #[cfg(not(target_os = "android"))]
+            {
+                glColor4f(1.0, 1.0, 1.0, 1.0);
+                if selftest {
+                    glDisable(GL_TEXTURE_2D);
+                    glColor4f(1.0, 0.0, 0.0, 1.0);
+                } else {
+                    glEnable(GL_TEXTURE_2D);
+                    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE as i32);
+                    glBindTexture(GL_TEXTURE_2D, self.hud_tex);
+                }
+                glEnableClientState(GL_VERTEX_ARRAY);
+                glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+                glVertexPointer(3, GL_FLOAT, 0, pos.as_ptr() as *const c_void);
+                glTexCoordPointer(2, GL_FLOAT, 0, uv.as_ptr() as *const c_void);
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                let err = glGetError();
+                if err != 0 && std::env::var_os("BECF_PRESENT_LOG").is_some() {
+                    eprintln!("[present] HUD quad glErr=0x{err:04X} selftest={selftest}");
+                }
+                glDisableClientState(GL_VERTEX_ARRAY);
+                glDisableClientState(GL_TEXTURE_COORD_ARRAY);
             }
-            glDisableClientState(GL_VERTEX_ARRAY);
-            glDisableClientState(GL_TEXTURE_COORD_ARRAY);
             glDepthMask(1);
             glEnable(GL_DEPTH_TEST);
         }
@@ -1263,6 +1745,21 @@ impl GpuRaster for GlFixedRaster {
         "gl"
     }
 
+    /// 运行日志：本帧实际 glDrawArrays 次数（含每批与描边批；每次帧首清零）。
+    fn frame_draw_calls(&self) -> u64 {
+        self.prof_flush_calls
+    }
+
+    /// 运行日志：本帧提交的三角形数（帧首清零，present 时仍为当前帧值）。
+    fn frame_triangles(&self) -> u64 {
+        self.tris
+    }
+
+    /// 运行日志：适配器信息（GL_VERSION / GL_RENDERER / GL_VENDOR）。
+    fn info_line(&self) -> Option<&str> {
+        (!self.info_line.is_empty()).then_some(self.info_line.as_str())
+    }
+
     // ---- G6.1 可见窗口直显 / HUD 层（默认实现之外的 GL 真机能力）----
 
     fn attach_visible_hwnd(&mut self, hwnd: *mut c_void) -> bool {
@@ -1320,6 +1817,67 @@ impl GpuRaster for GlFixedRaster {
         self.draw_hud_quad_gl(x, y, w, h, screen_w, screen_h)
     }
 
+    /// Android 方案 2（仅 android）：把 softbuffer 回读 + CPU 合成后的最终帧上传到
+    /// 默认 FB 并等比 letterbox 上屏。几何本身仍由 GPU shader 绘制（见
+    /// `android_submit_triangles`），这里只是帧末上屏拷贝，不做 CPU 光栅化。
+    #[cfg(target_os = "android")]
+    fn present_upload_frame(&mut self, width: u32, height: u32, rgba: &[u8]) -> bool {
+        let need = (width as usize) * (height as usize) * 4;
+        if width == 0 || height == 0 || rgba.len() < need {
+            return false;
+        }
+        let (sw, sh) = crate::android_egl::current()
+            .map(|e| (e.width, e.height))
+            .unwrap_or((0, 0));
+        // 等比 letterbox：逻辑 16:9 居中到真实 surface，两侧/上下留黑边，避免横向拉伸。
+        let (vw, vh, ox, oy) = if sw > 0 && sh > 0 {
+            let scale = (sw as f32 / width as f32).min(sh as f32 / height as f32);
+            let dw = (width as f32 * scale).round() as i32;
+            let dh = (height as f32 * scale).round() as i32;
+            (dw, dh, (sw - dw) / 2, (sh - dh) / 2)
+        } else {
+            (width as i32, height as i32, 0, 0)
+        };
+        crate::android_gl_diag::set_letterbox(
+            sw.max(0) as u32,
+            sh.max(0) as u32,
+            vw.max(0) as u32,
+            vh.max(0) as u32,
+        );
+        unsafe {
+            // ssaa=false 时本就绑定默认 FB；显式绑 0 兜底，避免残留离屏 FBO。
+            if let Some(f) = self.fbo_funcs {
+                (f.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            }
+            glDisable(GL_SCISSOR_TEST);
+            glViewport(ox, oy, vw, vh);
+            glClearColor(0.0, 0.0, 0.0, 1.0);
+            glClear(GL_COLOR_BUFFER_BIT);
+
+            let uploaded = self.upload_hud_rgba(width, height, rgba);
+            if uploaded {
+                // 复用 HUD 全屏 quad（android 走 GLES3 shader + 纹理）。MVP 仍是本帧
+                // begin 写入的逻辑正交矩阵，quad 覆盖整个逻辑帧，viewport 负责 letterbox。
+                self.draw_hud_quad_gl(
+                    0.0,
+                    0.0,
+                    width as f32,
+                    height as f32,
+                    width as f32,
+                    height as f32,
+                );
+            }
+            crate::gl_check!("android-present-blit");
+            if self.frames <= 3 || self.frames % 120 == 0 {
+                becf_platform::android_log::info(&format!(
+                    "[present-blit] frame={} logical={}x{} surface={}x{} viewport=({},{},{},{}) upload={}",
+                    self.frames, width, height, sw, sh, ox, oy, vw, vh, uploaded
+                ));
+            }
+            uploaded
+        }
+    }
+
     fn direct_present_active(&self) -> bool {
         self.last_swap_ok
     }
@@ -1343,6 +1901,22 @@ impl GpuRaster for GlFixedRaster {
         // 纹理上传是累计量，不在每帧清零。
     }
 
+    /// 正交/透视切换：只影响深度构造（见各 `to_screen` 里的 `ortho` 分支）。
+    fn set_ortho_projection(&mut self, on: bool) {
+        self.ortho = on;
+    }
+
+    /// 深度测试开关：2D 精灵段关掉（画序即层级，见 `GpuRaster::set_depth_test`）。
+    fn set_depth_test(&mut self, on: bool) {
+        unsafe {
+            if on {
+                glEnable(GL_DEPTH_TEST);
+            } else {
+                glDisable(GL_DEPTH_TEST);
+            }
+        }
+    }
+
     fn begin(&mut self, width: i32, height: i32, pixels: &[u32], clip: (f32, f32, f32, f32)) {
         if self.failed {
             return;
@@ -1353,17 +1927,29 @@ impl GpuRaster for GlFixedRaster {
             // G6.1 直显：整帧必须画在【可见窗 DC】的默认 FB 上，帧末 SwapBuffers
             // 才有内容；若仍绑隐藏 DC，绘制全进隐藏窗后缓冲，可见窗 swap 出黑屏
             // （C17 真机：attach/swap 均成功但截屏全黑的根因）。
-            let use_visible = should_use_visible_dc(self.direct_render, !self.visible_hdc.is_null());
-            let frame_dc = if use_visible {
-                self.visible_hdc
-            } else {
-                self.hdc
-            };
+            // Android：EGL 上下文在主线程持续 current，没有 DC/wglMakeCurrent；
+            // 若渲染线程切换，这里幂等 makeCurrent 一次。
+            #[cfg(target_os = "android")]
+            {
+                if let Some(e) = crate::android_egl::current() {
+                    e.make_current();
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let use_visible =
+                    should_use_visible_dc(self.direct_render, !self.visible_hdc.is_null());
+                let frame_dc = if use_visible {
+                    self.visible_hdc
+                } else {
+                    self.hdc
+                };
 
-            if wglMakeCurrent(frame_dc, self.hglrc) == 0 {
-                log_line("[gpu] wglMakeCurrent 失败，本帧禁用 GPU 路径");
-                self.failed = true;
-                return;
+                if wglMakeCurrent(frame_dc, self.hglrc) == 0 {
+                    log_line("[gpu] wglMakeCurrent 失败，本帧禁用 GPU 路径");
+                    self.failed = true;
+                    return;
+                }
             }
         }
         // 上下文已 current：视口/逻辑尺寸变化时先按新尺寸重建 SSAA FBO。
@@ -1372,7 +1958,35 @@ impl GpuRaster for GlFixedRaster {
         let (w, h) = (self.cur_w, self.cur_h);
         // G16 SSAA：逻辑坐标仍为 w/h（正交投影不变），实际视口与裁剪按 2× 设备像素。
         let ss = if self.ssaa { SSAA_FACTOR } else { 1 };
-        let (vw, vh) = (w * ss, h * ss);
+        let (mut vw, mut vh) = (w * ss, h * ss);
+        // Android 视口策略（方案2）：渲染与 glReadPixels 回读都保持引擎逻辑分辨率
+        // （如 1280x720），viewport/scissor 不拉伸到真实 EGL surface——否则 end_frame
+        // 按 w×h 回读只会截到 surface 左下角。最终上屏由 present_upload_frame 把合成帧
+        // 等比 letterbox 到 surface（3048x1440），黑边由该函数清黑。CPU 投影与正交 MVP
+        // 始终在逻辑像素空间，不受 surface 尺寸影响。
+        #[cfg(target_os = "android")]
+        {
+            self.vp_sx = 1.0;
+            self.vp_sy = 1.0;
+            if let Some(e) = crate::android_egl::current() {
+                let (sw, sh) = (e.width, e.height);
+                if sw > 0 && sh > 0 && self.frames <= 2 {
+                    let scale = (sw as f32 / w.max(1) as f32)
+                        .min(sh as f32 / h.max(1) as f32);
+                    let dw = (w as f32 * scale).round() as i32;
+                    let dh = (h as f32 * scale).round() as i32;
+                    becf_platform::android_log::info(&format!(
+                        "[viewport] 渲染/回读保持逻辑 {w}x{h}；EGL surface {sw}x{sh}；present 等比 letterbox 到 {dw}x{dh}（黑边，不拉伸）"
+                    ));
+                }
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.vp_sx = ss as f32;
+            self.vp_sy = ss as f32;
+        }
+        let (sx, sy) = (self.vp_sx, self.vp_sy);
         if self.frame_active {
             // 同一游戏帧内的中间 flush 之后继续追加三角形（如世界批→模型批）。
             // end_frame 末尾一定会 glDisable(SCISSOR)；如果这里不恢复，模型批会
@@ -1393,7 +2007,11 @@ impl GpuRaster for GlFixedRaster {
                     let x1 = clip.2.min(w as f32).round() as i32;
                     let y1 = clip.3.min(h as f32).round() as i32;
                     if x1 > x0 && y1 > y0 {
-                        glScissor(x0 * ss, (h - y1) * ss, (x1 - x0) * ss, (y1 - y0) * ss);
+                        let scx0 = (x0 as f32 * sx).round() as i32;
+                        let scy0 = ((h - y1) as f32 * sy).round() as i32;
+                        let scw = ((x1 - x0) as f32 * sx).round() as i32;
+                        let sch = ((y1 - y0) as f32 * sy).round() as i32;
+                        glScissor(scx0, scy0, scw, sch);
                         glEnable(GL_SCISSOR_TEST);
                     } else {
                         glDisable(GL_SCISSOR_TEST);
@@ -1431,15 +2049,63 @@ impl GpuRaster for GlFixedRaster {
             glDisable(GL_SCISSOR_TEST);
             glDepthMask(1);
             glClearColor(cr, cg, cb, ca);
+            // Android/GLES：`glClearDepth` 是桌面符号，Android 产物里只有空桩，
+            // 调了等于没清；深度缓冲保持 1.0 时 `GL_GREATER` 会把所有几何判掉，
+            // 表现就是"只看到清屏色、几何全不见"的黑屏。必须走 `glClearDepthf`。
+            #[cfg(target_os = "android")]
+            glClearDepthf(0.0);
+            #[cfg(not(target_os = "android"))]
             glClearDepth(0.0);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
             self.clears_in_frame += 1;
-            glMatrixMode(GL_PROJECTION);
-            glLoadIdentity();
-            glOrtho(0.0, w as f64, h as f64, 0.0, 8.0, -8.0);
-            glMatrixMode(GL_MODELVIEW);
-            glLoadIdentity();
-            glDisable(GL_TEXTURE_2D);
+            // run12 取证：clear 后立刻查 FBO/状态并读中心点，确认 clear 作用在
+            // 与后续 draw/readback 相同的目标上（softbuffer 下 clear 为透明黑）。
+            #[cfg(target_os = "android")]
+            if self.frames <= 2 {
+                dbg_gl_state("begin-clear");
+                let mut px = [0u8; 4];
+                glReadPixels(
+                    (w / 2) as i32,
+                    (h / 2) as i32,
+                    1,
+                    1,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    px.as_mut_ptr() as *mut c_void,
+                );
+                becf_platform::android_log::info(&format!(
+                    "[clear-px] frame={} center=({},{}) rgba={:?}",
+                    self.frames,
+                    w / 2,
+                    h / 2,
+                    px
+                ));
+            }
+            // Android GLES3：无矩阵栈，CPU 已把顶点投影到像素坐标，只把同一
+            // 正交矩阵写入 shader 的 u_mvp（与桌面 glOrtho 参数逐值一致）。
+            #[cfg(target_os = "android")]
+            {
+                if self.android_imm.is_none() {
+                    match crate::android_immediate::AndroidImmediate::new() {
+                        Ok(imm) => self.android_imm = Some(imm),
+                        Err(e) => becf_platform::android_log::error(&format!(
+                            "[gl-shader] 初始化失败，本帧几何无法上屏: {e}"
+                        )),
+                    }
+                }
+                if let Some(imm) = self.android_imm.as_mut() {
+                    imm.set_ortho(w as f32, h as f32);
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                glMatrixMode(GL_PROJECTION);
+                glLoadIdentity();
+                glOrtho(0.0, w as f64, h as f64, 0.0, 8.0, -8.0);
+                glMatrixMode(GL_MODELVIEW);
+                glLoadIdentity();
+                glDisable(GL_TEXTURE_2D);
+            }
             glEnable(GL_DEPTH_TEST);
             glDepthFunc(GL_GREATER);
             glDepthMask(1);
@@ -1453,12 +2119,18 @@ impl GpuRaster for GlFixedRaster {
                 let x1 = clip.2.min(w as f32).round() as i32;
                 let y1 = clip.3.min(h as f32).round() as i32;
                 if x1 > x0 && y1 > y0 {
-                    // GL 的 scissor 原点在左下：把 y 向下矩形翻成 y 向上；SSAA 乘超采样倍数。
-                    glScissor(x0 * ss, (h - y1) * ss, (x1 - x0) * ss, (y1 - y0) * ss);
+                    // GL 的 scissor 原点在左下：把 y 向下矩形翻成 y 向上；
+                    // PC 乘 SSAA 倍数，Android 乘 surface/逻辑缩放（见 vp_sx/sy）。
+                    let scx0 = (x0 as f32 * sx).round() as i32;
+                    let scy0 = ((h - y1) as f32 * sy).round() as i32;
+                    let scw = ((x1 - x0) as f32 * sx).round() as i32;
+                    let sch = ((y1 - y0) as f32 * sy).round() as i32;
+                    glScissor(scx0, scy0, scw, sch);
                     glEnable(GL_SCISSOR_TEST);
                 }
             }
         }
+        crate::gl_check!("begin-clear-matrix");
         self.begin_ms = t0.elapsed().as_secs_f32() * 1000.0;
         // 自检：画一个满屏红三角，用来区分“管线没出图”和“几何没进来”。
         if std::env::var_os("BECF_GPU_SELFTEST").is_some() {
@@ -1486,38 +2158,50 @@ impl GpuRaster for GlFixedRaster {
         if self.failed {
             return;
         }
-        // 入口给的是裁剪空间 (x, y, z, w)：这里做裁剪→屏幕转换，与 CPU 光栅
-        // （framebuffer::tri_clip_g 的 to_screen）逐项一致；w <= eps 视为在相机后方丢弃。
-        let eps = 1e-4f32;
-        if a[3] < eps || b[3] < eps || c[3] < eps {
+        // 近平面裁剪（M-F）：不再"任一顶点 w<eps 整颗丢"。20×20 地面两大三角在相机
+        // 站上去时必有顶点落到背后，整颗丢会让地面整块消失；这里按 w>=eps 裁成 1~2 个
+        // 三角形，属性沿边插值（顶点级运算，非逐像素）。
+        let va = ClipVtx::new(a, [0.0, 0.0], col_f(c0));
+        let vb = ClipVtx::new(b, [0.0, 0.0], col_f(c1));
+        let vc = ClipVtx::new(c, [0.0, 0.0], col_f(c2));
+        let clipped = crate::clip::clip_near([va, vb, vc]);
+        if clipped.is_empty() {
             return;
         }
         let (w, h) = (self.cur_w as f32, self.cur_h as f32);
+        let ortho = self.ortho;
         let to_screen = |p: [f32; 4]| -> [f32; 3] {
             let iw = 1.0 / p[3];
+            // 深度：透视/正交统一用裁剪 z（近→1，远→0）。旧透视分支的
+            // `1/w` 在 1 米内 >1 会被 GPU 裁掉，见 `screen_depth` 注释。
+            let z = screen_depth(p, ortho);
             [
                 (p[0] * iw * 0.5 + 0.5) * w,
                 (1.0 - (p[1] * iw * 0.5 + 0.5)) * h,
-                iw,
+                z,
             ]
         };
-        let sa = to_screen(a);
-        let sb = to_screen(b);
-        let sc = to_screen(c);
         self.batch(0, true);
-        for (p, col) in [(sa, c0), (sb, c1), (sc, c2)] {
-            self.vpos.extend_from_slice(&[p[0], p[1], p[2]]);
-            self.vcol.extend_from_slice(&[
-                ((col >> 16) & 0xFF) as u8,
-                ((col >> 8) & 0xFF) as u8,
-                (col & 0xFF) as u8,
-                255,
-            ]);
+        for t in clipped.iter() {
+            let sa = to_screen(t[0].pos);
+            let sb = to_screen(t[1].pos);
+            let sc = to_screen(t[2].pos);
+            #[cfg(target_os = "android")]
+            dbg_first_tri("flat", self.frames, self.tris, self.cur_w, self.cur_h, sa, sb, sc);
+            for (p, col) in [(sa, col_u(t[0].col)), (sb, col_u(t[1].col)), (sc, col_u(t[2].col))] {
+                self.vpos.extend_from_slice(&[p[0], p[1], p[2]]);
+                self.vcol.extend_from_slice(&[
+                    ((col >> 16) & 0xFF) as u8,
+                    ((col >> 8) & 0xFF) as u8,
+                    (col & 0xFF) as u8,
+                    255,
+                ]);
+            }
+            self.vcount += 3;
+            self.zmin = self.zmin.min(sa[2]).min(sb[2]).min(sc[2]);
+            self.zmax = self.zmax.max(sa[2]).max(sb[2]).max(sc[2]);
+            self.tris += 1;
         }
-        self.vcount += 3;
-        self.zmin = self.zmin.min(sa[2]).min(sb[2]).min(sc[2]);
-        self.zmax = self.zmax.max(sa[2]).max(sb[2]).max(sc[2]);
-        self.tris += 1;
     }
 
     fn tri_uv(
@@ -1537,22 +2221,28 @@ impl GpuRaster for GlFixedRaster {
         if self.failed {
             return;
         }
-        let eps = 1e-4f32;
-        if a[3] < eps || b[3] < eps || c[3] < eps {
+        // 近平面裁剪（M-F）：UV 沿边按 w 插值，与位置一致。
+        let tint4 = col_f(tint);
+        let va4 = ClipVtx::new(a, [ua, va], tint4);
+        let vb4 = ClipVtx::new(b, [ub, vb], tint4);
+        let vc4 = ClipVtx::new(c, [uc, vc], tint4);
+        let clipped = crate::clip::clip_near([va4, vb4, vc4]);
+        if clipped.is_empty() {
             return;
         }
         let (w, h) = (self.cur_w as f32, self.cur_h as f32);
+        let ortho = self.ortho;
         let to_screen = |p: [f32; 4]| -> [f32; 3] {
             let iw = 1.0 / p[3];
+            // 深度：透视/正交统一用裁剪 z（近→1，远→0）。旧透视分支的
+            // `1/w` 在 1 米内 >1 会被 GPU 裁掉，见 `screen_depth` 注释。
+            let z = screen_depth(p, ortho);
             [
                 (p[0] * iw * 0.5 + 0.5) * w,
                 (1.0 - (p[1] * iw * 0.5 + 0.5)) * h,
-                iw,
+                z,
             ]
         };
-        let sa = to_screen(a);
-        let sb = to_screen(b);
-        let sc = to_screen(c);
         let id = self.texture(tex);
         let alpha = ((tint >> 24) & 0xFF) as u8;
         self.batch(id as usize, alpha == 255);
@@ -1561,16 +2251,25 @@ impl GpuRaster for GlFixedRaster {
             ((tint >> 8) & 0xFF) as u8,
             (tint & 0xFF) as u8,
         );
-        for (p, u, v) in [(sa, ua, va), (sb, ub, vb), (sc, uc, vc)] {
-            self.vpos.extend_from_slice(&[p[0], p[1], p[2]]);
-            self.vcol.extend_from_slice(&[tr, tg, tb, if alpha == 0 { 255 } else { alpha }]);
-            // 回读已统一成 CPU 的 y 向下，纹理 v 直接用 CPU 的 v（0=首行）。
-            self.vuv.extend_from_slice(&[u, v]);
+        for t in clipped.iter() {
+            let pts = [
+                (to_screen(t[0].pos), t[0].uv[0], t[0].uv[1]),
+                (to_screen(t[1].pos), t[1].uv[0], t[1].uv[1]),
+                (to_screen(t[2].pos), t[2].uv[0], t[2].uv[1]),
+            ];
+            for (p, u, v) in pts {
+                self.vpos.extend_from_slice(&[p[0], p[1], p[2]]);
+                self.vcol
+                    .extend_from_slice(&[tr, tg, tb, if alpha == 0 { 255 } else { alpha }]);
+                // 回读已统一成 CPU 的 y 向下，纹理 v 直接用 CPU 的 v（0=首行）。
+                self.vuv.extend_from_slice(&[u, v]);
+            }
+            self.vcount += 3;
+            let zs = [pts[0].0[2], pts[1].0[2], pts[2].0[2]];
+            self.zmin = self.zmin.min(zs[0]).min(zs[1]).min(zs[2]);
+            self.zmax = self.zmax.max(zs[0]).max(zs[1]).max(zs[2]);
+            self.tris += 1;
         }
-        self.vcount += 3;
-        self.zmin = self.zmin.min(a[2]).min(b[2]).min(c[2]);
-        self.zmax = self.zmax.max(a[2]).max(b[2]).max(c[2]);
-        self.tris += 1;
     }
 
     /// 贴图三角 + 逐顶点乘色（模型逐顶点法线光照）：固定管线顶点色插值即 Gouraud。
@@ -1594,42 +2293,54 @@ impl GpuRaster for GlFixedRaster {
         if self.failed {
             return;
         }
-        let eps = 1e-4f32;
-        if a[3] < eps || b[3] < eps || c[3] < eps {
+        // 近平面裁剪（M-F）：逐顶点色（Gouraud）与 UV 都沿边插值。
+        let v0 = ClipVtx::new(a, [ua, va], col_f(c0));
+        let v1 = ClipVtx::new(b, [ub, vb], col_f(c1));
+        let v2 = ClipVtx::new(c, [uc, vc], col_f(c2));
+        let clipped = crate::clip::clip_near([v0, v1, v2]);
+        if clipped.is_empty() {
             return;
         }
         let (w, h) = (self.cur_w as f32, self.cur_h as f32);
+        let ortho = self.ortho;
         let to_screen = |p: [f32; 4]| -> [f32; 3] {
             let iw = 1.0 / p[3];
+            // 深度：透视/正交统一用裁剪 z（近→1，远→0）。旧透视分支的
+            // `1/w` 在 1 米内 >1 会被 GPU 裁掉，见 `screen_depth` 注释。
+            let z = screen_depth(p, ortho);
             [
                 (p[0] * iw * 0.5 + 0.5) * w,
                 (1.0 - (p[1] * iw * 0.5 + 0.5)) * h,
-                iw,
+                z,
             ]
         };
-        let sa = to_screen(a);
-        let sb = to_screen(b);
-        let sc = to_screen(c);
         let id = self.texture(tex);
         self.batch(id as usize, depth_write);
-        for (p, col, u, v) in [
-            (sa, c0, ua, va),
-            (sb, c1, ub, vb),
-            (sc, c2, uc, vc),
-        ] {
-            self.vpos.extend_from_slice(&[p[0], p[1], p[2]]);
-            self.vcol.extend_from_slice(&[
-                ((col >> 16) & 0xFF) as u8,
-                ((col >> 8) & 0xFF) as u8,
-                (col & 0xFF) as u8,
-                255,
-            ]);
-            self.vuv.extend_from_slice(&[u, v]);
+        for t in clipped.iter() {
+            let sa = to_screen(t[0].pos);
+            let sb = to_screen(t[1].pos);
+            let sc = to_screen(t[2].pos);
+            #[cfg(target_os = "android")]
+            dbg_first_tri("uv", self.frames, self.tris, self.cur_w, self.cur_h, sa, sb, sc);
+            for (p, col, u, v) in [
+                (sa, col_u(t[0].col), t[0].uv[0], t[0].uv[1]),
+                (sb, col_u(t[1].col), t[1].uv[0], t[1].uv[1]),
+                (sc, col_u(t[2].col), t[2].uv[0], t[2].uv[1]),
+            ] {
+                self.vpos.extend_from_slice(&[p[0], p[1], p[2]]);
+                self.vcol.extend_from_slice(&[
+                    ((col >> 16) & 0xFF) as u8,
+                    ((col >> 8) & 0xFF) as u8,
+                    (col & 0xFF) as u8,
+                    255,
+                ]);
+                self.vuv.extend_from_slice(&[u, v]);
+            }
+            self.vcount += 3;
+            self.zmin = self.zmin.min(sa[2]).min(sb[2]).min(sc[2]);
+            self.zmax = self.zmax.max(sa[2]).max(sb[2]).max(sc[2]);
+            self.tris += 1;
         }
-        self.vcount += 3;
-        self.zmin = self.zmin.min(a[2]).min(b[2]).min(c[2]);
-        self.zmax = self.zmax.max(a[2]).max(b[2]).max(c[2]);
-        self.tris += 1;
     }
 
     /// 反向壳描边：只画背面（`glCullFace(GL_FRONT)`），先把已积累的批次按正常状态刷掉，
@@ -1643,12 +2354,16 @@ impl GpuRaster for GlFixedRaster {
             return;
         }
         let (w, h) = (self.cur_w as f32, self.cur_h as f32);
+        let ortho = self.ortho;
         let to_screen = |p: [f32; 4]| -> [f32; 3] {
             let iw = 1.0 / p[3];
+            // 深度：透视/正交统一用裁剪 z（近→1，远→0）。旧透视分支的
+            // `1/w` 在 1 米内 >1 会被 GPU 裁掉，见 `screen_depth` 注释。
+            let z = screen_depth(p, ortho);
             [
                 (p[0] * iw * 0.5 + 0.5) * w,
                 (1.0 - (p[1] * iw * 0.5 + 0.5)) * h,
-                iw,
+                z,
             ]
         };
         let sa = to_screen(a);
@@ -1660,6 +2375,8 @@ impl GpuRaster for GlFixedRaster {
             self.flush_batch();
             unsafe {
                 glDepthMask(1);
+                // GLES3 无纹理单元开关；描边为纯色，shader 走 u_use_tex=0。
+                #[cfg(not(target_os = "android"))]
                 glDisable(GL_TEXTURE_2D);
                 glEnable(GL_CULL_FACE);
                 glCullFace(GL_FRONT);
@@ -1700,12 +2417,16 @@ impl GpuRaster for GlFixedRaster {
             return;
         }
         let (w, h) = (self.cur_w as f32, self.cur_h as f32);
+        let ortho = self.ortho;
         let to_screen = |p: [f32; 4]| -> [f32; 3] {
             let iw = 1.0 / p[3];
+            // 深度：透视/正交统一用裁剪 z（近→1，远→0）。旧透视分支的
+            // `1/w` 在 1 米内 >1 会被 GPU 裁掉，见 `screen_depth` 注释。
+            let z = screen_depth(p, ortho);
             [
                 (p[0] * iw * 0.5 + 0.5) * w,
                 (1.0 - (p[1] * iw * 0.5 + 0.5)) * h,
-                iw,
+                z,
             ]
         };
         let sa = to_screen(a);
@@ -1780,12 +2501,16 @@ impl GpuRaster for GlFixedRaster {
             return;
         }
         let (w, h) = (self.cur_w as f32, self.cur_h as f32);
+        let ortho = self.ortho;
         let to_screen = |p: [f32; 4]| -> [f32; 3] {
             let iw = 1.0 / p[3];
+            // 深度：透视/正交统一用裁剪 z（近→1，远→0）。旧透视分支的
+            // `1/w` 在 1 米内 >1 会被 GPU 裁掉，见 `screen_depth` 注释。
+            let z = screen_depth(p, ortho);
             [
                 (p[0] * iw * 0.5 + 0.5) * w,
                 (1.0 - (p[1] * iw * 0.5 + 0.5)) * h,
-                iw,
+                z,
             ]
         };
         let sa = to_screen(a);
@@ -1906,6 +2631,10 @@ impl GpuRaster for GlFixedRaster {
             let resolved = self.ssaa && self.fbo != 0 && self.fbo_funcs.is_some();
             resolve_ssaa_to_default(self.ssaa, self.fbo, self.fbo_funcs, w, h);
             self.last_ssaa_resolved = resolved;
+            #[cfg(target_os = "android")]
+            if self.frames <= 2 {
+                dbg_gl_state("end-read");
+            }
             glReadPixels(
                 0,
                 0,
@@ -1915,6 +2644,48 @@ impl GpuRaster for GlFixedRaster {
                 GL_UNSIGNED_BYTE,
                 self.read.as_mut_ptr() as *mut c_void,
             );
+            // Android 无条件回读直方图（前 4 帧 + 第 60 帧）：区分“GL 没画出来”
+            // 与“画了但 alpha=0 被 composite 跳过”。
+            #[cfg(target_os = "android")]
+            if self.frames <= 3 || self.frames == 59 {
+                // 只统计本次 glReadPixels 实际写入的 w*h（read 缓冲可能按更大的
+                // surface 分配，尾部是未填充的 0，不能计入）。
+                let n = (w as usize) * (h as usize);
+                let (mut a0, mut amid, mut a255, mut rgb_nb, mut rmax) =
+                    (0usize, 0usize, 0usize, 0usize, 0u32);
+                let mut first_nz: Option<(usize, usize, [u8; 4])> = None;
+                for i in 0..n {
+                    let r = self.read[i * 4];
+                    let g = self.read[i * 4 + 1];
+                    let b = self.read[i * 4 + 2];
+                    let a = self.read[i * 4 + 3];
+                    if a == 0 {
+                        a0 += 1;
+                    } else if a == 255 {
+                        a255 += 1;
+                    } else {
+                        amid += 1;
+                    }
+                    let m = r.max(g).max(b) as u32;
+                    if m > 24 {
+                        rgb_nb += 1;
+                    }
+                    if m > rmax {
+                        rmax = m;
+                    }
+                    if first_nz.is_none() && (r != 0 || g != 0 || b != 0 || a != 0) {
+                        let px = i as i32 % w;
+                        let py_bottom = i as i32 / w;
+                        first_nz = Some((px as usize, (h - 1 - py_bottom) as usize, [r, g, b, a]));
+                    }
+                }
+                becf_platform::android_log::info(&format!(
+                    "[readback-diag] frame={} {}x{} px={} alpha0={} amid={} alpha255={} rgb_nb={} rmax={} first_nz={:?} z=[{:.3},{:.3}] drawn_v={} clip={:?} fb_w={} fb_h={}",
+                    self.frames, w, h, n, a0, amid, a255, rgb_nb, rmax, first_nz,
+                    self.zmin, self.zmax, self.drawn_v, self.dbg_clip,
+                    self.fb_w, self.fb_h
+                ));
+            }
             // 诊断（BECF_GPU_TEX_DIAG=1）：前 3 帧统计回读 alpha 分布，确认世界像素是否 alpha=0。
             if std::env::var_os("BECF_GPU_TEX_DIAG").is_some() && self.frames <= 3 {
                 let (mut a0, mut amid, mut a255) = (0usize, 0usize, 0usize);
@@ -1941,6 +2712,7 @@ impl GpuRaster for GlFixedRaster {
                 self.fb_h.max(h) as usize,
             );
         }
+        crate::gl_check!("end-draw-readback");
         let read_ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.read_ms = read_ms;
         self.frames += 1;
@@ -2278,6 +3050,9 @@ const PFD_DOUBLEBUFFER: u32 = 0x0000_0001;
 const PFD_TYPE_RGBA: u8 = 0;
 const PFD_MAIN_PLANE: u8 = 0;
 
+// GDI/WGL 仅 Windows；Android 走 android_egl（EGL/GLES3），arm64 .so 不得出现
+// ChoosePixelFormat/wgl*/SwapBuffers 等未解析符号（dlopen 失败红线）。
+#[cfg(windows)]
 #[link(name = "gdi32")]
 extern "system" {
     fn ChoosePixelFormat(hdc: *mut c_void, pfd: *const PIXELFORMATDESCRIPTOR) -> i32;
@@ -2292,12 +3067,18 @@ extern "system" {
     fn SwapBuffers(hdc: *mut c_void) -> i32;
 }
 
+#[cfg(windows)]
 #[link(name = "opengl32")]
 extern "system" {
     fn wglCreateContext(hdc: *mut c_void) -> *mut c_void;
     fn wglMakeCurrent(hdc: *mut c_void, hglrc: *mut c_void) -> i32;
     fn wglDeleteContext(hglrc: *mut c_void) -> i32;
     fn wglGetProcAddress(name: *const u8) -> *mut c_void;
+}
+
+// GL1.1 直接调用：Windows 由 opengl32 导出；Android 由 GLESv2 在最终链接期解析。
+#[cfg_attr(windows, link(name = "opengl32"))]
+extern "system" {
     fn glGetString(name: u32) -> *const u8;
     fn glViewport(x: i32, y: i32, w: i32, h: i32);
     fn glScissor(x: i32, y: i32, w: i32, h: i32);
@@ -2310,17 +3091,7 @@ extern "system" {
     fn glDepthFunc(f: u32);
     fn glDepthMask(flag: i32);
     fn glColorMask(r: i32, g: i32, b: i32, a: i32);
-    fn glColor4f(r: f32, g: f32, b: f32, a: f32);
     fn glBlendFunc(s: u32, d: u32);
-    fn glTexEnvi(target: u32, pname: u32, param: i32);
-    fn glMatrixMode(m: u32);
-    fn glLoadIdentity();
-    fn glOrtho(l: f64, r: f64, b: f64, t: f64, n: f64, f: f64);
-    fn glEnableClientState(cap: u32);
-    fn glDisableClientState(cap: u32);
-    fn glVertexPointer(size: i32, ty: u32, stride: i32, ptr: *const c_void);
-    fn glColorPointer(size: i32, ty: u32, stride: i32, ptr: *const c_void);
-    fn glTexCoordPointer(size: i32, ty: u32, stride: i32, ptr: *const c_void);
     fn glDrawArrays(mode: u32, first: i32, count: i32);
     fn glGenTextures(n: i32, out: *mut u32);
     fn glBindTexture(target: u32, id: u32);
@@ -2344,6 +3115,28 @@ extern "system" {
     fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, data: *mut c_void);
     fn glGetError() -> u32;
 }
+
+// 固定管线入口：桌面由 opengl32 导出；Android GLES3 已移除，改由
+// `android_fixed_guard` 的 `#[track_caller]` 包装器提供（调用即 FATAL+计数）。
+#[cfg(not(target_os = "android"))]
+#[cfg_attr(windows, link(name = "opengl32"))]
+extern "system" {
+    fn glColor4f(r: f32, g: f32, b: f32, a: f32);
+    fn glTexEnvi(target: u32, pname: u32, param: i32);
+    fn glMatrixMode(m: u32);
+    fn glLoadIdentity();
+    fn glOrtho(l: f64, r: f64, b: f64, t: f64, n: f64, f: f64);
+    fn glEnableClientState(cap: u32);
+    fn glDisableClientState(cap: u32);
+    fn glVertexPointer(size: i32, ty: u32, stride: i32, ptr: *const c_void);
+    fn glColorPointer(size: i32, ty: u32, stride: i32, ptr: *const c_void);
+    fn glTexCoordPointer(size: i32, ty: u32, stride: i32, ptr: *const c_void);
+}
+
+// 拦截器是安全网：正常 shader 路径下这些包装函数不会被引用，故允许未使用导入。
+#[cfg(target_os = "android")]
+#[allow(unused_imports)]
+use crate::android_fixed_guard::*;
 
 unsafe fn gl_get_string(name: u32) -> String {
     let p = glGetString(name);
@@ -2401,13 +3194,43 @@ type FnGetPixelFormatAttribivARB = unsafe extern "system" fn(
 ) -> i32;
 
 fn proc_addr(name: &str) -> Option<*mut c_void> {
-    let c = std::ffi::CString::new(name).ok()?;
-    let p = unsafe { wglGetProcAddress(c.as_ptr() as *const u8) };
-    if p.is_null() {
-        None
-    } else {
-        Some(p)
+    // Android：GL/扩展函数一律经 eglGetProcAddress（核心 GLES 函数也可解析），
+    // 不使用 wglGetProcAddress（C 桩恒返回 0）。
+    #[cfg(target_os = "android")]
+    {
+        return crate::android_egl::AndroidGpuEgl::proc_address(name)
+            .map(|p| p as *mut c_void);
     }
+    #[cfg(windows)]
+    {
+        let c = std::ffi::CString::new(name).ok()?;
+        let p = unsafe { wglGetProcAddress(c.as_ptr() as *const u8) };
+        if p.is_null() {
+            None
+        } else {
+            Some(p)
+        }
+    }
+    // 其它非 Windows/非 Android 平台：无 WGL/EGL 装载，返回空（桌面验收只在 Windows）。
+    #[cfg(all(not(windows), not(target_os = "android")))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+/// GL_EXT_texture_filter_anisotropic 是否可用（每进程只查一次扩展串）。
+fn has_aniso_ext() -> bool {
+    use std::sync::OnceLock;
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| unsafe {
+        const GL_EXTENSIONS: u32 = 0x1F03;
+        let p = glGetString(GL_EXTENSIONS);
+        if p.is_null() {
+            return false;
+        }
+        cstr_to_string(p as *const u8).contains("GL_EXT_texture_filter_anisotropic")
+    })
 }
 
 unsafe fn cstr_to_string(p: *const u8) -> String {
@@ -2435,6 +3258,7 @@ unsafe fn cstr_to_string(p: *const u8) -> String {
 /// 经典 chicken-and-egg：`wglChoosePixelFormatARB` 需要一个当前 GL 上下文才能取到
 /// 函数指针，而真实 DC 一旦 `SetPixelFormat` 就不能再改。因此先建一个临时隐藏
 /// dummy 窗口/DC/上下文装载扩展，再对真实 DC 选格式。成功返回 `(format, samples)`。
+#[cfg(windows)]
 fn arb_choose_msaa_format(real_hdc: *mut c_void, want: u32) -> Option<(i32, u32)> {
     let desc = WindowDesc {
         title: "becf-arb-probe".to_string(),

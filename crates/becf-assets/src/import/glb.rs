@@ -8,10 +8,14 @@
 //! - 节点 TRS/matrix 与场景层级，只取世界变换矩阵（父矩阵 × 局部矩阵）；
 //! - 材质名。
 //!
+//! 文本 `.gltf` 经 [`load_gltf_text`] 支持：外部 `.bin`/图片由调用方提供的
+//! resolver（通常按 `.gltf` 所在目录读文件）解析；data: URI 与 GLB 同路。
+//!
 //! 不支持（返回明确 [`AssetError::Unsupported`]，不 panic）：
-//! - 文本 `.gltf`（外部 .bin/纹理）、外部 URI buffer；
-//! - 非三角图元模式（mode != 4）、压缩扩展（KHR_draco/meshopt）、
-//!   骨骼蒙皮计算（JOINTS/WEIGHTS 仅透传，不做 skinning）、动画、 morph target。
+//! - 非三角图元模式（mode != 4）、Draco 压缩（`KHR_draco_mesh_compression`，
+//!   入口显式拒绝并提示未链接解码器；meshopt 等其它压缩扩展同样不支持）、
+//!   骨骼蒙皮计算（JOINTS/WEIGHTS 仅透传，不做 skinning）、morph target。
+//!   动画剪辑元数据由 [`parse_glb_clips_mapped`] 单独解析（不随网格导入自动播放）。
 
 use super::asset::{
     AnimationInfo, EmbeddedImage, GlbImport, MeshBinding, PbrMaterial, SkinInfo,
@@ -40,6 +44,83 @@ pub fn load_glb(bytes: &[u8]) -> Result<Vec<CpuMesh>> {
 /// 完整导入：几何 + PBR 材质 + 内嵌图像 + 骨骼/动画元数据。
 pub fn load_glb_full(bytes: &[u8]) -> Result<GlbImport> {
     parse_glb(bytes)
+}
+
+/// 解析文本 glTF 2.0（`.gltf`）。
+///
+/// 与 [`load_glb_full`] 共用同一套几何/材质/图像逻辑（[`parse_gltf_document`]），
+/// 区别只在容器：文本 JSON 没有 BIN chunk，外部 `buffers[].uri`（如 `scene.bin`）
+/// 与外部 `images[].uri` 由 `resolve` 按源文件目录读取。
+///
+/// - `data:` URI 照旧 base64 解码；
+/// - 外部 buffer 读不到 → 返回**点名文件**的可读错误（不静默、不跨 buffer 复用）；
+/// - 外部图片读不到/解码失败 → 不致命：对应 [`EmbeddedImage::decode_error`]
+///   记录原因，烘焙层回退占位纹理/纯色（调用方应把原因写进 dependencies）。
+///
+/// `resolve` 入参是 JSON 里的原始 URI（可能是相对路径、percent-encoded 或带
+/// query/fragment），返回文件字节；读不到返回 `None`。调用方通常用 `.gltf`
+/// 所在目录拼接相对路径。
+pub fn load_gltf_text(
+    json: &str,
+    resolve: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Result<GlbImport> {
+    let gltf: Value = serde_json::from_str(json.trim())
+        .map_err(|e| AssetError::Format(format!("gltf JSON 解析失败: {e}")))?;
+    if let Some(version) = gltf
+        .get("asset")
+        .and_then(|a| a.get("version"))
+        .and_then(Value::as_str)
+    {
+        if !version.starts_with("2") {
+            return Err(AssetError::Unsupported(format!(
+                "仅支持 glTF 2.0，检测到 asset.version={version}"
+            )));
+        }
+    }
+    reject_draco_if_present(&gltf)?;
+    // 文本 glTF 没有 BIN chunk：无 uri 的 buffer 会在这里报“数据不足”。
+    let buffers = parse_buffers_with(&gltf, &[], resolve)?;
+    parse_gltf_document(&gltf, buffers, Some(resolve))
+}
+
+/// 显式拒绝 Draco 压缩网格。
+///
+/// 仓库没有链接任何 Draco 解码器（无 `draco` 依赖、无 `KHR_draco_mesh_compression`
+/// 解码分支）。压缩后的 POSITION accessor 不挂 bufferView，若不提前拦截，会在
+/// accessor 解析处抛出误导性的“accessor 无 bufferView（sparse 不支持）”。
+/// 这里在入口给出可操作的准确文案。判定：`extensionsRequired` 声明，或任一
+/// primitive 自带 `KHR_draco_mesh_compression` 扩展。
+fn reject_draco_if_present(gltf: &Value) -> Result<()> {
+    let required = gltf
+        .get("extensionsRequired")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .any(|v| v.as_str() == Some("KHR_draco_mesh_compression"))
+        })
+        .unwrap_or(false);
+    let mut primitive_uses = false;
+    if let Some(meshes) = gltf.get("meshes").and_then(Value::as_array) {
+        'outer: for m in meshes {
+            if let Some(prims) = m.get("primitives").and_then(Value::as_array) {
+                for p in prims {
+                    if p.get("extensions")
+                        .and_then(|e| e.get("KHR_draco_mesh_compression"))
+                        .is_some()
+                    {
+                        primitive_uses = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    if required || primitive_uses {
+        return Err(AssetError::Unsupported(
+            "不支持 KHR_draco_mesh_compression：当前引擎未链接 Draco 解码器，无法解码 Draco 压缩网格；请在导出端关闭 Draco 压缩，或改用未压缩 GLB/OBJ".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_glb(bytes: &[u8]) -> Result<GlbImport> {
@@ -89,18 +170,30 @@ fn parse_glb(bytes: &[u8]) -> Result<GlbImport> {
         .map_err(|e| AssetError::Format(format!("GLB JSON 非 UTF-8: {e}")))?;
     let gltf: Value = serde_json::from_str(json_str.trim())
         .map_err(|e| AssetError::Format(format!("GLB JSON 解析失败: {e}")))?;
+    reject_draco_if_present(&gltf)?;
 
     let bin = bin_bytes.unwrap_or(&[]);
+    let buffers = parse_buffers(&gltf, bin)?;
+    parse_gltf_document(&gltf, buffers, None)
+}
 
-    let ctx = GltfCtx {
-        gltf: &gltf,
-        buffers: parse_buffers(&gltf, bin)?,
-    };
+/// 拿到 `gltf` JSON 与已解析 buffers 之后的统一文档解析：
+/// 图像 / PBR 材质 / 骨骼动画统计 / 节点世界矩阵 / 网格图元 → [`GlbImport`]。
+///
+/// GLB 容器路径与文本 glTF 路径（[`load_gltf_text`]）共用本函数，
+/// 避免两份几何/材质逻辑漂移。`image_resolver` 仅文本 glTF 传 `Some`
+/// （读取相对 URI 的外部图片）；GLB 传 `None`，外部图片维持“占位 + 错误原因”。
+fn parse_gltf_document(
+    gltf: &Value,
+    buffers: Vec<Vec<u8>>,
+    image_resolver: Option<&dyn Fn(&str) -> Option<Vec<u8>>>,
+) -> Result<GlbImport> {
+    let ctx = GltfCtx { gltf, buffers };
 
     // 内嵌图像（先于材质：baseColorTexture 经 textures.source 指向 images）。
-    let images = parse_images(&ctx)?;
+    let images = parse_images(&ctx, image_resolver)?;
     // PBR 材质（baseColor/roughness/metallic/贴图绑定）。
-    let pbr_materials = parse_materials(&gltf, &images);
+    let pbr_materials = parse_materials(gltf, &images);
     // 骨骼与动画元数据（只统计；不做蒙皮/动画播放）。
     let skins = parse_skins(&gltf);
     let animations = parse_animations(&gltf);
@@ -307,8 +400,13 @@ fn read_buffer_view_bytes(ctx: &GltfCtx, bv_idx: usize) -> Result<Vec<u8>> {
     Ok(buf[off..end].to_vec())
 }
 
-/// 解析 images[]：内嵌 bufferView / data URI；PNG 立即解码，JPEG/WebP 登记缺口。
-fn parse_images(ctx: &GltfCtx) -> Result<Vec<EmbeddedImage>> {
+/// 解析 images[]：bufferView / data URI / 外部相对 URI（需 `resolve`）；
+/// PNG/JPEG 立即解码，WebP/未知格式/外部文件缺失登记为 `decode_error`
+/// （占位纹理，不致命、不 panic）。
+fn parse_images(
+    ctx: &GltfCtx,
+    resolve: Option<&dyn Fn(&str) -> Option<Vec<u8>>>,
+) -> Result<Vec<EmbeddedImage>> {
     let Some(arr) = ctx.gltf.get("images").and_then(Value::as_array) else {
         return Ok(Vec::new());
     };
@@ -326,7 +424,8 @@ fn parse_images(ctx: &GltfCtx) -> Result<Vec<EmbeddedImage>> {
             .unwrap_or("")
             .to_string();
 
-        // 取原始字节：bufferView 优先，其次 data URI。
+        // 取原始字节：bufferView 优先，其次 data URI，最后外部相对 URI（resolver）。
+        let mut fetch_error: Option<String> = None;
         let bytes: Option<Vec<u8>> = if let Some(bv) = img.get("bufferView").and_then(Value::as_u64)
         {
             Some(read_buffer_view_bytes(ctx, bv as usize)?)
@@ -343,11 +442,28 @@ fn parse_images(ctx: &GltfCtx) -> Result<Vec<EmbeddedImage>> {
                     )));
                 }
                 Some(base64_decode(b64.trim())?)
+            } else if let Some(resolve) = resolve {
+                // 文本 glTF：相对路径由调用方按源文件目录读取；读不到不致命，
+                // 记录原因并回退占位纹理（见下方 decode_error）。
+                match resolve(uri) {
+                    Some(raw) => Some(raw),
+                    None => {
+                        fetch_error = Some(format!(
+                            "外部图像 `{uri}` 无法读取（文件缺失/目录不可用）；已回退占位纹理/纯色"
+                        ));
+                        None
+                    }
+                }
             } else {
-                // 外部文件 URI：烘焙器只拿到 GLB 字节，无法解析相对路径。
+                // GLB 纯字节路径：没有目录解析器，外部 URI 无法读取。
+                fetch_error = Some(
+                    "外部 URI 图像在 GLB 纯字节路径下无法解析（请改用文本 .gltf 入口或内嵌 data URI）"
+                        .into(),
+                );
                 None
             }
         } else {
+            fetch_error = Some("图像既无 bufferView 也无 uri".into());
             None
         };
 
@@ -359,9 +475,9 @@ fn parse_images(ctx: &GltfCtx) -> Result<Vec<EmbeddedImage>> {
                 width: 0,
                 height: 0,
                 rgba: None,
-                decode_error: Some(
-                    "外部 URI 图像或无 bufferView：v1 仅支持 GLB 内嵌图像".into(),
-                ),
+                decode_error: Some(fetch_error.unwrap_or_else(|| {
+                    "图像无可用字节（bufferView/uri 均缺失）".into()
+                })),
             });
             continue;
         };
@@ -577,6 +693,7 @@ fn node_name(nodes: &[Value], i: usize) -> String {
 /// 无 skin 时返回空 Rig（调用方据此判定“无骨骼”）。
 pub fn parse_glb_rig(bytes: &[u8]) -> Result<Rig> {
     let (gltf, bin) = split_glb_chunks(bytes)?;
+    reject_draco_if_present(&gltf)?;
     let ctx = GltfCtx {
         gltf: &gltf,
         buffers: parse_buffers(&gltf, &bin)?,
@@ -1177,7 +1294,24 @@ fn read_f32(bytes: &[u8], o: usize, ct: u32, normalized: bool) -> Result<f32> {
     Ok(v)
 }
 
+/// GLB 路径的 buffer 解析：data URI 或 BIN chunk；外部 URI 直接报错
+/// （GLB 容器没有源文件目录，resolver 恒为 `None`）。
 fn parse_buffers(gltf: &Value, bin: &[u8]) -> Result<Vec<Vec<u8>>> {
+    parse_buffers_with(gltf, bin, &|_| None)
+}
+
+/// 解析 `buffers[]`（GLB 与文本 glTF 共用）。
+///
+/// - `data:` URI：base64 解码；
+/// - 无 `uri`：取 GLB BIN chunk（`bin`；文本 glTF 传空切片，缺字节会明确报错）；
+/// - 其它 URI（相对/绝对路径）：调用 `resolve(uri)` 读字节；读不到返回**点名
+///   文件**的可读错误。每个 buffer 独立解析，绝不把同一个 bin 复用给多个 buffer。
+fn parse_buffers_with(
+    gltf: &Value,
+    bin: &[u8],
+    resolve: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Result<Vec<Vec<u8>>>
+{
     let Some(buffers) = gltf.get("buffers").and_then(Value::as_array) else {
         return Ok(Vec::new());
     };
@@ -1203,20 +1337,36 @@ fn parse_buffers(gltf: &Value, bin: &[u8]) -> Result<Vec<Vec<u8>>> {
                 let decoded = base64_decode(b64.trim())?;
                 if decoded.len() < len {
                     return Err(AssetError::Format(format!(
-                        "buffer {i} data URI 解码长度不足"
+                        "buffer {i} data URI 解码长度不足（需要 {len}B，实际 {}B）",
+                        decoded.len()
                     )));
                 }
                 out.push(decoded);
             } else {
-                return Err(AssetError::Unsupported(format!(
-                    "buffer {i} 使用外部 URI {uri}，v1 不支持（请把 .bin 内嵌进 GLB）"
-                )));
+                // 外部 URI：文本 glTF 由调用方按源目录解析；GLB 路径 resolver 恒 None。
+                match resolve(uri) {
+                    Some(bytes) => {
+                        if bytes.len() < len {
+                            return Err(AssetError::Format(format!(
+                                "buffer {i} 外部文件 `{uri}` 长度不足：需要 {len}B，实际 {}B",
+                                bytes.len()
+                            )));
+                        }
+                        out.push(bytes[..len].to_vec());
+                    }
+                    None => {
+                        return Err(AssetError::Format(format!(
+                            "buffer {i} 引用的外部文件 `{uri}` 无法读取（文件缺失/目录不可用/URI 非法）；\
+                             文本 .gltf 请用 load_gltf_text 并提供源文件目录解析，GLB 请把 .bin 内嵌为 data URI"
+                        )));
+                    }
+                }
             }
         } else {
             // 无 uri：默认指向 GLB BIN chunk。
             if bin.len() < len {
                 return Err(AssetError::Format(format!(
-                    "buffer {i} BIN 长度不足（{len} > {}）",
+                    "buffer {i} 数据不足：需要 {len}B，可用 BIN 仅 {}B（文本 glTF 必须用 uri 引用外部 .bin 或 data: URI）",
                     bin.len()
                 )));
             }
@@ -1583,5 +1733,138 @@ mod tests {
     #[test]
     fn rejects_bad_magic() {
         assert!(load_glb(b"not a glb file at all").is_err());
+    }
+
+    /// 最小三角形 BIN：3 个 f32 顶点 + 3 个 u16 索引（42B）。
+    fn tri_bin() -> Vec<u8> {
+        let mut bin = Vec::new();
+        for p in [[0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        for i in [0u16, 1, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        bin
+    }
+
+    fn b64_encode(input: &[u8]) -> String {
+        const T: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(T[((n >> 18) & 63) as usize] as char);
+            out.push(T[((n >> 12) & 63) as usize] as char);
+            if chunk.len() >= 2 {
+                out.push(T[((n >> 6) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() >= 3 {
+                out.push(T[(n & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    /// 构造最小文本 glTF。`buffer_uri=None` 时 buffer 不带 uri（用于报错路径）；
+    /// `material_color=Some([r,g,b,a])` 时写 baseColorFactor。
+    fn tri_gltf_json(buffer_uri: Option<&str>, material_color: Option<[f32; 4]>) -> String {
+        let len = tri_bin().len();
+        let uri_field = match buffer_uri {
+            Some(u) => format!(r#","uri":"{u}""#),
+            None => String::new(),
+        };
+        let color_field = match material_color {
+            Some(c) => format!(
+                r#","pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},{}]}}"#,
+                c[0], c[1], c[2], c[3]
+            ),
+            None => String::new(),
+        };
+        format!(
+            r#"{{
+              "asset": {{"version":"2.0"}},
+              "buffers": [{{"byteLength":{len}{uri_field}}}],
+              "bufferViews": [
+                {{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}},
+                {{"buffer":0,"byteOffset":36,"byteLength":6,"target":34963}}
+              ],
+              "accessors": [
+                {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                {{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}}
+              ],
+              "materials": [{{"name":"red"{color_field}}}],
+              "meshes": [{{"name":"tri","primitives":[{{
+                "attributes":{{"POSITION":0}},"indices":1,"material":0,"mode":4
+              }}]}}],
+              "nodes": [{{"mesh":0}}],
+              "scenes": [{{"nodes":[0]}}]
+            }}"#,
+            len = len,
+            uri_field = uri_field,
+            color_field = color_field
+        )
+    }
+
+    #[test]
+    fn load_gltf_text_data_uri_triangle() {
+        let b64 = b64_encode(&tri_bin());
+        let json = tri_gltf_json(
+            Some(&format!("data:application/octet-stream;base64,{b64}")),
+            Some([1.0, 0.0, 0.0, 1.0]),
+        );
+        let import = load_gltf_text(&json, &|_| None).expect("data URI gltf 应解析成功");
+        assert_eq!(import.meshes.len(), 1);
+        let m = &import.meshes[0];
+        assert_eq!(m.name, "tri");
+        assert_eq!(m.positions.len(), 3);
+        assert_eq!(m.indices.len(), 3);
+        assert_eq!(m.triangle_count(), 1);
+        assert_eq!(m.material, "red");
+        assert_eq!(import.bindings.len(), 1);
+        assert_eq!(import.bindings[0].material_name, "red");
+        assert!((import.materials[0].base_color[0] - 1.0).abs() < 1e-6);
+        assert!((import.materials[0].base_color[1]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn load_gltf_text_external_bin_and_missing_file_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "becf-gltf-extbin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("scene.bin"), tri_bin()).unwrap();
+
+        let json = tri_gltf_json(Some("scene.bin"), None);
+        let dir_for_closure = dir.clone();
+        let resolve = |uri: &str| std::fs::read(dir_for_closure.join(uri)).ok();
+
+        let import = load_gltf_text(&json, &resolve).expect("外部 .bin 应解析成功");
+        assert_eq!(import.meshes.len(), 1);
+        assert_eq!(import.meshes[0].positions.len(), 3);
+        assert_eq!(import.meshes[0].triangle_count(), 1);
+
+        // 缺文件：错误必须点名 scene.bin，绝不静默或复用其它 buffer。
+        let err = load_gltf_text(&json, &|_| None).expect_err("缺外部 .bin 必须报错");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("scene.bin"),
+            "错误信息应点名缺失文件，实际：{msg}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

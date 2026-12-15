@@ -31,6 +31,23 @@ fn main() {
         std::process::exit(code);
     }
 
+    // --build / --check-cs / --build-level / --inspect-level / --help：
+    // 打包与关卡容器 CLI 在引擎侧（becf_engine::pack），launcher 只转发，
+    // 不自己解析 build.json、不自己拼 cargo 命令（三入口共用一份实现）。
+    if args.iter().any(|a| {
+        a == "--build"
+            || a == "--check-cs"
+            || a == "--build-level"
+            || a == "--inspect-level"
+            || a == "--guide"
+            || a == "--help"
+            || a == "-help"
+            || a == "-h"
+            || a == "/?"
+    }) {
+        std::process::exit(forward_pack(&args));
+    }
+
     let start_in_editor = !args.iter().any(|a| a == "--play" || a == "-p");
 
     let dll = args
@@ -68,11 +85,56 @@ fn main() {
     }
 }
 
+/// 把 `--build` 参数原样转给 `mainstream.dll` 的 `becf_pack_cli`。
+fn forward_pack(args: &[String]) -> i32 {
+    let dll = args
+        .iter()
+        .position(|a| a == "--dll")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_else(|| "mainstream.dll".to_string());
+    let dll_c = format!("{dll}\0");
+    unsafe {
+        let handle = LoadLibraryA(dll_c.as_ptr() as *const u8);
+        if handle.is_null() {
+            eprintln!("becf: 找不到 {dll}，--build 需要 mainstream.dll 与 becf.exe 同目录");
+            return 3;
+        }
+        let sym = GetProcAddress(handle, b"becf_pack_cli\0".as_ptr() as *const u8);
+        if sym.is_null() {
+            eprintln!("becf: {dll} 没有导出 becf_pack_cli（版本过旧，请重新编译）");
+            return 4;
+        }
+        let f: unsafe extern "C" fn(i32, *const *const u8) -> i32 = std::mem::transmute(sym);
+        let owned: Vec<std::ffi::CString> = args
+            .iter()
+            .map(|a| std::ffi::CString::new(a.as_str()).unwrap_or_else(|_| std::ffi::CString::new("").unwrap()))
+            .collect();
+        let ptrs: Vec<*const u8> = owned.iter().map(|c| c.as_ptr() as *const u8).collect();
+        f(ptrs.len() as i32, ptrs.as_ptr())
+    }
+}
+
 #[cfg(not(windows))]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = maybe_validate(&args) {
         std::process::exit(code);
+    }
+
+    // --build / --check-cs / --build-level / --inspect-level：打包与关卡 CLI 转发。
+    if args.iter().any(|a| {
+        a == "--build"
+            || a == "--check-cs"
+            || a == "--build-level"
+            || a == "--inspect-level"
+            || a == "--guide"
+            || a == "--help"
+            || a == "-help"
+            || a == "-h"
+            || a == "/?"
+    }) {
+        std::process::exit(forward_pack(&args));
     }
     eprintln!("becf 启动器目前只支持 Windows（LoadLibrary + mainstream.dll）");
 }

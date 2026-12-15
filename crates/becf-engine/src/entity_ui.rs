@@ -1,6 +1,6 @@
 //! D2 线：实体-组件交互命令层 + 层级/组件面板行数据 + 命中测试。
 //!
-//! # 边界（见 `组件边界核对`）
+//! # 边界（见 `docs/port/核对/D2-已读清单.md`）
 //!
 //! - 本模块**不直接绘制**：行结构与命中矩形产出后，由 B 线在 `editor.rs`/`ui.rs`
 //!   用 `Ui::tree_row` / `Ui::prop_row` / `Ui::button_named` 画出来。
@@ -14,7 +14,7 @@
 //! - 命令层是**纯逻辑**：[`EntityCommand::apply`] 先做完全部校验再改状态，
 //!   任何错误都不产生半改（原子性）；设置类命令重复执行幂等。
 //! - Unity 语义（Main Camera 唯一、同实体多组件、脚本挂实体、depth/layerMask）
-//!   是第 19 轮分工 §3（`组件边界约定`）
+//!   是第 19 轮分工 §3（`docs/port/第19轮-五路+D线分工与文件所有权.md:39-51`）
 //!   要求的**引擎新增能力**，不是 engine 原作行为（原作仅单相机，见已读清单 §3）。
 //!
 //! 字体测量：文本截断统一走 `crate::ui::ellipsize_text_by_width`（ui.rs:169-193），
@@ -112,7 +112,7 @@ pub const LABEL_COL_W: f32 = 74.0;
 
 pub use crate::component::ComponentKind;
 
-use crate::component::{self, FieldType, FieldValue};
+use crate::component::{self, FieldDef, FieldType, FieldValue};
 
 /// 组件在实体上的精确定位：`CompRef::of(kind, index)` 是唯一映射入口。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +131,34 @@ pub enum CompRef {
     /// D21 刚体（质量/阻尼/角阻尼/受重力/运动学/冻结旋转）；与 `Physics`
     /// 各自独立存储，`Physics` 是宿主侧的物理体参数，别混用。
     Rigidbody(usize),
+    /// P0-E 体积云（范围/密度/颜色/风）；渲染走 GPU 片层积分（L0）。
+    VolumeCloud(usize),
+    /// Unity `AudioListener`（场景唯一，index 恒 0）。
+    AudioListener(usize),
+    /// Unity `Animator`（场景唯一，index 恒 0）。
+    Animator(usize),
+    /// 旧版 Unity `Animation`（场景唯一，index 恒 0）。
+    Animation(usize),
+    /// 2D 精灵（场景唯一，index 恒 0）。
+    Sprite(usize),
+    /// 2D 逐帧动画（场景唯一，index 恒 0）。
+    SpriteAnimation(usize),
+    /// 2D 碰撞体（每实体可多个）。
+    Collider2D(usize),
+    /// 2D 刚体（场景唯一，index 恒 0）。
+    Rigidbody2D(usize),
+    /// 2D 瓦片地图（场景唯一，index 恒 0）。
+    Tilemap(usize),
+    /// 2D 动画状态机（场景唯一，index 恒 0）。
+    Animator2D(usize),
+    /// 2D 精灵矩形遮罩（场景唯一，index 恒 0）。
+    SpriteMask(usize),
+    /// P0-FX 天空（每实体可多个）。
+    Sky(usize),
+    /// P0-FX 水面（每实体可多个）。
+    Water(usize),
+    /// P0-FX 程序化网格（岩石/棕榈，每实体可多个）。
+    ProceduralMesh(usize),
 }
 
 impl CompRef {
@@ -149,6 +177,20 @@ impl CompRef {
             ComponentKind::Particle => CompRef::Particle(index),
             ComponentKind::Physics => CompRef::Physics(index),
             ComponentKind::Rigidbody => CompRef::Rigidbody(index),
+            ComponentKind::VolumeCloud => CompRef::VolumeCloud(index),
+            ComponentKind::AudioListener => CompRef::AudioListener(index),
+            ComponentKind::Animator => CompRef::Animator(index),
+            ComponentKind::Animation => CompRef::Animation(index),
+            ComponentKind::Sprite => CompRef::Sprite(index),
+            ComponentKind::SpriteAnimation => CompRef::SpriteAnimation(index),
+            ComponentKind::Collider2D => CompRef::Collider2D(index),
+            ComponentKind::Rigidbody2D => CompRef::Rigidbody2D(index),
+            ComponentKind::Tilemap => CompRef::Tilemap(index),
+            ComponentKind::Animator2D => CompRef::Animator2D(index),
+            ComponentKind::SpriteMask => CompRef::SpriteMask(index),
+            ComponentKind::Sky => CompRef::Sky(index),
+            ComponentKind::Water => CompRef::Water(index),
+            ComponentKind::ProceduralMesh => CompRef::ProceduralMesh(index),
         }
     }
 
@@ -166,6 +208,20 @@ impl CompRef {
             CompRef::Particle(_) => ComponentKind::Particle,
             CompRef::Physics(_) => ComponentKind::Physics,
             CompRef::Rigidbody(_) => ComponentKind::Rigidbody,
+            CompRef::VolumeCloud(_) => ComponentKind::VolumeCloud,
+            CompRef::AudioListener(_) => ComponentKind::AudioListener,
+            CompRef::Animator(_) => ComponentKind::Animator,
+            CompRef::Animation(_) => ComponentKind::Animation,
+            CompRef::Sprite(_) => ComponentKind::Sprite,
+            CompRef::SpriteAnimation(_) => ComponentKind::SpriteAnimation,
+            CompRef::Collider2D(_) => ComponentKind::Collider2D,
+            CompRef::Rigidbody2D(_) => ComponentKind::Rigidbody2D,
+            CompRef::Tilemap(_) => ComponentKind::Tilemap,
+            CompRef::Animator2D(_) => ComponentKind::Animator2D,
+            CompRef::SpriteMask(_) => ComponentKind::SpriteMask,
+            CompRef::Sky(_) => ComponentKind::Sky,
+            CompRef::Water(_) => ComponentKind::Water,
+            CompRef::ProceduralMesh(_) => ComponentKind::ProceduralMesh,
         }
     }
 
@@ -182,6 +238,14 @@ impl CompRef {
             | CompRef::Physics(i)
             | CompRef::Rigidbody(i) => i,
             CompRef::Transform | CompRef::Mesh => 0,
+            CompRef::VolumeCloud(i) => i,
+            CompRef::AudioListener(i) => i,
+            CompRef::Animator(i) | CompRef::Animation(i) => i,
+            CompRef::Sprite(i) | CompRef::SpriteAnimation(i) => i,
+            CompRef::Collider2D(i) | CompRef::Rigidbody2D(i) => i,
+            CompRef::Tilemap(i) | CompRef::Animator2D(i) => i,
+            CompRef::SpriteMask(i) => i,
+            CompRef::Sky(i) | CompRef::Water(i) | CompRef::ProceduralMesh(i) => i,
         }
     }
 }
@@ -428,7 +492,7 @@ impl EditorModel {
     }
 
     /// 从 new_parent 沿父链上溯是否会遇到 id（防环）。
-    fn would_cycle(&self, id: EntityId, new_parent: Option<EntityId>) -> bool {
+    pub fn would_cycle(&self, id: EntityId, new_parent: Option<EntityId>) -> bool {
         let mut cur = new_parent;
         let mut guard = 0;
         while let Some(p) = cur {
@@ -803,6 +867,8 @@ impl EntityCommand {
                         event: event.to_string(),
                         path: path.to_string(),
                         line: 0,
+                        enabled: true,
+                        
                     });
                 }
                 Ok(())
@@ -841,7 +907,42 @@ impl EntityCommand {
                     }
                 }
                 // set_parent 内部会做同样的成环保护并 rebuild_hierarchy。
+                // K（2026-12-14 3D 收口）：改父必须**保持世界变换不变**（Unity 语义），
+                // 否则层级拖拽会让实体在屏幕上跳走。这里先记世界位姿，改父后按
+                // 「父世界位姿的逆」反解局部 pos/yaw 写回（scale 保持局部不变）。
+                let before = model.world.world_transform(*entity);
                 model.world.set_parent(*entity, *new_parent);
+                if let Some((wpos, wyaw, _wscale)) = before {
+                    let (lpos, lyaw) = match new_parent {
+                        Some(p) => match model.world.world_transform(*p) {
+                            Some((ppos, pyaw, pscale)) => {
+                                let dx = wpos[0] - ppos[0];
+                                let dy = wpos[1] - ppos[1];
+                                let dz = wpos[2] - ppos[2];
+                                let (sy, cy) = pyaw.sin_cos();
+                                let sx = if pscale[0].abs() < 1e-6 { 1.0 } else { pscale[0] };
+                                let sy_ = if pscale[1].abs() < 1e-6 { 1.0 } else { pscale[1] };
+                                let sz = if pscale[2].abs() < 1e-6 { 1.0 } else { pscale[2] };
+                                // 正变换：世界 = 父pos + R(pyaw)·(局部pos * 父scale)，
+                                // 先把位移按父 scale 反缩放，再乘 R(-pyaw) 才是局部值。
+                                let a = dx / sx;
+                                let b = dz / sz;
+                                (
+                                    [cy * a - sy * b, dy / sy_, sy * a + cy * b],
+                                    wyaw - pyaw,
+                                )
+                            }
+                            // 父世界位姿取不到（父链断开）：保留原局部值不硬写。
+                            None => return Ok(()),
+                        },
+                        // 挂回根：世界 = 局部，直接写世界位姿。
+                        None => (wpos, wyaw),
+                    };
+                    if let Some(e) = model.entity_mut(*entity) {
+                        e.transform.pos = lpos;
+                        e.transform.yaw = lyaw;
+                    }
+                }
                 Ok(())
             }
 
@@ -1154,37 +1255,11 @@ impl CommandHistory {
 // 层级树行数据 + 命中测试
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// 层级图标（B 线映射到 `crate::game::ItemKind` 后用 editor.rs:680 着色）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HierIcon {
-    Root,
-    Group,
-    Mesh,
-    Camera,
-    Script,
-    Other,
-}
-
-impl HierIcon {
-    /// 优先按组件，其次按 D1 逻辑类型/子节点（与 engine item_kind 近似，game.rs:2432）。
-    pub fn of(e: &crate::entity::Entity, has_children: bool) -> Self {
-        if e.mesh.is_some() || e.kind == EntityKind::Mesh {
-            HierIcon::Mesh
-        } else if !e.cameras.is_empty() || e.kind == EntityKind::Camera {
-            HierIcon::Camera
-        } else if !e.scripts.is_empty() {
-            HierIcon::Script
-        } else if has_children || e.kind == EntityKind::Group || e.kind == EntityKind::Root {
-            if e.parent.is_none() && e.kind == EntityKind::Root {
-                HierIcon::Root
-            } else {
-                HierIcon::Group
-            }
-        } else {
-            HierIcon::Other
-        }
-    }
-}
+/// 层级图标（P0-ICON：与 [`crate::icon_registry::IconKind`] 一一对应）。
+///
+/// 历史问题：`Light` 不在枚举里，平行光/点光在 Hierarchy 只剩一个灰点，
+/// 与「任何组件都必须能看出是什么」冲突。现在树行图标直接复用组件图标注册表。
+pub type HierIcon = crate::icon_registry::IconKind;
 
 /// 一行层级数据（矩形为窗口逻辑像素，y 向下，与 `Rect::contains` 一致）。
 #[derive(Clone, Debug, PartialEq)]
@@ -1207,6 +1282,8 @@ pub struct HierLayout {
     pub rows: Vec<HierRowView>,
     /// 内容总高（供滚动条；含折叠/越界行）。
     pub content_h: f32,
+    /// Hierarchy 面板矩形（命中判定/右键作用域用）。
+    pub panel: Rect,
 }
 
 /// 层级显示名规则（复刻 entity.rs:485-488）。
@@ -1229,6 +1306,7 @@ pub fn layout_hierarchy<F>(
     body: Rect,
     selected: &[EntityId],
     expanded: &HashSet<EntityId>,
+    scroll: f32,
     mut measure: F,
 ) -> HierLayout
 where
@@ -1262,10 +1340,16 @@ where
     walk(world, None, 0, expanded, &mut visible, &mut total);
 
     let mut rows = Vec::with_capacity(visible.len());
-    let mut y = body.y + HIER_TOP_PAD;
+    // H（2026-12-14）：按 scroll 偏移生成行；完全滚出面板上方的行跳过不建，
+    // 越过面板底部的行 break（与旧的裁切一致，但现在可以从中间开始）。
+    let mut y = body.y + HIER_TOP_PAD - scroll.max(0.0);
     for (id, depth) in visible {
         if y + HIER_ROW_H > body.bottom() {
             break;
+        }
+        if y + HIER_ROW_H < body.y {
+            y += HIER_ROW_H;
+            continue;
         }
         let e = match world.get(id) {
             Some(e) if e.active => e,
@@ -1294,7 +1378,7 @@ where
             entity: id,
             depth,
             name,
-            icon: HierIcon::of(e, has_kids),
+            icon: crate::icon_registry::main_icon(e),
             expandable: has_kids,
             expanded: expanded.contains(&id),
             selected: selected.contains(&id),
@@ -1308,6 +1392,9 @@ where
     HierLayout {
         rows,
         content_h: HIER_TOP_PAD + total as f32 * HIER_ROW_H,
+        // 面板矩形（含标题栏）。右键菜单要先判断「鼠标是否真的在 Hierarchy 面板里」，
+        // 否则面板外的右键会被 hit_hierarchy 当成 Blank 抢走（Project 面板右键失灵）。
+        panel: Rect::new(body.x, body.y - HIER_TOP_PAD, body.w, body.h + HIER_TOP_PAD),
     }
 }
 
@@ -1320,6 +1407,11 @@ pub enum HierHit {
 
 /// 纯几何命中：先箭头后整行（与 ui.rs:840 同序）。
 pub fn hit_hierarchy(layout: &HierLayout, point: Vec2) -> HierHit {
+    // H：面板外不命中。滚动后行矩形可能还在面板外的坐标上，
+    // 不加这道门会把面板下面的点误判成某一行。
+    if !layout.panel.contains(point) {
+        return HierHit::Miss;
+    }
     for r in &layout.rows {
         if let Some(a) = r.arrow {
             if a.contains(point) {
@@ -1559,6 +1651,10 @@ pub struct InspectorCard {
     /// schema 声明了 `enabled` 布尔字段时为 Some(当前值)；Transform 等为 None。
     pub enabled: Option<bool>,
     pub enabled_rect: Option<Rect>,
+    /// 该组件只有数据、运行时未实现（标题行显示「数据组件（未运行）」）。
+    pub data_only: bool,
+    /// 卡片内的模块小标题（空 = 平铺，不画分组）。
+    pub modules: Vec<InspectorModuleHeader>,
     pub fields: Vec<InspectorFieldRow>,
 }
 
@@ -1663,6 +1759,9 @@ where
         };
 
         let mut fields = Vec::new();
+        let mut modules: Vec<InspectorModuleHeader> = Vec::new();
+        let modular = schema_is_modular(kind);
+        let mut cur_module: Option<&'static str> = None;
         cy += COMP_ROW_H;
         for f in sch.fields.iter() {
             // `enabled` 由卡片头部勾选框编辑，不重复出现在字段体里。
@@ -1672,6 +1771,17 @@ where
             let Some(value) = component::get_field(e, kind, index, f.name) else {
                 continue;
             };
+            if modular {
+                let m = field_module(f);
+                if cur_module != Some(m) {
+                    modules.push(InspectorModuleHeader {
+                        label: m.to_string(),
+                        rect: Rect::new(x + 8.0, cy, width - 16.0, MODULE_HEADER_H),
+                    });
+                    cy += MODULE_HEADER_H;
+                    cur_module = Some(m);
+                }
+            }
             let row = Rect::new(x + 12.0, cy, width - 12.0, FIELD_SUBROW_H);
             let area = Rect::new(
                 row.x + LABEL_COL_W,
@@ -1750,6 +1860,8 @@ where
             main,
             enabled,
             enabled_rect,
+            data_only: is_data_only(kind),
+            modules,
             fields,
         });
     }
@@ -1966,10 +2078,96 @@ pub struct AddMenuLayout {
     pub search: Rect,
     pub headers: Vec<AddMenuHeader>,
     pub items: Vec<AddMenuItem>,
+    /// G（2026-12-14）：内容总高（搜索框 + 标题 + 全部项，未裁切）。
+    /// 面板高度 clamp 到 `min(content_h, 窗口底 − anchor.bottom − 8)`。
+    pub content_h: f32,
+    /// 当前滚动偏移（px，向下为正）。行矩形的 y 已经减过它。
+    pub scroll: f32,
 }
 
 const ADD_MENU_SEARCH_H: f32 = 22.0;
 const ADD_MENU_HEADER_H: f32 = 18.0;
+
+/// Inspector 卡片内「模块小标题」行高（Unity Particle 的 Main/Emission/… 口径）。
+pub const MODULE_HEADER_H: f32 = 16.0;
+
+/// 运行时**没有**实现消费点的组件：Inspector 标题行标「数据组件（未运行）」，
+/// 不冒充已支持。
+///
+/// 依据（`crates/becf-engine/src`，2026-12-13 实测）：`scene_runtime.rs` 只推进
+/// `Transform/Mesh/Camera/Script/Collider`，`ui_runtime.rs` 只消费 `Ui`；Particle 在
+/// `headless_edit.rs:1473` 明确「无粒子推进与绘制」，Rigidbody/Physics/Audio 全仓无
+/// 运行时消费点。
+///
+/// **API 需求（已回报 Main）**：应由 `ComponentSchema` 提供 `runtime: bool`，编辑器改为
+/// 直接读 schema；这里只是编辑器侧清单，不碰组件数据层。
+pub const DATA_ONLY_KINDS: &[ComponentKind] = &[
+    ComponentKind::Particle,
+    ComponentKind::Rigidbody,
+    ComponentKind::Physics,
+    ComponentKind::Audio,
+    // 阶段一：Animator/Animation 仅完成数据注册与 .bscene 往返；姿态采样内核
+    // （crate::skinning）已就绪，但 scene_runtime/editor_render 的播放与绘制接线
+    // 在下一阶段，故 Inspector 如实标注「数据组件（未运行）」。
+    ComponentKind::Animator,
+    ComponentKind::Animation,
+];
+
+/// 该组件是否「只有数据、运行时未实现」。
+pub fn is_data_only(kind: ComponentKind) -> bool {
+    DATA_ONLY_KINDS.contains(&kind)
+}
+
+/// Unity Particle 模块化口径的模块名：Main / Emission / Shape / Velocity / Color /
+/// Size / Rotation / Noise / Renderer。
+///
+/// 分组来自**字段名前缀**（`emission_rate` → Emission），无前缀字段归 Main。粒子模块化
+/// 升级后只要字段按 `<模块>_<字段>` 命名，检查器就会自动出现对应模块小标题，不需要改
+/// 编辑器代码。
+///
+/// **API 需求（已回报 Main）**：`component::FieldDef` 目前没有 `group` 字段，等引擎补上
+/// 后本函数改成直接返回 `def.group`，前缀表即可删除。
+pub fn field_module(def: &FieldDef) -> &'static str {
+    let name = def.name;
+    // 只有「<模块>.<字段>」/「<模块>_<字段>」这种带分隔符的名字才算模块前缀；
+    // 老扁平字段（`rate`/`size`/`color` 裸名）一律归 Main，避免误判。
+    let Some(sep) = name.find(['.', '_']) else {
+        return "Main";
+    };
+    match &name[..sep] {
+        "main" => "Main",
+        "emission" => "Emission",
+        "shape" => "Shape",
+        "vel" | "velocity" => "Velocity over Lifetime",
+        "col" | "color" => "Color over Lifetime",
+        "size" => "Size over Lifetime",
+        "rot" | "rotation" => "Rotation over Lifetime",
+        "noise" => "Noise",
+        "render" | "renderer" => "Renderer",
+        _ => "Main",
+    }
+}
+
+/// 字段表是否跨多个模块（只有单模块时保持平铺，避免每张卡片都多一行小标题）。
+pub fn schema_is_modular(kind: ComponentKind) -> bool {
+    let mut first: Option<&'static str> = None;
+    for f in component::schema(kind).fields.iter() {
+        let m = field_module(f);
+        match first {
+            None => first = Some(m),
+            Some(f0) if f0 != m => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 卡片内的一条模块小标题行。
+#[derive(Clone, Debug, PartialEq)]
+pub struct InspectorModuleHeader {
+    pub label: String,
+    pub rect: Rect,
+}
 
 /// 计算添加组件下拉（anchor=“+ 添加组件”按钮）。
 ///
@@ -1981,14 +2179,15 @@ pub fn layout_add_menu(
     open: bool,
     entity: Option<EntityId>,
     query: &str,
+    scroll: f32,
+    screen_bottom: f32,
 ) -> AddMenuLayout {
     let mut items = Vec::new();
     let mut headers = Vec::new();
-    let panel = if open {
-        Rect::new(anchor.x, anchor.bottom() + 2.0, anchor.w, 10.0)
-    } else {
-        anchor
-    };
+    let panel_x = anchor.x;
+    let panel_y = anchor.bottom() + 2.0;
+    let panel_top = if open { panel_y } else { anchor.y };
+    let panel = Rect::new(panel_x, panel_top, anchor.w, 10.0);
     let search = Rect::new(panel.x + 2.0, panel.y + 2.0, panel.w - 4.0, ADD_MENU_SEARCH_H);
 
     if open {
@@ -2020,11 +2219,20 @@ pub fn layout_add_menu(
             visible.push((kind, enabled, reason));
         }
 
-        let groups: &[&str] = &[
-            "变换", "渲染", "相机", "脚本", "界面", "物理", "音频", "地形",
-        ];
-        let mut y = panel.y + ADD_MENU_SEARCH_H + 4.0;
-        for &g in groups {
+        // 分组标题按注册表顺序（`ComponentKind::all()` = `MENU_ORDER`）**动态收集**：
+        // 引擎新增组件或新分组会自动出现在菜单里，这里不再硬编码组件项或组名。
+        let mut groups: Vec<&'static str> = Vec::new();
+        for (kind, _, _) in &visible {
+            let g = component::component_group(*kind);
+            if !groups.contains(&g) {
+                groups.push(g);
+            }
+        }
+        // G：滚动偏移只作用于**行**（搜索框固定在面板顶），
+        // 行矩形 y 已是"屏幕上的位置"，超出面板的部分由绘制侧裁剪。
+        let scroll = scroll.max(0.0);
+        let mut y = panel.y + ADD_MENU_SEARCH_H + 4.0 - scroll;
+        for &g in &groups {
             let group_items: Vec<(ComponentKind, bool, Option<String>)> = visible
                 .iter()
                 .filter(|(k, _, _)| component::component_group(*k) == g)
@@ -2040,21 +2248,25 @@ pub fn layout_add_menu(
             y += ADD_MENU_HEADER_H;
             for (kind, enabled, reason) in group_items {
                 let rect = Rect::new(panel.x + 2.0, y, panel.w - 4.0, ADD_MENU_ITEM_H);
-            items.push(AddMenuItem {
-                kind,
-                label: kind.as_str().to_string(),
-                rect,
-                enabled,
-                disabled_reason: reason,
-            });
-            y += ADD_MENU_ITEM_H;
+                items.push(AddMenuItem {
+                    kind,
+                    label: kind.as_str().to_string(),
+                    rect,
+                    enabled,
+                    disabled_reason: reason,
+                });
+                y += ADD_MENU_ITEM_H;
+            }
         }
-    }
+        let content_h = (y + scroll - panel.y + 2.0).max(ADD_MENU_SEARCH_H + 6.0);
+        // G：面板高度 = min(内容高, 可用高度)。可用高度 = 窗口底 − 面板顶 − 8。
+        // 旧实现直接按内容撑高，组件一多就顶出屏幕，屏幕外的项永远点不到。
+        let avail_h = (screen_bottom - panel.y - 8.0).max(ADD_MENU_SEARCH_H + 6.0);
         let panel = Rect::new(
             panel.x,
             panel.y,
             panel.w,
-            (y - panel.y + 2.0).max(ADD_MENU_SEARCH_H + 6.0),
+            content_h.min(avail_h).max(ADD_MENU_SEARCH_H + 6.0),
         );
         return AddMenuLayout {
             anchor,
@@ -2063,6 +2275,8 @@ pub fn layout_add_menu(
             search,
             headers,
             items,
+            content_h,
+            scroll,
         };
     }
 
@@ -2073,6 +2287,8 @@ pub fn layout_add_menu(
         search,
         headers,
         items,
+        content_h: 0.0,
+        scroll: 0.0,
     }
 }
 
@@ -2080,8 +2296,13 @@ pub fn hit_add_menu(menu: &AddMenuLayout, point: Vec2) -> Option<ComponentKind> 
     if !menu.open {
         return None;
     }
+    // G：先要求命中点在面板内 —— 滚动后行矩形可能在面板外（被裁掉不画），
+    // 那些行绝不能被点到（用户看到的是"点了没反应/点到了面板下面的东西"）。
+    if !menu.panel.contains(point) {
+        return None;
+    }
     for it in &menu.items {
-        if it.enabled && it.rect.contains(point) {
+        if it.enabled && it.rect.contains(point) && menu.panel.contains(it.rect.center()) {
             return Some(it.kind);
         }
     }
@@ -2359,7 +2580,7 @@ mod tests {
 
         // 层级布局不再出现已删除实体。
         let body = Rect::new(0.0, 0.0, 200.0, 400.0);
-        let layout = layout_hierarchy(&m, body, &[], &HashSet::new(), |s| s.len() as f32);
+        let layout = layout_hierarchy(&m, body, &[], &HashSet::new(), 0.0, |s| s.len() as f32);
         assert!(layout.rows.is_empty());
 
         // 重复删除报错。
@@ -2468,6 +2689,129 @@ mod tests {
         assert!(err.contains("脚本槽"), "实际：{err}");
     }
 
+    /// K（3D 收口）：层级拖拽改父必须保持**世界变换不变** —— 把子实体拖进
+    /// 一个带位移/旋转/缩放的父实体下，改父前后世界位置与朝向一致；再拖回根也一致。
+    #[test]
+    fn reparent_preserves_world_transform() {
+        let mut m = EditorModel::new("s");
+        m.apply(&EntityCommand::CreateEntity {
+            name: "玩家".into(),
+            parent: None,
+        })
+        .unwrap();
+        let player = m.last_created.unwrap();
+        m.apply(&EntityCommand::SetTransform {
+            entity: player,
+            pos: [3.0, 2.0, -1.5],
+            yaw: 0.7,
+            scale: [2.0, 1.0, 0.5],
+        })
+        .unwrap();
+        m.apply(&EntityCommand::CreateEntity {
+            name: "EnemyAI_1".into(),
+            parent: None,
+        })
+        .unwrap();
+        let enemy = m.last_created.unwrap();
+        m.apply(&EntityCommand::SetTransform {
+            entity: enemy,
+            pos: [-4.0, 1.25, 6.5],
+            yaw: -0.3,
+            scale: [1.0, 1.0, 1.0],
+        })
+        .unwrap();
+
+        let world_before = m.world.world_transform(enemy).unwrap();
+
+        // 拖到 Player 下：世界位姿不变，局部位姿被反解。
+        m.apply(&EntityCommand::Reparent {
+            entity: enemy,
+            new_parent: Some(player),
+        })
+        .unwrap();
+        assert_eq!(m.entity(enemy).unwrap().parent, Some(player));
+        let world_after = m.world.world_transform(enemy).unwrap();
+        for i in 0..3 {
+            assert!(
+                (world_before.0[i] - world_after.0[i]).abs() < 1e-4,
+                "世界位置必须不变：{:?} vs {:?}",
+                world_before.0,
+                world_after.0
+            );
+        }
+        assert!(
+            (world_before.1 - world_after.1).abs() < 1e-4,
+            "世界朝向必须不变：{} vs {}",
+            world_before.1,
+            world_after.1
+        );
+        // 局部值确实被改了（不是"没生效"的假通过）。
+        assert_ne!(m.entity(enemy).unwrap().transform.pos, [-4.0, 1.25, 6.5]);
+
+        // 再拖回根：世界位姿仍不变。
+        m.apply(&EntityCommand::Reparent {
+            entity: enemy,
+            new_parent: None,
+        })
+        .unwrap();
+        assert_eq!(m.entity(enemy).unwrap().parent, None);
+        let world_root = m.world.world_transform(enemy).unwrap();
+        for i in 0..3 {
+            assert!(
+                (world_before.0[i] - world_root.0[i]).abs() < 1e-4,
+                "拖回根后世界位置必须不变：{:?} vs {:?}",
+                world_before.0,
+                world_root.0
+            );
+        }
+        assert!((world_before.1 - world_root.1).abs() < 1e-4);
+    }
+
+    /// K：禁止把实体拖到自己或自己的后代下（成环），且失败时不得留下半改状态。
+    #[test]
+    fn reparent_rejects_cycle_without_mutating() {
+        let mut m = EditorModel::new("s");
+        m.apply(&EntityCommand::CreateEntity {
+            name: "A".into(),
+            parent: None,
+        })
+        .unwrap();
+        let a = m.last_created.unwrap();
+        m.apply(&EntityCommand::CreateEntity {
+            name: "B".into(),
+            parent: Some(a),
+        })
+        .unwrap();
+        let b = m.last_created.unwrap();
+        m.apply(&EntityCommand::CreateEntity {
+            name: "C".into(),
+            parent: Some(b),
+        })
+        .unwrap();
+        let c = m.last_created.unwrap();
+
+        let ca = m.entity(c).unwrap().transform.clone();
+        let err = m
+            .apply(&EntityCommand::Reparent {
+                entity: a,
+                new_parent: Some(c),
+            })
+            .unwrap_err();
+        assert!(err.contains("后代") || err.contains("环"), "实际：{err}");
+        assert_eq!(m.entity(a).unwrap().parent, None);
+        assert_eq!(m.entity(c).unwrap().transform.pos, ca.pos);
+
+        // 自己挂自己：明确报错。
+        let err = m
+            .apply(&EntityCommand::Reparent {
+                entity: b,
+                new_parent: Some(b),
+            })
+            .unwrap_err();
+        assert!(err.contains("自己"), "实际：{err}");
+        assert_eq!(m.entity(b).unwrap().parent, Some(a));
+    }
+
     #[test]
     fn hierarchy_layout_and_hit_test() {
         let mut m = EditorModel::new("s");
@@ -2486,7 +2830,7 @@ mod tests {
 
         let body = Rect::new(0.0, 0.0, 200.0, 400.0);
         let expanded = HashSet::from([root]);
-        let layout = layout_hierarchy(&m, body, &[child], &expanded, |s| {
+        let layout = layout_hierarchy(&m, body, &[child], &expanded, 0.0, |s| {
             s.chars().count() as f32 * 7.0
         });
         assert_eq!(layout.rows.len(), 2);
@@ -2511,7 +2855,7 @@ mod tests {
         );
 
         let collapsed = HashSet::new();
-        let layout2 = layout_hierarchy(&m, body, &[], &collapsed, |s| {
+        let layout2 = layout_hierarchy(&m, body, &[], &collapsed, 0.0, |s| {
             s.chars().count() as f32 * 7.0
         });
         assert_eq!(layout2.rows.len(), 1);
@@ -2529,11 +2873,11 @@ mod tests {
         let cube = m.last_created.unwrap();
         let anchor = Rect::new(10.0, 300.0, 180.0, 24.0);
 
-        let menu = layout_add_menu(&m, anchor, true, None, "");
+        let menu = layout_add_menu(&m, anchor, true, None, "", 0.0, 900.0);
         assert_eq!(menu.items.len(), ComponentKind::all().len());
         assert!(menu.items.iter().all(|i| !i.enabled));
 
-        let menu = layout_add_menu(&m, anchor, true, Some(cube), "");
+        let menu = layout_add_menu(&m, anchor, true, Some(cube), "", 0.0, 900.0);
         let by = |k| menu.items.iter().find(|i| i.kind == k).unwrap();
         assert!(!by(ComponentKind::Transform).enabled);
         assert!(!by(ComponentKind::Mesh).enabled);
@@ -2553,7 +2897,7 @@ mod tests {
         let tr_rect = by(ComponentKind::Transform).rect;
         assert_eq!(hit_add_menu(&menu, tr_rect.center()), None);
 
-        let closed = layout_add_menu(&m, anchor, false, Some(cube), "");
+        let closed = layout_add_menu(&m, anchor, false, Some(cube), "", 0.0, 900.0);
         assert_eq!(hit_add_menu(&closed, anchor.center()), None);
     }
 
@@ -2633,7 +2977,7 @@ mod tests {
         let anchor = Rect::new(10.0, 300.0, 180.0, 24.0);
 
         // 六种新组件都能从同一个下拉里加（菜单项来自注册表）。
-        let menu = layout_add_menu(&m, anchor, true, Some(cube), "");
+        let menu = layout_add_menu(&m, anchor, true, Some(cube), "", 0.0, 900.0);
         for k in [
             ComponentKind::Light,
             ComponentKind::Ui,
@@ -2665,7 +3009,7 @@ mod tests {
         .unwrap();
 
         // 唯一组件加过就禁用；多实例组件仍可用。
-        let menu = layout_add_menu(&m, anchor, true, Some(cube), "");
+        let menu = layout_add_menu(&m, anchor, true, Some(cube), "", 0.0, 900.0);
         let by = |k| menu.items.iter().find(|i| i.kind == k).unwrap();
         assert!(!by(ComponentKind::Ui).enabled);
         assert!(by(ComponentKind::Light).enabled);
@@ -3094,11 +3438,11 @@ mod tests {
         let cube = m.last_created.unwrap();
         let anchor = Rect::new(10.0, 300.0, 180.0, 24.0);
 
-        let all = layout_add_menu(&m, anchor, true, Some(cube), "");
+        let all = layout_add_menu(&m, anchor, true, Some(cube), "", 0.0, 900.0);
         assert!(!all.headers.is_empty());
         assert_eq!(all.items.len(), ComponentKind::all().len());
 
-        let searched = layout_add_menu(&m, anchor, true, Some(cube), "camera");
+        let searched = layout_add_menu(&m, anchor, true, Some(cube), "camera", 0.0, 900.0);
         assert_eq!(searched.items.len(), 1);
         assert_eq!(searched.items[0].kind, ComponentKind::Camera);
         assert!(searched
@@ -3107,8 +3451,109 @@ mod tests {
             .any(|h| h.label == component::component_group(ComponentKind::Camera)));
 
         // 无匹配时菜单为空，但搜索框矩形仍在。
-        let empty = layout_add_menu(&m, anchor, true, Some(cube), "没有这种组件");
+        let empty = layout_add_menu(&m, anchor, true, Some(cube), "没有这种组件", 0.0, 900.0);
         assert!(empty.items.is_empty());
         assert!(empty.search.w > 0.0);
     }
+
+    #[test]
+    fn hierarchy_scroll_reaches_last_row_of_100() {
+        let mut m = EditorModel::new("big_scene");
+        for i in 0..100 {
+            m.apply(&EntityCommand::CreateEntity {
+                name: format!("E{i:02}"),
+                parent: None,
+            })
+            .unwrap();
+        }
+        let body = Rect::new(0.0, 0.0, 260.0, 200.0);
+        let empty = HashSet::new();
+        let top = layout_hierarchy(&m, body, &[], &empty, 0.0, |s| s.len() as f32);
+        assert!(
+            top.content_h > body.h,
+            "100 行({}) 应高于可视区({})",
+            top.content_h,
+            body.h
+        );
+        assert!(!top.rows.is_empty());
+
+        // 滚到底：最后一行落在可视区内且能选中。
+        let max_scroll = (top.content_h - body.h).max(0.0);
+        let bottom = layout_hierarchy(&m, body, &[], &empty, max_scroll, |s| s.len() as f32);
+        let last = bottom.rows.last().cloned().expect("底端应有行");
+        assert!(
+            body.contains(last.row.center()),
+            "滚到底后最后一行在可视区外: {:?}",
+            last.row
+        );
+        assert_eq!(
+            hit_hierarchy(&bottom, last.row.center()),
+            HierHit::Select(last.entity)
+        );
+        // 第 100 行（末行）确实出现在底端视图里（显示名带 scene_id 后缀）。
+        assert!(last.name.starts_with("E99"), "末行应是 E99，实为 {}", last.name);
+
+        // 面板外一律不命中（滚动后的行矩形不许被点到）。
+        assert_eq!(
+            hit_hierarchy(&bottom, Vec2::new(120.0, -40.0)),
+            HierHit::Miss
+        );
+    }
+
+    #[test]
+    fn add_menu_scroll_reaches_last_group_and_clamps_height() {
+        let m = cube_model();
+        let cube = m.last_created.unwrap();
+        // 锚点放在贴近窗口底部的位置：可用高度很小，必须 clamp 面板高度。
+        let anchor = Rect::new(10.0, 700.0, 200.0, 24.0);
+        let top = layout_add_menu(&m, anchor, true, Some(cube), "", 0.0, 900.0);
+        let avail = 900.0 - top.panel.y - 8.0;
+        assert!(
+            top.panel.h <= avail + 0.01,
+            "面板高度未 clamp: h={} avail={avail}",
+            top.panel.h
+        );
+        assert!(
+            top.content_h > top.panel.h,
+            "内容({}) 应高于可视({})，否则测不出滚动",
+            top.content_h,
+            top.panel.h
+        );
+
+        // 滚到底：最后一项必须落在面板内且能被 hit_add_menu 命中。
+        let max_scroll = (top.content_h - top.panel.h).max(0.0);
+        let bottom = layout_add_menu(&m, anchor, true, Some(cube), "", max_scroll, 900.0);
+        assert_eq!(bottom.scroll, max_scroll, "滚动应夹紧到 content_h − view_h");
+        // 取最后一条**可用**项（Transform 之类每实体唯一、已存在则 disabled，不算可点目标）。
+        let last = bottom
+            .items
+            .iter()
+            .filter(|i| i.enabled)
+            .next_back()
+            .cloned()
+            .expect("至少一个可用组件项");
+        assert!(
+            bottom.panel.contains(last.rect.center()),
+            "滚到底后最后一项仍在面板外: {:?} panel={:?}",
+            last.rect,
+            bottom.panel
+        );
+        assert_eq!(hit_add_menu(&bottom, last.rect.center()), Some(last.kind));
+
+        // 顶部时第一条可用项也在面板内（回归：旧实现顶出屏幕外点不到）。
+        let first = top
+            .items
+            .iter()
+            .find(|i| i.enabled)
+            .cloned()
+            .expect("至少一个可用组件项");
+        assert!(top.panel.contains(first.rect.center()));
+        assert_eq!(hit_add_menu(&top, first.rect.center()), Some(first.kind));
+
+        // 面板外的坐标绝不能命中任何项（裁剪后的行不许被点）。
+        let outside = Vec2::new(last.rect.center().x, bottom.panel.bottom() + 40.0);
+        assert_eq!(hit_add_menu(&bottom, outside), None);
+    }
 }
+
+

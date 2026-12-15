@@ -2,7 +2,6 @@
 //!
 //! 打包产物由 `bfpack --libs ... -o libs.bin` 生成，构建时通过
 //! `include_bytes!` 嵌入 Secondaryflow.dll；运行期不依赖外部 `.becflib`。
-//! 公开引擎仓库只带空容器；游戏专用库由私有项目提供，不进入引擎。
 
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;

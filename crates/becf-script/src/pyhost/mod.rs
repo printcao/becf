@@ -16,11 +16,12 @@ use std::sync::{Arc, OnceLock};
 use becf_json::Json;
 
 mod bridge;
+mod component_bridge;
 mod convert;
 mod embed;
 mod error;
 mod ffi;
-mod script;
+pub mod script;
 mod timeout;
 
 use ffi::GilGuard;
@@ -321,13 +322,13 @@ fn load_from_path(path: &Path) -> Result<Arc<PyFlowClient>, String> {
     if reg_rc != 0 {
         return Err(format!(
             "[Unsupported] pyflow_register_host 失败 rc={reg_rc} path={}",
-            path.display()
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("pyflow.dll")
         ));
     }
 
     eprintln!(
         "[py] backend=pyflow path={} version={actual} init={init_rc} register_host={reg_rc}",
-        path.display()
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("pyflow.dll")
     );
     Ok(client)
 }

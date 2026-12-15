@@ -13,7 +13,6 @@ becf-gpu = { workspace = true }
 # 音频段（AUD1）与 Ogg/Opus 解码的唯一实现在 becf-assets::audio，引擎复用同一份代码。
 becf-assets = { workspace = true }
 winit = { workspace = true }
-softbuffer = { workspace = true }
 # 音频后端（2026-12-11 用户批准，解码器按实测替换）：opus-pure=Ogg/Opus 纯 Rust 解码（源资产实测为 Opus，lewton 解不了），cpal=WASAPI 输出。
 # 两者均静态链入 mainstream.dll，不产生外部 exe/dll，不涉及 pyflow.dll。
 cpal = { workspace = true }
@@ -22,3 +21,13 @@ cpal = { workspace = true }
 default = []
 # 正式版：只编译窗口+帧循环+游戏，物理不含编辑器/项目中心/打包面板。
 game-only = []
+
+# 2026-12-15 Android 接线：softbuffer 0.4.6 无 Android 后端（其 backend_dispatch
+# 在 android 上为空枚举，E0392/E0004），故仅在非 android 目标编译；Android 走自建
+# EGL 直显后端（见 src/android_egl.rs 与 play.rs 的 cfg 分支）。PC 依赖树逐字不变。
+[target.'cfg(not(target_os = "android"))'.dependencies]
+softbuffer = { workspace = true }
+
+# Android 开启 winit 的 NativeActivity 后端（EventLoopBuilderExtAndroid）。
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { workspace = true, features = ["android-native-activity"] }

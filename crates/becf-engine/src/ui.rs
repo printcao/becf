@@ -216,9 +216,34 @@ pub struct Ui<'a> {
     pub font: &'a mut FontSet,
     pub input: &'a Input,
     pub st: &'a mut UiState,
+    /// 可选：接上 `UiBatch` 后，文字改由「图集 + 逐字四边形」出口绘制
+    /// （GPU 侧一次批提交）。`None` 时保持旧的 `FontSet` 直接 blit 行为。
+    pub atlas: Option<&'a mut becf_gpu::text_atlas::TextAtlas>,
+    pub batch: Option<&'a mut becf_gpu::ui_batch::UiBatch>,
+    /// 文字光晕层（`--halo` 的 HUD 版）。`Some(u)` 时 `text_ex` 在正身下垫
+    /// `HALO_LAYERS` 三层暗色副本；`u` 是设计单位→像素比例。
+    /// 默认 `None`（与旧行为一致），由 `BECF_UI_HALO=1` 打开。
+    pub halo_u: Option<f32>,
 }
 
 impl<'a> Ui<'a> {
+    /// `BECF_UI_HALO=1` → 文字光晕比例（只读一次环境变量）。
+    ///
+    /// 光晕是「HUD 文字可读性」的现行入口：`UiBatch::text_ex` 的 `halo_u`。
+    fn halo_from_env() -> Option<f32> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            std::env::var("BECF_UI_HALO")
+                .map(|v| v != "0" && !v.is_empty())
+                .unwrap_or(false)
+        });
+        if on {
+            Some(1.0)
+        } else {
+            None
+        }
+    }
+
     pub fn new(
         fb: &'a mut Framebuffer,
         font: &'a mut FontSet,
@@ -230,7 +255,54 @@ impl<'a> Ui<'a> {
             font,
             input,
             st,
+            atlas: None,
+            batch: None,
+            halo_u: Self::halo_from_env(),
         }
+    }
+
+    /// 接上文字四边形出口（`ui-text` 线的正式路径）：之后 [`Self::text`]/[`Self::text_a`]
+    /// 走 `UiBatch::text_ex`，不再逐字 `FontSet::draw_alpha` 进主帧。
+    ///
+    /// 为什么还留 `None` 分支：编辑器 chrome 与 HUD 都在用 `Ui`，一次全切会让
+    /// 「接线错」和「着色错」混在一起；先用等价性回归证明两条出口一致再切。
+    pub fn with_glyph_quads(
+        mut self,
+        atlas: &'a mut becf_gpu::text_atlas::TextAtlas,
+        batch: &'a mut becf_gpu::ui_batch::UiBatch,
+    ) -> Self {
+        self.atlas = Some(atlas);
+        self.batch = Some(batch);
+        self
+    }
+
+    /// 打开文字光晕（设计单位→像素比例 `u`）。只影响四边形出口；`fontset` 回落路径
+    /// 没有光晕能力，保持原样。
+    pub fn with_text_halo(mut self, u: f32) -> Self {
+        self.halo_u = Some(u);
+        self
+    }
+
+    /// 本帧走过的文字出口（日志用）：`"quads"` / `"fontset"`。
+    pub fn text_path(&self) -> &'static str {
+        if self.atlas.is_some() && self.batch.is_some() {
+            "quads"
+        } else {
+            "fontset"
+        }
+    }
+
+    /// 真正发文字：优先四边形出口，未接线时回落 `FontSet`。
+    fn emit_text(&mut self, x: f32, y: f32, s: &str, px: f32, c: Color, a: u8) {
+        if let (Some(atlas), Some(batch)) = (self.atlas.as_deref_mut(), self.batch.as_deref_mut()) {
+            batch.text_ex(
+                self.fb, atlas, self.font, x, y, s, px, c & 0x00FF_FFFF, a, false,
+                self.halo_u, // 光晕比例：`with_text_halo` 给，默认 None（无光晕）
+                true,
+            );
+            return;
+        }
+        self.font.draw_alpha(self.fb, x, y, s, px, c, a);
     }
 
     pub fn mouse(&self) -> Vec2 {
@@ -274,11 +346,11 @@ impl<'a> Ui<'a> {
     // ---------- 基础绘制 ----------
 
     pub fn text(&mut self, x: f32, y: f32, s: &str, px: f32, c: Color) {
-        self.font.draw(self.fb, x, y, s, px, c);
+        self.emit_text(x, y, s, px, c, 255);
     }
 
     pub fn text_a(&mut self, x: f32, y: f32, s: &str, px: f32, c: Color, a: u8) {
-        self.font.draw_alpha(self.fb, x, y, s, px, c, a);
+        self.emit_text(x, y, s, px, c, a);
     }
 
     pub fn text_w(&mut self, s: &str, px: f32) -> f32 {
@@ -287,17 +359,17 @@ impl<'a> Ui<'a> {
 
     pub fn text_center(&mut self, cx: f32, y: f32, s: &str, px: f32, c: Color) {
         let w = self.font.measure(s, px);
-        self.font.draw(self.fb, cx - w * 0.5, y, s, px, c);
+        self.emit_text(cx - w * 0.5, y, s, px, c, 255);
     }
 
     pub fn text_right(&mut self, rx: f32, y: f32, s: &str, px: f32, c: Color) {
         let w = self.font.measure(s, px);
-        self.font.draw(self.fb, rx - w, y, s, px, c);
+        self.emit_text(rx - w, y, s, px, c, 255);
     }
 
     pub fn text_ellipsis(&mut self, x: f32, y: f32, max_w: f32, s: &str, px: f32, c: Color) {
         let fitted = ellipsize_text_by_width(s, max_w, |text| self.font.measure(text, px));
-        self.font.draw(self.fb, x, y, &fitted, px, c);
+        self.emit_text(x, y, &fitted, px, c, 255);
     }
 
     /// 按实际字符宽度换行；中文按字符而不是 UTF-8 字节计算。
@@ -1126,3 +1198,304 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod glyph_quad_equiv {
+    //! 文字出口等价性回归：`FontSet` 直接 blit（旧）vs `UiBatch` 逐字四边形（新）。
+    //!
+    //! 判定口径（固定样本 + 三档字号）：
+    //! - 平均像素差 ≤ 6（0–255 通道）
+    //! - 差 >64 的像素占比 ≤ 1.5%
+    //! 超了就是接线错（坐标/UV/alpha/预乘），不许放过。
+
+    use super::*;
+    use becf_core::color;
+    use becf_core::framebuffer::Framebuffer;
+    use becf_core::text::FontSet;
+    use becf_gpu::text_atlas::TextAtlas;
+    use becf_gpu::ui_batch::UiBatch;
+
+    const SAMPLE: &str = "任务卡  击败 3 只野猫  Win 1200  中文混排 ABC xyz 坠星之子";
+
+    struct Diff {
+        mean: f64,
+        max: u32,
+        over64: usize,
+        total: usize,
+    }
+
+    fn diff(a: &Framebuffer, b: &Framebuffer) -> Diff {
+        let mut sum = 0u64;
+        let mut max = 0u32;
+        let mut over64 = 0usize;
+        for i in 0..a.pixels.len().min(b.pixels.len()) {
+            let (pa, pb) = (a.pixels[i], b.pixels[i]);
+            let d = ((pa >> 16) & 0xFF).abs_diff((pb >> 16) & 0xFF)
+                + ((pa >> 8) & 0xFF).abs_diff((pb >> 8) & 0xFF)
+                + (pa & 0xFF).abs_diff(pb & 0xFF);
+            let d = d / 3;
+            sum += d as u64;
+            max = max.max(d);
+            if d > 64 {
+                over64 += 1;
+            }
+        }
+        Diff {
+            mean: sum as f64 / a.pixels.len().max(1) as f64,
+            max,
+            over64,
+            total: a.pixels.len(),
+        }
+    }
+
+    // 2026-12-15：**接线已通、等价已逐像素对齐**。定位到两个独立原因：
+    //   ① `UiBatch::quad_uv` 的顶点没 floor：字号 24 时 gy=29.68、12 时 29.84，
+    //      四边形顶边落在 29.84 → 光栅化首个覆盖行是 30，整字纵向 +1px。
+    //      改成 `gy = (baseline - ymin - h).floor()` 后 bbox 完全一致。
+    //   ② 两三角共用斜边：像素中心恰好落在斜边上时两个三角都接受（容差 -1e-4），
+    //      该像素被混合两次 → 斜线上一条孤立偏亮的“重影”。第二三角斜边内移亚像素后消失。
+    // 两处修完后单字「任」12/24px 逐像素最大差 0；本用例整段样本同样 0。
+    #[test]
+    fn text_path_matches_fontset_within_threshold() {
+        let mut font_old = FontSet::load_system();
+        let mut font_new = FontSet::load_system();
+        if !font_old.is_ok() {
+            eprintln!("跳过：本机没有系统字体");
+            return;
+        }
+        let (w, h) = (760usize, 300usize);
+        let mut a = Framebuffer::new(w, h);
+        a.clear(color::rgb(0x12, 0x14, 0x1A));
+        let mut b = Framebuffer::new(w, h);
+        b.clear(color::rgb(0x12, 0x14, 0x1A));
+
+        let tiers = [(12.0f32, 10.0f32), (24.0, 40.0), (48.0, 80.0)];
+        for (px, y) in tiers {
+            font_old.draw(&mut a, 10.0, y, SAMPLE, px, color::WHITE);
+        }
+
+        let mut atlas = TextAtlas::new();
+        let mut batch = UiBatch::new();
+        let input = Input::default();
+        let mut st = UiState::new();
+        {
+            let mut ui = Ui::new(&mut b, &mut font_new, &input, &mut st)
+                .with_glyph_quads(&mut atlas, &mut batch);
+            assert_eq!(ui.text_path(), "quads", "接上四边形出口后必须走 quads");
+            for (px, y) in tiers {
+                ui.text(10.0, y, SAMPLE, px, color::WHITE);
+            }
+            assert_eq!(batch.dropped, 0, "不允许有放不进图集的字形");
+        }
+
+        let d = diff(&a, &b);
+        let ratio = d.over64 as f64 * 100.0 / d.total as f64;
+        eprintln!(
+            "[ui-equiv] mean={:.2} max={} over64={} ({:.3}%) quads={} glyphs={}",
+            d.mean, d.max, d.over64, ratio, batch.quads, batch.glyphs
+        );
+
+        // 落盘证据（失败时也能看）
+        let dir = r"E:\becf\docs\2d\shots\sdf\ui-equiv";
+        let _ = a.save_png(&format!(r"{dir}\old-fontset.png"));
+        let _ = b.save_png(&format!(r"{dir}\new-quads.png"));
+        let mut dpx = Framebuffer::new(w, h);
+        for i in 0..w * h {
+            let (pa, pb) = (a.pixels[i], b.pixels[i]);
+            let dr = ((pa >> 16) & 0xFF).abs_diff((pb >> 16) & 0xFF) as u32;
+            let dg = ((pa >> 8) & 0xFF).abs_diff((pb >> 8) & 0xFF) as u32;
+            let db = (pa & 0xFF).abs_diff(pb & 0xFF) as u32;
+            let m = dr.max(dg).max(db);
+            dpx.pixels[i] = if m > 64 {
+                0x00FF_3030
+            } else if m > 16 {
+                0x00C0_8020
+            } else if m > 0 {
+                0x0040_4020
+            } else {
+                0x0000_0000
+            };
+        }
+        let _ = dpx.save_png(&format!(r"{dir}\diff.png"));
+
+        assert!(d.mean <= 0.0, "平均像素差 {:.2} 必须为 0（行为等价）", d.mean);
+        assert_eq!(d.max, 0, "逐像素最大差必须为 0（残差只能是 0，有差即为接线错）");
+        assert_eq!(d.over64, 0, "不允许存在大差像素");
+    }
+}
+
+#[cfg(test)]
+mod glyph_anatomy {
+    use super::*;
+    use becf_core::color;
+    use becf_core::framebuffer::Framebuffer;
+    use becf_core::text::FontSet;
+    use becf_gpu::text_atlas::TextAtlas;
+    use becf_gpu::ui_batch::UiBatch;
+    /// 单字解剖：同一字、同一坐标、同一底色，旧 `FontSet::draw_alpha` vs 新 `UiBatch`。
+    /// 只打印数字（bbox / 每行最大差 / 差量分桶），不写断言——先把原因定死。
+    #[test]
+    fn glyph_anatomy_12_and_24() {
+        for px in [12.0f32, 24.0] {
+            let mut fo = FontSet::load_system();
+            let mut fn_ = FontSet::load_system();
+            if !fo.is_ok() {
+                return;
+            }
+            let (w, h) = (80usize, 80usize);
+            let bg = color::rgb(0x12, 0x14, 0x1A);
+            let mut a = Framebuffer::new(w, h);
+            a.clear(bg);
+            let mut b = Framebuffer::new(w, h);
+            b.clear(bg);
+            let (x, y) = (20.0f32, 30.0f32);
+            fo.draw_alpha(&mut a, x, y, "任", px, color::WHITE, 255);
+            // 口径直读：两条路径各自的 (xmin, ymin, h) 与算出来的 gy
+            let ratio_o = fo.ascent_ratio;
+            if let Some(g) = fo.glyph_bitmap('任', px) {
+                let base = y + px * ratio_o;
+                eprintln!(
+                    "[anatomy{px}] old xmin={} ymin={} h={} ascent_ratio={} baseline={:.3} gy={:.3}",
+                    g.xmin, g.ymin, g.h, ratio_o, base, base - g.ymin as f32 - g.h as f32
+                );
+            }
+            let ratio_n = fn_.ascent_ratio;
+            if let Some(g) = fn_.glyph_bitmap('任', px) {
+                let base = y + px * ratio_n;
+                eprintln!(
+                    "[anatomy{px}] new(mirror) xmin={} ymin={} h={} ascent_ratio={} baseline={:.3} gy={:.3}",
+                    g.xmin, g.ymin, g.h, ratio_n, base, base - g.ymin as f32 - g.h as f32
+                );
+            }
+            let mut atlas = TextAtlas::new();
+            let mut batch = UiBatch::new();
+            if let Some(c) = atlas.glyph(&mut fn_, '任', px) {
+                let base = y + px * ratio_n;
+                eprintln!(
+                    "[anatomy{px}] atlas xmin={} ymin={} h={} px={} advance={:.2} gy={:.3} v0={:.5}",
+                    c.xmin, c.ymin, c.h, c.px, c.advance, base - c.ymin as f32 - c.h as f32, c.v0
+                );
+            }
+            let input = Input::default();
+            let mut st = UiState::new();
+            {
+                let mut ui = Ui::new(&mut b, &mut fn_, &input, &mut st)
+                    .with_glyph_quads(&mut atlas, &mut batch);
+                ui.text(x, y, "任", px, color::WHITE);
+            }
+            // bbox：非底色像素
+            let bbox = |f: &Framebuffer| -> (i32, i32, i32, i32) {
+                let (mut x0, mut y0, mut x1, mut y1) = (9999i32, 9999i32, -1i32, -1i32);
+                for yy in 0..h {
+                    for xx in 0..w {
+                        if f.pixels[yy * w + xx] != bg {
+                            x0 = x0.min(xx as i32);
+                            x1 = x1.max(xx as i32);
+                            y0 = y0.min(yy as i32);
+                            y1 = y1.max(yy as i32);
+                        }
+                    }
+                }
+                (x0, y0, x1, y1)
+            };
+            let (ax0, ay0, ax1, ay1) = bbox(&a);
+            let (bx0, by0, bx1, by1) = bbox(&b);
+            eprintln!(
+                "[anatomy{px}] bbox old=({ax0},{ay0})-({ax1},{ay1}) new=({bx0},{by0})-({bx1},{by1}) d=({},{},{},{})",
+                bx0 - ax0, by0 - ay0, bx1 - ax1, by1 - ay1
+            );
+            // 每行最大差 + 分桶
+            let mut buckets = [0usize; 5]; // 0,1-3,4-8,9-64,>64
+            let mut rowmax = Vec::new();
+            for yy in 0..h {
+                let mut m = 0u32;
+                for xx in 0..w {
+                    let i = yy * w + xx;
+                    let (pa, pb) = (a.pixels[i], b.pixels[i]);
+                    let d = ((pa >> 16) & 0xFF)
+                        .abs_diff((pb >> 16) & 0xFF)
+                        .max(((pa >> 8) & 0xFF).abs_diff((pb >> 8) & 0xFF))
+                        .max((pa & 0xFF).abs_diff(pb & 0xFF));
+                    if d > 0 {
+                        let k = if d == 0 {
+                            0
+                        } else if d <= 3 {
+                            1
+                        } else if d <= 8 {
+                            2
+                        } else if d <= 64 {
+                            3
+                        } else {
+                            4
+                        };
+                        buckets[k] += 1;
+                    }
+                    m = m.max(d);
+                }
+                if m > 0 {
+                    rowmax.push((yy, m));
+                }
+            }
+            eprintln!(
+                "[anatomy{px}] 差量分桶 1-3={} 4-8={} 9-64={} >64={} 受影响行={}/{} 最大={}",
+                buckets[1],
+                buckets[2],
+                buckets[3],
+                buckets[4],
+                rowmax.len(),
+                h,
+                rowmax.iter().map(|r| r.1).max().unwrap_or(0)
+            );
+            // 打印受影响区域的行最大差（紧凑一行一个数）
+            let mut s = String::new();
+            for (yy, m) in &rowmax {
+                if *m > 3 {
+                    s.push_str(&format!("{yy}:{m} "));
+                }
+            }
+            eprintln!("[anatomy{px}] 行最大差(>3) {s}");
+            // 逐像素点名：差 >3 的像素坐标 + 两侧 RGB，判断是"少画/多画"还是"值偏了"
+            let mut spots = 0;
+            for yy in 0..h {
+                for xx in 0..w {
+                    let i = yy * w + xx;
+                    let (pa, pb) = (a.pixels[i], b.pixels[i]);
+                    let d = ((pa >> 16) & 0xFF)
+                        .abs_diff((pb >> 16) & 0xFF)
+                        .max(((pa >> 8) & 0xFF).abs_diff((pb >> 8) & 0xFF))
+                        .max((pa & 0xFF).abs_diff(pb & 0xFF));
+                    if d > 3 && spots < 24 {
+                        let cov_note = {
+                let mut fo2 = FontSet::load_system();
+                fo2.glyph_bitmap('任', px).map(|g| {
+                            let gx = 20i32 + g.xmin;
+                            let gy = (y + px * ratio_o - g.ymin as f32 - g.h as f32).floor() as i32;
+                            let (col, row) = (xx as i32 - gx, yy as i32 - gy);
+                            if col >= 0 && row >= 0 && (col as usize) < g.w && (row as usize) < g.h {
+                                g.alpha[row as usize * g.w + col as usize]
+                            } else {
+                                0
+                            }
+                        });
+            };
+                        eprintln!(
+                            "[anatomy{px}]   px({xx},{yy}) old={:02X}{:02X}{:02X} new={:02X}{:02X}{:02X} d={d} src_cov={:?}",
+                            (pa >> 16) & 0xFF,
+                            (pa >> 8) & 0xFF,
+                            pa & 0xFF,
+                            (pb >> 16) & 0xFF,
+                            (pb >> 8) & 0xFF,
+                            pb & 0xFF,
+                            cov_note
+                        );
+                        spots += 1;
+                    }
+                }
+            }
+            let dir = r"E:\becf\docs\2d\shots\sdf\ui-equiv";
+            let _ = a.save_png(&format!(r"{dir}\anatomy-{px}-old.png"));
+            let _ = b.save_png(&format!(r"{dir}\anatomy-{px}-new.png"));
+        }
+    }
+
+}

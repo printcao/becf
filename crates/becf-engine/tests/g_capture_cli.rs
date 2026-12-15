@@ -108,7 +108,7 @@ fn writes_real_png_and_json_without_game_source() {
 
     let mut fb = Framebuffer::new(8, 4);
     let artifacts = session
-        .write_capture(&mut fb, Some(&mut EmptySource), "rust")
+        .write_capture(&mut fb, Some(&mut EmptySource), "rust", None)
         .unwrap();
     assert!(artifacts.png.exists());
     assert!(artifacts.json.exists());

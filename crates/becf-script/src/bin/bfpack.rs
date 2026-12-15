@@ -11,6 +11,10 @@ use becf_script::bundle::{
 };
 use becf_script::container::sha256_hex;
 use becf_script::library::{decode_library, pack_libraries};
+use becf_script::{
+    build_package, compile_source_file, embed_package_file, host_descriptor, parse_files_list,
+    parse_package, read_tail, strip_package_file,
+};
 
 fn file_stem(p: &str) -> String {
     Path::new(p)
@@ -22,6 +26,15 @@ fn file_stem(p: &str) -> String {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // 全脚本内嵌 mainstream.dll 尾块（BECFPKG1 + BECFSCR1）。
+    match args.first().map(String::as_str) {
+        Some("embed-scripts") => return cmd_embed_scripts(&args[1..]),
+        Some("inspect-scripts") => return cmd_inspect_scripts(&args[1..]),
+        Some("strip-scripts") => return cmd_strip_scripts(&args[1..]),
+        _ => {}
+    }
+
     if args.first().map(|s| s == "--libs").unwrap_or(false) {
         return run_libs(&args[1..]);
     }
@@ -269,4 +282,231 @@ fn run_libs(args: &[String]) -> ExitCode {
     }
     println!("bfpack: {} 个库 -> {output} ({} bytes)", libs.len(), packed.len());
     ExitCode::SUCCESS
+}
+
+// ===================== BECFPKG1 / BECFSCR1 脚本内嵌 =====================
+
+/// 解析 `--key value` 与 `--key=value`；返回 (键, 值) 列表。
+fn parse_kv_args(args: &[String]) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(eq) = a.find('=') {
+            let (k, v) = a.split_at(eq);
+            out.push((k.trim_start_matches('-').to_string(), v[1..].to_string()));
+            i += 1;
+        } else if a.starts_with("--") {
+            let key = a.trim_start_matches('-').to_string();
+            let val = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .cloned()
+                .ok_or_else(|| format!("参数 --{key} 缺少值"))?;
+            out.push((key, val));
+            i += 2;
+        } else {
+            return Err(format!("无法识别的参数：{a}"));
+        }
+    }
+    Ok(out)
+}
+
+fn opt_value(kv: &[(String, String)], key: &str) -> Option<String> {
+    kv.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+}
+
+fn cmd_embed_scripts(args: &[String]) -> ExitCode {
+    let kv = match parse_kv_args(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("bfpack embed-scripts: {e}");
+            eprintln!("用法: bfpack embed-scripts --project <P> --files <list.json> --dll <mainstream.dll>");
+            return ExitCode::FAILURE;
+        }
+    };
+    let project = match opt_value(&kv, "project") {
+        Some(p) => p,
+        None => {
+            eprintln!("bfpack embed-scripts: 缺少 --project <项目根目录>");
+            return ExitCode::FAILURE;
+        }
+    };
+    let files_path = match opt_value(&kv, "files") {
+        Some(p) => p,
+        None => {
+            eprintln!("bfpack embed-scripts: 缺少 --files <list.json>");
+            return ExitCode::FAILURE;
+        }
+    };
+    let dll_path = match opt_value(&kv, "dll") {
+        Some(p) => p,
+        None => {
+            eprintln!("bfpack embed-scripts: 缺少 --dll <mainstream.dll>");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let list_text = match fs::read_to_string(&files_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("bfpack embed-scripts: 读取清单 {files_path} 失败：{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let rels = match parse_files_list(&list_text) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("bfpack embed-scripts: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut entries = Vec::with_capacity(rels.len());
+    let mut payload_bytes = 0u64;
+    for rel in &rels {
+        match compile_source_file(Path::new(&project), rel) {
+            Ok(entry) => {
+                payload_bytes += entry.bytes.len() as u64;
+                println!(
+                    "[scripts] compile path={} lang={} artifact={} bytes={}",
+                    entry.path,
+                    entry.lang.as_str(),
+                    entry.lang.artifact(),
+                    entry.bytes.len()
+                );
+                entries.push(entry);
+            }
+            Err(e) => {
+                eprintln!("bfpack embed-scripts: 编译失败 {rel}: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let package = match build_package(&entries) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("bfpack embed-scripts: 打包失败：{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let (total, replaced) = match embed_package_file(Path::new(&dll_path), &package) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("bfpack embed-scripts: 写入尾块失败：{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // 契约行：[scripts] embedded=N bytes=B host=...
+    println!(
+        "[scripts] embedded={} bytes={} host={}",
+        entries.len(),
+        payload_bytes,
+        host_descriptor()
+    );
+    println!(
+        "[scripts] package={} dll={} replaced_old_tail={} dll={}",
+        package.len(),
+        total,
+        replaced,
+        dll_path
+    );
+    ExitCode::SUCCESS
+}
+
+fn cmd_inspect_scripts(args: &[String]) -> ExitCode {
+    let mut dll_path: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--dll" => {
+                i += 1;
+                dll_path = args.get(i).cloned();
+            }
+            other if !other.starts_with('-') => dll_path = Some(other.to_string()),
+            other => {
+                eprintln!("bfpack inspect-scripts: 未知参数 {other}");
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+    let Some(dll_path) = dll_path else {
+        eprintln!("用法: bfpack inspect-scripts <mainstream.dll> [--json]");
+        return ExitCode::FAILURE;
+    };
+
+    let data = match fs::read(&dll_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("bfpack inspect-scripts: 读取 {dll_path} 失败：{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let tail = match read_tail(&data) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("bfpack inspect-scripts: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(pkg_bytes) = tail else {
+        println!("[scripts] inspect dll={dll_path} entries=0 tail=none");
+        return ExitCode::SUCCESS;
+    };
+    let pkg = match parse_package(&pkg_bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("bfpack inspect-scripts: 尾块包解析失败：{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if as_json {
+        println!("{}", pkg.manifest_text());
+        return ExitCode::SUCCESS;
+    }
+
+    println!(
+        "[scripts] inspect dll={dll_path} entries={} package={} payload={}",
+        pkg.entries.len(),
+        pkg.len(),
+        pkg.payload_bytes()
+    );
+    for e in &pkg.entries {
+        println!(
+            "[scripts] entry path={} lang={} artifact={} bytes={}",
+            e.path, e.lang, e.artifact, e.len
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_strip_scripts(args: &[String]) -> ExitCode {
+    let kv = match parse_kv_args(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("bfpack strip-scripts: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(dll_path) = opt_value(&kv, "dll") else {
+        eprintln!("用法: bfpack strip-scripts --dll <mainstream.dll>");
+        return ExitCode::FAILURE;
+    };
+    match strip_package_file(Path::new(&dll_path)) {
+        Ok(removed) => {
+            println!("[scripts] stripped dll={dll_path} removed={removed}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("bfpack strip-scripts: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }

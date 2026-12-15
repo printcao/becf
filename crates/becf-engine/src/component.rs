@@ -24,10 +24,14 @@
 //!
 //! 详见 `docs/entity/三步加组件.md`。
 
-use crate::entity::{
-    AudioComp, CameraComp, ColliderComp, ColliderShape, Entity, LightComp, LightKind, MeshRef,
-    ParticleComp, PhysicsComp, RigidbodyComp, ScriptComp, TerrainComp, UiComp, UiSpace, UiWidget,
+use crate::entity::{VolumeCloudComp,
+    AnimationComp, Animator2DComp, AnimatorComp, AudioComp, CameraComp, CanvasMode,
+    Collider2DComp, Collider2DShape, ColliderComp, ColliderShape, Entity, LightComp, LightKind,
+    BodyType2D, MeshRef, ParticleComp, PhysicsComp, Rigidbody2DComp, RigidbodyComp, ScriptComp,
+    SpriteMaskComp, SpriteMaskMode, TerrainComp, TilemapComp, UiComp, UiSpace, UiWidget,
 };
+// P0-FX：Sky/Water/ProceduralMesh 的结构体、FIELDS 与 get/set 都在 scene_fx.rs。
+pub use crate::scene_fx::{ProceduralMeshComp, SkyComp, WaterComp};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 组件种类
@@ -50,6 +54,34 @@ pub enum ComponentKind {
     Rigidbody,
     /// B21 刚体/物理体（mass/gravity/friction/restitution/is_static）。
     Physics,
+    /// 体积云（P0-E）：范围/密度/颜色/风，GPU 片层体积近似。
+    VolumeCloud,
+    /// 场景唯一音频监听器（Unity `AudioListener`）。
+    AudioListener,
+    /// 动画状态机（Unity `Animator`）：控制器/Avatar/速率/更新与裁剪模式。
+    Animator,
+    /// 旧版单剪辑动画（Unity `Animation`）：默认剪辑/循环/速率/自动播放。
+    Animation,
+    /// 2D 精灵渲染（Unity `SpriteRenderer`）：纹理/图集/PPU/排序层。
+    Sprite,
+    /// 2D 逐帧动画：帧序列/fps/loop/帧事件。
+    SpriteAnimation,
+    /// 2D 碰撞体（AABB；与 3D `Collider` 完全独立）。
+    Collider2D,
+    /// 2D 刚体（重力/速度/质量/阻尼/接地；与 3D `Rigidbody` 完全独立）。
+    Rigidbody2D,
+    /// 2D 瓦片地图（纹理/格子/帧表/原点/排序层；逐格 GPU 四边形）。
+    Tilemap,
+    /// 2D 动画状态机（状态表/转移/trigger/bool；切换改写 SpriteAnimation）。
+    Animator2D,
+    /// 2D 精灵遮罩（几何级矩形裁剪；inside 裁到矩形内 / outside 裁掉矩形内）。
+    SpriteMask,
+    /// 天空（P0-FX）：三段渐变 + 太阳盘/日晕，数据见 [`SkyComp`]。
+    Sky,
+    /// 水面（P0-FX）：解析波 + Fresnel/反射/泡沫/吸收/焦散，数据见 [`WaterComp`]。
+    Water,
+    /// 程序化网格（P0-FX）：icosphere 岩石 / 程序化棕榈，数据见 [`ProceduralMeshComp`]。
+    ProceduralMesh,
 }
 
 /// 注册表显示顺序（`ComponentKind::all()` 的唯一来源）。
@@ -66,6 +98,20 @@ pub const KIND_ORDER: &[ComponentKind] = &[
     ComponentKind::Particle,
     ComponentKind::Rigidbody,
     ComponentKind::Physics,
+    ComponentKind::VolumeCloud,
+    ComponentKind::AudioListener,
+    ComponentKind::Animator,
+    ComponentKind::Animation,
+    ComponentKind::Sprite,
+    ComponentKind::SpriteAnimation,
+    ComponentKind::Collider2D,
+    ComponentKind::Rigidbody2D,
+    ComponentKind::Tilemap,
+    ComponentKind::Animator2D,
+    ComponentKind::SpriteMask,
+    ComponentKind::Sky,
+    ComponentKind::Water,
+    ComponentKind::ProceduralMesh,
 ];
 
 /// 菜单与 `.scene` 写出使用的顺序：**不含 legacy 的 [`ComponentKind::Physics`]**。
@@ -86,6 +132,20 @@ pub const MENU_ORDER: &[ComponentKind] = &[
     ComponentKind::Terrain,
     ComponentKind::Particle,
     ComponentKind::Rigidbody,
+    ComponentKind::VolumeCloud,
+    ComponentKind::AudioListener,
+    ComponentKind::Animator,
+    ComponentKind::Animation,
+    ComponentKind::Sprite,
+    ComponentKind::SpriteAnimation,
+    ComponentKind::Collider2D,
+    ComponentKind::Rigidbody2D,
+    ComponentKind::Tilemap,
+    ComponentKind::Animator2D,
+    ComponentKind::SpriteMask,
+    ComponentKind::Sky,
+    ComponentKind::Water,
+    ComponentKind::ProceduralMesh,
 ];
 
 impl ComponentKind {
@@ -103,29 +163,109 @@ impl ComponentKind {
             ComponentKind::Particle => "Particle",
             ComponentKind::Rigidbody => "Rigidbody",
             ComponentKind::Physics => "Physics",
+            ComponentKind::VolumeCloud => "VolumeCloud",
+            ComponentKind::AudioListener => "AudioListener",
+            ComponentKind::Animator => "Animator",
+            ComponentKind::Animation => "Animation",
+            ComponentKind::Sprite => "Sprite",
+            ComponentKind::SpriteAnimation => "SpriteAnimation",
+            ComponentKind::Collider2D => "Collider2D",
+            ComponentKind::Rigidbody2D => "Rigidbody2D",
+            ComponentKind::Tilemap => "Tilemap",
+            ComponentKind::Animator2D => "Animator2D",
+            ComponentKind::SpriteMask => "SpriteMask",
+            ComponentKind::Sky => "Sky",
+            ComponentKind::Water => "Water",
+            ComponentKind::ProceduralMesh => "ProceduralMesh",
         }
     }
 
-    /// 中文/英文/场景关键字容错解析（大小写不敏感）。
+    /// 中文/英文/场景关键字容错解析（大小写不敏感，`_`/`-`/空格归一）。
+    ///
+    /// Unity 组件名（`BoxCollider`/`AudioSource`/`MeshRenderer` …）也在这里归一，
+    /// 让 BECF / Lua / Python / C# 四语言用 Unity 原名即可 AddComponent。
     pub fn parse(s: &str) -> Option<Self> {
         let t = s.trim().to_ascii_lowercase();
+        // 归一：去掉下划线/连字符/空格（`Box_Collider`、`audio source` 都能命中）。
+        let t: String = t
+            .chars()
+            .filter(|c| !matches!(c, '_' | '-' | ' ' | '\t'))
+            .collect();
         Some(match t.as_str() {
             "transform" | "变换" | "位置" => ComponentKind::Transform,
-            "mesh" | "模型" | "网格" | "model" => ComponentKind::Mesh,
+            "mesh" | "模型" | "网格" | "model" | "meshrenderer" | "skinnedmeshrenderer" => {
+                ComponentKind::Mesh
+            }
+            // Unity `SpriteRenderer` 是 2D 精灵，不是网格：归一到 Sprite。
+            "sprite" | "spriterenderer" | "精灵" | "精灵渲染器" => ComponentKind::Sprite,
+            "spriteanimation" | "spriteanim" | "2danimator" | "2danimation"
+            | "逐帧动画" | "精灵动画" => ComponentKind::SpriteAnimation,
             "camera" | "相机" => ComponentKind::Camera,
             "light" | "灯光" | "光源" | "光" => ComponentKind::Light,
             "script" | "脚本" | "becf" => ComponentKind::Script,
             "ui" | "界面" | "uiwidget" => ComponentKind::Ui,
-            "collider" | "碰撞" | "碰撞体" => ComponentKind::Collider,
-            "audio" | "音频" | "声音" => ComponentKind::Audio,
+            // Unity 四个碰撞体 + CharacterController 都落到 Collider（形状见
+            // `unity_shape_hint`，由 `RuntimeApi::add_component` 之后的 api_call 补写）。
+            "collider" | "碰撞" | "碰撞体" | "boxcollider" | "spherecollider"
+            | "capsulecollider" | "meshcollider" | "charactercontroller" => {
+                ComponentKind::Collider
+            }
+            "audio" | "音频" | "声音" | "audiosource" => ComponentKind::Audio,
             "terrain" | "地形" => ComponentKind::Terrain,
             "particle" | "粒子" | "特效" => ComponentKind::Particle,
-            "rigidbody" | "rigid_body" | "刚体" => ComponentKind::Rigidbody,
+            "rigidbody" | "刚体" => ComponentKind::Rigidbody,
+            "audiolistener" | "listener" | "监听器" => ComponentKind::AudioListener,
+            "volumecloud" | "cloud" | "体积云" | "云" => ComponentKind::VolumeCloud,
+            // Unity 动画：Animator（状态机）与旧版 Animation（单剪辑）分开注册。
+            "animator" | "animatorcontroller" | "动画器" | "状态机" => ComponentKind::Animator,
+            "animation" | "animationcomponent" | "动画" | "动画组件" | "legacyanimation" => {
+                ComponentKind::Animation
+            }
             // D22：老场景里的 `Physics` 一律映射到 `Rigidbody`，只保留一次提示日志。
             "physics" | "物理" => {
                 eprintln!("[component] Physics→Rigidbody legacy");
                 ComponentKind::Rigidbody
             }
+            // 2D 物理最小集：与 3D Collider/Rigidbody 完全独立，别名归一后命中。
+            "collider2d" | "boxcollider2d" | "碰撞体2d" | "2d碰撞体" => {
+                ComponentKind::Collider2D
+            }
+            "rigidbody2d" | "刚体2d" | "body2d" => ComponentKind::Rigidbody2D,
+            // 2D 瓦片地图与 2D 动画状态机。
+            "tilemap" | "tilemap2d" | "瓦片地图" | "瓦片" | "tile" => {
+                ComponentKind::Tilemap
+            }
+            "animator2d" | "animator2dstate" | "2d状态机" | "精灵状态机" | "动画状态机2d" => {
+                ComponentKind::Animator2D
+            }
+            // 2D 精灵矩形遮罩（几何裁剪，非 stencil/CPU 像素）。
+            "spritemask" | "mask2d" | "精灵遮罩" | "遮罩" => ComponentKind::SpriteMask,
+            // P0-FX：天空 / 水面 / 程序化网格（下划线、空格已在归一化阶段去掉）。
+            "sky" | "天空" | "天穹" => ComponentKind::Sky,
+            "water" | "水面" | "水体" | "水" => ComponentKind::Water,
+            "proceduralmesh" | "procedural_mesh" | "proc_mesh" | "程序化网格"
+            | "程序化模型" => ComponentKind::ProceduralMesh,
+            _ => return None,
+        })
+    }
+
+    /// Unity 碰撞体名 → `Collider.shape` 的 choice 名。
+    ///
+    /// `parse` 只返回 `Collider` 这个 kind（形状是字段），所以脚本写
+    /// `AddComponent("SphereCollider")` 时由宿主在这里补写形状，避免“加了球碰撞体
+    /// 却拿到 Box”。
+    pub fn unity_shape_hint(name: &str) -> Option<&'static str> {
+        let t: String = name
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| !matches!(c, '_' | '-' | ' ' | '\t'))
+            .collect();
+        Some(match t.as_str() {
+            "boxcollider" => "box",
+            "spherecollider" => "sphere",
+            "capsulecollider" | "charactercontroller" => "capsule",
+            "meshcollider" => "mesh",
             _ => return None,
         })
     }
@@ -160,13 +300,22 @@ impl ComponentKind {
             ComponentKind::Transform
             | ComponentKind::Mesh
             | ComponentKind::Ui
-            | ComponentKind::Collider
-            | ComponentKind::Audio
             | ComponentKind::Terrain
             | ComponentKind::Rigidbody
-            | ComponentKind::Physics => true,
-            ComponentKind::Camera | ComponentKind::Light | ComponentKind::Script
-            | ComponentKind::Particle => false,
+            | ComponentKind::Physics
+            | ComponentKind::AudioListener
+            | ComponentKind::Animator
+            | ComponentKind::Animation
+            | ComponentKind::Sprite
+            | ComponentKind::SpriteAnimation
+            | ComponentKind::Rigidbody2D
+            | ComponentKind::Tilemap
+            | ComponentKind::Animator2D
+            | ComponentKind::SpriteMask => true,
+            ComponentKind::Camera | ComponentKind::Light | ComponentKind::Script | ComponentKind::Collider
+            | ComponentKind::Particle | ComponentKind::VolumeCloud | ComponentKind::Audio
+            | ComponentKind::Collider2D | ComponentKind::Sky | ComponentKind::Water
+            | ComponentKind::ProceduralMesh => false,
         }
     }
 }
@@ -176,9 +325,46 @@ impl ComponentKind {
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub const LIGHT_KINDS: &[&str] = &["directional", "point", "spot", "ambient"];
+/// 阴影贴图尺寸选项（Choice 下标 = 数组位置；结构体里存实际像素值）。
+pub const SHADOW_SIZES: &[&str] = &["1024", "2048", "4096"];
+
+/// 实际像素尺寸 → Choice 下标（未知值回落到 1024=0）。
+fn shadow_size_index(size: i32) -> u8 {
+    SHADOW_SIZES
+        .iter()
+        .position(|s| s.parse::<i32>() == Ok(size))
+        .unwrap_or(0) as u8
+}
+
+/// Choice 下标 → 实际像素尺寸（越界回落 1024）。
+fn shadow_size_value(index: u8) -> i32 {
+    SHADOW_SIZES
+        .get(index as usize)
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(1024)
+}
 pub const UI_SPACES: &[&str] = &["screen", "world"];
-pub const UI_WIDGETS: &[&str] = &["text", "button", "image", "panel"];
+pub const UI_WIDGETS: &[&str] = &["text", "button", "image", "panel", "canvas"];
+/// Canvas 渲染模式（Unity RenderMode）。
+pub const CANVAS_MODES: &[&str] = &["overlay", "screen_space_camera", "world_space"];
 pub const COLLIDER_SHAPES: &[&str] = &["box", "sphere", "capsule", "mesh"];
+/// 2D 碰撞体形状（本批只求解 aabb；circle 仅存值）。
+pub const COLLIDER2D_SHAPES: &[&str] = &["aabb", "circle"];
+/// 2D 刚体类型（顺序 = `BodyType2D::index`）。
+pub const BODY_TYPE2D: &[&str] = &["static", "kinematic", "dynamic"];
+/// SpriteMask 裁剪模式：`inside`=只保留遮罩矩形内；`outside`=去掉遮罩矩形内。
+pub const SPRITE_MASK_MODES: &[&str] = &["inside", "outside"];
+/// 相机投影模式（Unity `Camera.orthographic`）。
+pub const CAMERA_PROJECTIONS: &[&str] = &["Perspective", "Orthographic"];
+/// Unity `AudioRolloffMode`。
+pub const AUDIO_ROLLOFF: &[&str] = &["logarithmic", "linear", "inverse"];
+/// Unity `AnimatorUpdateMode`。
+pub const ANIMATOR_UPDATE_MODES: &[&str] = &["normal", "animate_physics", "unscaled_time"];
+/// Unity `AnimatorCullingMode`。
+pub const ANIMATOR_CULLING_MODES: &[&str] =
+    &["always_animate", "cull_update_transforms", "cull_completely"];
+/// Unity `WrapMode`（旧版 Animation）。
+pub const ANIMATION_WRAP_MODES: &[&str] = &["once", "loop", "ping_pong", "clamp_forever"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldType {
@@ -408,8 +594,18 @@ pub fn component_group(kind: ComponentKind) -> &'static str {
         ComponentKind::Script => "脚本",
         ComponentKind::Ui => "界面",
         ComponentKind::Collider | ComponentKind::Rigidbody | ComponentKind::Physics => "物理",
-        ComponentKind::Audio => "音频",
+        ComponentKind::Audio | ComponentKind::AudioListener => "音频",
         ComponentKind::Terrain => "地形",
+        ComponentKind::VolumeCloud => "体积云",
+        ComponentKind::Animator | ComponentKind::Animation => "动画",
+        ComponentKind::Sprite => "渲染",
+        ComponentKind::SpriteAnimation => "动画",
+        ComponentKind::Collider2D | ComponentKind::Rigidbody2D => "物理",
+        ComponentKind::Tilemap => "渲染",
+        ComponentKind::Animator2D => "动画",
+        ComponentKind::SpriteMask => "渲染",
+        // P0-FX：天空/水面/程序化网格都属于渲染表现层（菜单分组由数据驱动）。
+        ComponentKind::Sky | ComponentKind::Water | ComponentKind::ProceduralMesh => "渲染",
     }
 }
 
@@ -444,7 +640,7 @@ pub fn edit_text(def: &FieldDef, v: &FieldValue) -> String {
 // 注册表
 // ─────────────────────────────────────────────────────────────────────────────
 
-const fn fld(
+pub(crate) const fn fld(
     name: &'static str,
     label: &'static str,
     ty: FieldType,
@@ -461,7 +657,7 @@ const fn fld(
     }
 }
 
-const fn fld_r(
+pub(crate) const fn fld_r(
     name: &'static str,
     label: &'static str,
     ty: FieldType,
@@ -493,7 +689,15 @@ static MESH_FIELDS: &[FieldDef] = &[
     fld("material", "材质", FieldType::Text, FieldValueRef::Text("")),
     fld("cast_shadow", "投射阴影", FieldType::Bool, FieldValueRef::Bool(true)),
     fld("receive_shadow", "接收阴影", FieldType::Bool, FieldValueRef::Bool(true)),
+    // Unity `Renderer.enabled`：与 `visible` 是同一状态的两个入口（别名），
+    // 这里放在 `visible` 之前，保证老场景里显式的 `visible false` 仍然生效。
+    fld("enabled", "启用", FieldType::Bool, FieldValueRef::Bool(true)),
     fld("visible", "可见", FieldType::Bool, FieldValueRef::Bool(true)),
+    // LOD：按相机距离切换简模段（同 volume）。0 阈值 = 不切换。
+    fld("lod1_segment", "LOD1 段", FieldType::Text, FieldValueRef::Text("")),
+    fld_r("lod1_distance", "LOD1 距离", FieldType::F32, FieldValueRef::F32(0.0), 0.0, 100000.0, 0.5),
+    fld("lod2_segment", "LOD2 段", FieldType::Text, FieldValueRef::Text("")),
+    fld_r("lod2_distance", "LOD2 距离", FieldType::F32, FieldValueRef::F32(0.0), 0.0, 100000.0, 0.5),
 ];
 
 static CAMERA_FIELDS: &[FieldDef] = &[
@@ -505,6 +709,58 @@ static CAMERA_FIELDS: &[FieldDef] = &[
     fld_r("far", "远裁面", FieldType::F32, FieldValueRef::F32(4000.0), 1.0, 100_000.0, 10.0),
     fld("enabled", "启用", FieldType::Bool, FieldValueRef::Bool(true)),
     fld("up", "Up", FieldType::Vec3, FieldValueRef::Vec3([0.0, 1.0, 0.0])),
+    // 2D：投影模式与正交半高（老场景不写 = Perspective，行为不变）。
+    fld(
+        "projection",
+        "投影",
+        FieldType::Choice(CAMERA_PROJECTIONS),
+        FieldValueRef::Choice(0),
+    ),
+    fld_r(
+        "ortho_size",
+        "正交半高",
+        FieldType::F32,
+        FieldValueRef::F32(5.0),
+        0.01,
+        10000.0,
+        0.1,
+    ),
+    // M-B：相机俯仰（度，正=抬头）。默认 0 = 水平，序列化端按"默认值不写"
+    // 规则省略该 token，旧 `.bscene` 逐字节不变。
+    fld_r(
+        "pitch",
+        "俯仰(°)",
+        FieldType::F32,
+        FieldValueRef::F32(0.0),
+        -89.0,
+        89.0,
+        1.0,
+    ),
+    // 2D 高级相机：跟随/边界/像素对齐（纯位置计算，不改投影）。
+    fld("follow", "跟随目标(scene_id)", FieldType::Text, FieldValueRef::Text("")),
+    fld_r(
+        "follow_smooth",
+        "跟随平滑(0=硬跟随)",
+        FieldType::F32,
+        FieldValueRef::F32(0.0),
+        0.0,
+        100.0,
+        0.1,
+    ),
+    fld_r("bounds_min_x", "边界最小X", FieldType::F32, FieldValueRef::F32(0.0), -100000.0, 100000.0, 0.5),
+    fld_r("bounds_min_y", "边界最小Y", FieldType::F32, FieldValueRef::F32(0.0), -100000.0, 100000.0, 0.5),
+    fld_r("bounds_max_x", "边界最大X", FieldType::F32, FieldValueRef::F32(0.0), -100000.0, 100000.0, 0.5),
+    fld_r("bounds_max_y", "边界最大Y", FieldType::F32, FieldValueRef::F32(0.0), -100000.0, 100000.0, 0.5),
+    fld("pixel_perfect", "像素对齐", FieldType::Bool, FieldValueRef::Bool(false)),
+    fld_r(
+        "pixels_per_unit",
+        "像素对齐PPU",
+        FieldType::F32,
+        FieldValueRef::F32(32.0),
+        0.01,
+        4096.0,
+        1.0,
+    ),
 ];
 
 static LIGHT_FIELDS: &[FieldDef] = &[
@@ -515,24 +771,77 @@ static LIGHT_FIELDS: &[FieldDef] = &[
     fld_r("range", "范围(0=无限)", FieldType::F32, FieldValueRef::F32(0.0), 0.0, 100_000.0, 0.5),
     fld_r("cone", "锥角(°)", FieldType::F32, FieldValueRef::F32(30.0), 1.0, 179.0, 1.0),
     fld_r("pitch", "俯仰(°)", FieldType::F32, FieldValueRef::F32(45.0), -90.0, 90.0, 1.0),
+    // 阴影（P0-FX）：贴图尺寸/PCF 采样/深度与斜率偏移/级联数。
+    fld(
+        "shadow_size",
+        "阴影贴图尺寸",
+        FieldType::Choice(SHADOW_SIZES),
+        FieldValueRef::Choice(0),
+    ),
+    fld_r("shadow_pcf", "PCF采样", FieldType::I32, FieldValueRef::I32(3), 0.0, 16.0, 1.0),
+    fld_r(
+        "depth_bias",
+        "深度偏移",
+        FieldType::F32,
+        FieldValueRef::F32(0.0015),
+        0.0,
+        0.1,
+        0.0001,
+    ),
+    fld_r(
+        "slope_bias",
+        "斜率偏移",
+        FieldType::F32,
+        FieldValueRef::F32(1.0),
+        0.0,
+        10.0,
+        0.05,
+    ),
+    fld_r(
+        "shadow_cascades",
+        "阴影级联数",
+        FieldType::I32,
+        FieldValueRef::I32(1),
+        1.0,
+        4.0,
+        1.0,
+    ),
     fld("enabled", "启用", FieldType::Bool, FieldValueRef::Bool(true)),
 ];
 
 static SCRIPT_FIELDS: &[FieldDef] = &[
     fld("event", "事件", FieldType::Text, FieldValueRef::Text("start")),
     fld("path", "脚本路径", FieldType::Text, FieldValueRef::Text("")),
+    // Unity `Behaviour.enabled`：禁用后 Play 不派发 start/update。
+    fld("enabled", "启用", FieldType::Bool, FieldValueRef::Bool(true)),
 ];
 
 static UI_FIELDS: &[FieldDef] = &[
-    fld("space", "空间", FieldType::Choice(UI_SPACES), FieldValueRef::Choice(0)),
     fld("widget", "控件", FieldType::Choice(UI_WIDGETS), FieldValueRef::Choice(0)),
-    fld("anchor", "锚点", FieldType::Vec2, FieldValueRef::Vec2([0.0, 0.0])),
+    // ── Canvas（widget=canvas 时生效；Graphic 继承父 Canvas）──
+    fld(
+        "render_mode",
+        "渲染模式",
+        FieldType::Choice(CANVAS_MODES),
+        FieldValueRef::Choice(0),
+    ),
+    fld("camera", "绑定相机", FieldType::Text, FieldValueRef::Text("")),
+    fld("sorting_order", "排序", FieldType::I32, FieldValueRef::I32(0)),
+    // ── RectTransform（UI 坐标原点左下、y 向上，同 Unity）──
+    fld("anchor", "锚点左下", FieldType::Vec2, FieldValueRef::Vec2([0.0, 0.0])),
+    fld("anchor_max", "锚点右上", FieldType::Vec2, FieldValueRef::Vec2([0.0, 0.0])),
+    fld("pivot", "轴心", FieldType::Vec2, FieldValueRef::Vec2([0.0, 1.0])),
+    fld("pos", "位置", FieldType::Vec2, FieldValueRef::Vec2([0.0, 0.0])),
     fld("size", "尺寸", FieldType::Vec2, FieldValueRef::Vec2([200.0, 80.0])),
+    // ── Graphic ──
+    // 旧字段：`space` 是 render_mode 之前的口径，保留读取（GAP-UI-03）。
+    fld("space", "空间(旧)", FieldType::Choice(UI_SPACES), FieldValueRef::Choice(0)),
     fld("text", "文本", FieldType::Text, FieldValueRef::Text("")),
     fld("color", "颜色", FieldType::Color, FieldValueRef::Color(0xFFFFFF)),
     fld_r("font_size", "字号", FieldType::F32, FieldValueRef::F32(16.0), 4.0, 200.0, 1.0),
     fld("layer", "层级", FieldType::I32, FieldValueRef::I32(0)),
     fld("visible", "可见", FieldType::Bool, FieldValueRef::Bool(true)),
+    fld("interactable", "可交互", FieldType::Bool, FieldValueRef::Bool(true)),
 ];
 
 static COLLIDER_FIELDS: &[FieldDef] = &[
@@ -543,10 +852,22 @@ static COLLIDER_FIELDS: &[FieldDef] = &[
     fld("trigger", "触发器", FieldType::Bool, FieldValueRef::Bool(false)),
     fld("layer", "碰撞层", FieldType::U32, FieldValueRef::U32(1)),
     fld("enabled", "启用", FieldType::Bool, FieldValueRef::Bool(true)),
+    fld_r("friction", "摩擦", FieldType::F32, FieldValueRef::F32(0.5), 0.0, 1.0, 0.05),
+    fld_r("restitution", "弹性(反弹)", FieldType::F32, FieldValueRef::F32(0.0), 0.0, 1.0, 0.05),
 ];
 
 static AUDIO_FIELDS: &[FieldDef] = &[
     fld("clip", "音频资源", FieldType::Text, FieldValueRef::Text("")),
+    fld("output", "输出混音组", FieldType::Text, FieldValueRef::Text("")),
+    fld("mute", "静音", FieldType::Bool, FieldValueRef::Bool(false)),
+    fld_r("pitch", "音高", FieldType::F32, FieldValueRef::F32(1.0), 0.01, 3.0, 0.01),
+    fld("play_on_awake", "唤醒即播放", FieldType::Bool, FieldValueRef::Bool(false)),
+    fld_r("spatial_blend", "2D/3D 混合", FieldType::F32, FieldValueRef::F32(1.0), 0.0, 1.0, 0.01),
+    fld_r("doppler_level", "多普勒", FieldType::F32, FieldValueRef::F32(0.0), 0.0, 5.0, 0.05),
+    fld("rolloff_mode", "衰减模式", FieldType::Choice(AUDIO_ROLLOFF), FieldValueRef::Choice(0)),
+    fld_r("max_dist", "最大距离", FieldType::F32, FieldValueRef::F32(500.0), 0.0, 100000.0, 1.0),
+    fld_r("priority", "优先级", FieldType::U32, FieldValueRef::U32(128), 0.0, 255.0, 1.0),
+    fld_r("pan_stereo", "立体声平衡", FieldType::F32, FieldValueRef::F32(0.0), -1.0, 1.0, 0.01),
     fld_r("volume", "音量", FieldType::F32, FieldValueRef::F32(1.0), 0.0, 1.0, 0.05),
     fld("looping", "循环", FieldType::Bool, FieldValueRef::Bool(false)),
     fld("spatial", "3D 空间", FieldType::Bool, FieldValueRef::Bool(true)),
@@ -559,16 +880,257 @@ static TERRAIN_FIELDS: &[FieldDef] = &[
     fld("segments", "分段", FieldType::I32, FieldValueRef::I32(32)),
     fld_r("height_scale", "高度倍率", FieldType::F32, FieldValueRef::F32(1.0), 0.0, 1000.0, 0.1),
     fld("texture", "纹理", FieldType::Text, FieldValueRef::Text("")),
+    // P0-E：真实高度场参数（网格由 terrain_mesh 生成）。
+    fld("height_seed", "高度种子", FieldType::U32, FieldValueRef::U32(1337)),
+    fld_r(
+        "noise_scale",
+        "噪声频率",
+        FieldType::F32,
+        FieldValueRef::F32(0.08),
+        0.001,
+        4.0,
+        0.005,
+    ),
+    fld("height_offset", "基准高度", FieldType::F32, FieldValueRef::F32(0.0)),
     fld("enabled", "启用", FieldType::Bool, FieldValueRef::Bool(true)),
 ];
 
+static AUDIO_LISTENER_FIELDS: &[FieldDef] = &[
+    fld("enabled", "启用", FieldType::Bool, FieldValueRef::Bool(true)),
+    fld_r("volume", "监听器音量", FieldType::F32, FieldValueRef::F32(1.0), 0.0, 4.0, 0.01),
+];
+
+/// Animator（Unity `Animator`）字段。
+///
+/// 阶段一仅数据层：控制器/Avatar 资产引用、速率、根运动、更新与裁剪模式。
+/// 运行时状态（当前状态/时间/播放中）不写盘，待 scene_runtime/editor_render
+/// 接线时再以运行时字段暴露（与 Particle 的 `emitting` 同口径）。
+static ANIMATOR_FIELDS: &[FieldDef] = &[
+    fld("controller", "控制器(状态机)", FieldType::Text, FieldValueRef::Text("")),
+    fld("avatar", "Avatar/骨架", FieldType::Text, FieldValueRef::Text("")),
+    fld_r("speed", "播放速率", FieldType::F32, FieldValueRef::F32(1.0), 0.0, 10.0, 0.05),
+    fld("apply_root_motion", "应用根运动", FieldType::Bool, FieldValueRef::Bool(false)),
+    fld(
+        "update_mode",
+        "更新模式",
+        FieldType::Choice(ANIMATOR_UPDATE_MODES),
+        FieldValueRef::Choice(0),
+    ),
+    fld(
+        "culling_mode",
+        "裁剪模式",
+        FieldType::Choice(ANIMATOR_CULLING_MODES),
+        FieldValueRef::Choice(0),
+    ),
+    fld("enabled", "启用", FieldType::Bool, FieldValueRef::Bool(true)),
+];
+
+/// 旧版 Animation（Unity `Animation`）字段。
+static ANIMATION_FIELDS: &[FieldDef] = &[
+    fld("clip", "默认剪辑", FieldType::Text, FieldValueRef::Text("")),
+    fld("clips", "剪辑列表(逗号分隔)", FieldType::Text, FieldValueRef::Text("")),
+    fld("play_on_awake", "唤醒即播放", FieldType::Bool, FieldValueRef::Bool(true)),
+    fld(
+        "wrap_mode",
+        "循环模式",
+        FieldType::Choice(ANIMATION_WRAP_MODES),
+        FieldValueRef::Choice(0),
+    ),
+    fld_r("speed", "播放速率", FieldType::F32, FieldValueRef::F32(1.0), 0.0, 10.0, 0.05),
+    fld("enabled", "启用", FieldType::Bool, FieldValueRef::Bool(true)),
+];
+
+/// 2D 精灵（Unity `SpriteRenderer`）。字段口径见 `docs/2d/2D-组件字段与无头op契约.md`。
+static SPRITE_FIELDS: &[FieldDef] = &[
+    fld("texture", "纹理", FieldType::Text, FieldValueRef::Text("")),
+    fld_r("cell_w", "单元格宽(px)", FieldType::I32, FieldValueRef::I32(0), 0.0, 8192.0, 1.0),
+    fld_r("cell_h", "单元格高(px)", FieldType::I32, FieldValueRef::I32(0), 0.0, 8192.0, 1.0),
+    fld_r("columns", "列数", FieldType::I32, FieldValueRef::I32(0), 0.0, 1024.0, 1.0),
+    fld_r("rows", "行数", FieldType::I32, FieldValueRef::I32(0), 0.0, 1024.0, 1.0),
+    fld_r("frame", "帧", FieldType::I32, FieldValueRef::I32(0), -1.0, 1_000_000.0, 1.0),
+    fld("region", "子矩形x,y,w,h", FieldType::Text, FieldValueRef::Text("")),
+    fld("pivot", "轴心", FieldType::Vec2, FieldValueRef::Vec2([0.5, 0.5])),
+    fld_r(
+        "pixels_per_unit",
+        "PPU",
+        FieldType::F32,
+        FieldValueRef::F32(32.0),
+        0.01,
+        4096.0,
+        1.0,
+    ),
+    fld("sorting_layer", "排序层", FieldType::Text, FieldValueRef::Text("Default")),
+    fld_r("order", "层内顺序", FieldType::I32, FieldValueRef::I32(0), -100000.0, 100000.0, 1.0),
+    fld("color", "乘色", FieldType::Color, FieldValueRef::Color(0xFFFFFF)),
+    fld("flip_x", "水平翻转", FieldType::Bool, FieldValueRef::Bool(false)),
+    fld("flip_y", "垂直翻转", FieldType::Bool, FieldValueRef::Bool(false)),
+    fld("visible", "可见", FieldType::Bool, FieldValueRef::Bool(true)),
+    fld("enabled", "启用", FieldType::Bool, FieldValueRef::Bool(true)),
+    // 九宫格切片 "l,t,r,b"（像素）；全 0/空 = 关闭。
+    fld("nine_slice", "九宫格 l,t,r,b", FieldType::Text, FieldValueRef::Text("")),
+];
+
+/// 2D 逐帧动画。
+static SPRITE_ANIM_FIELDS: &[FieldDef] = &[
+    fld("clip", "剪辑", FieldType::Text, FieldValueRef::Text("")),
+    fld_r("row", "动作行", FieldType::I32, FieldValueRef::I32(0), -1.0, 1024.0, 1.0),
+    fld("frames", "帧列列表", FieldType::Text, FieldValueRef::Text("")),
+    fld_r("fps", "帧率", FieldType::F32, FieldValueRef::F32(8.0), 0.0, 240.0, 1.0),
+    fld("loop", "循环", FieldType::Bool, FieldValueRef::Bool(true)),
+    fld("playing", "播放中", FieldType::Bool, FieldValueRef::Bool(false)),
+    fld_r("speed", "倍速", FieldType::F32, FieldValueRef::F32(1.0), 0.0, 16.0, 0.05),
+    fld("sequence", "多文件序列", FieldType::Text, FieldValueRef::Text("")),
+    fld("autoplay", "自动播放", FieldType::Bool, FieldValueRef::Bool(false)),
+    fld("events", "帧事件", FieldType::Text, FieldValueRef::Text("")),
+    fld("enabled", "启用", FieldType::Bool, FieldValueRef::Bool(true)),
+];
+
+/// 2D 碰撞体（AABB 最小集）。字段顺序即契约顺序，勿改名。
+static COLLIDER2D_FIELDS: &[FieldDef] = &[
+    fld(
+        "shape",
+        "形状",
+        FieldType::Choice(COLLIDER2D_SHAPES),
+        FieldValueRef::Choice(0),
+    ),
+    fld_r("size_x", "宽", FieldType::F32, FieldValueRef::F32(1.0), 0.0, 10_000.0, 0.1),
+    fld_r("size_y", "高", FieldType::F32, FieldValueRef::F32(1.0), 0.0, 10_000.0, 0.1),
+    fld_r("offset_x", "中心偏移X", FieldType::F32, FieldValueRef::F32(0.0), -10_000.0, 10_000.0, 0.1),
+    fld_r("offset_y", "中心偏移Y", FieldType::F32, FieldValueRef::F32(0.0), -10_000.0, 10_000.0, 0.1),
+    fld("is_trigger", "触发器", FieldType::Bool, FieldValueRef::Bool(false)),
+    fld_r("layer", "层(0-7)", FieldType::U32, FieldValueRef::U32(0), 0.0, 7.0, 1.0),
+    fld_r("mask", "碰撞掩码", FieldType::U32, FieldValueRef::U32(255), 0.0, 255.0, 1.0),
+    fld_r("friction", "摩擦", FieldType::F32, FieldValueRef::F32(0.5), 0.0, 1.0, 0.05),
+    fld_r("restitution", "弹性(反弹)", FieldType::F32, FieldValueRef::F32(0.0), 0.0, 1.0, 0.05),
+    fld("enabled", "启用", FieldType::Bool, FieldValueRef::Bool(true)),
+];
+
+/// 2D 刚体（最小集）。`grounded` 由求解器写回但仍可随场景存盘。
+static RIGIDBODY2D_FIELDS: &[FieldDef] = &[
+    fld("body_type", "刚体类型", FieldType::Choice(BODY_TYPE2D), FieldValueRef::Choice(2)),
+    fld_r(
+        "gravity_scale",
+        "重力倍率",
+        FieldType::F32,
+        FieldValueRef::F32(1.0),
+        -100.0,
+        100.0,
+        0.1,
+    ),
+    fld_r("velocity_x", "速度X", FieldType::F32, FieldValueRef::F32(0.0), -10000.0, 10000.0, 0.1),
+    fld_r("velocity_y", "速度Y", FieldType::F32, FieldValueRef::F32(0.0), -10000.0, 10000.0, 0.1),
+    fld_r("mass", "质量", FieldType::F32, FieldValueRef::F32(1.0), 0.0, 10_000.0, 0.1),
+    fld_r("drag", "线性阻尼", FieldType::F32, FieldValueRef::F32(0.0), 0.0, 100.0, 0.1),
+    fld("grounded", "接地(运行期)", FieldType::Bool, FieldValueRef::Bool(false)),
+    fld("enabled", "启用", FieldType::Bool, FieldValueRef::Bool(true)),
+];
+
+/// 2D 瓦片地图。字段顺序即契约顺序（与 [`TilemapComp`] 一致）。
+/// `tiles` 行方向：`;`/换行分行，第一行=网格最底行；`-1`=空格。
+static TILEMAP_FIELDS: &[FieldDef] = &[
+    fld("texture", "纹理", FieldType::Text, FieldValueRef::Text("")),
+    fld_r("tile_w", "格宽(px)", FieldType::I32, FieldValueRef::I32(16), 1.0, 8192.0, 1.0),
+    fld_r("tile_h", "格高(px)", FieldType::I32, FieldValueRef::I32(16), 1.0, 8192.0, 1.0),
+    fld_r("columns", "图集列数(0=自动)", FieldType::I32, FieldValueRef::I32(0), 0.0, 1024.0, 1.0),
+    fld_r("rows", "图集行数(0=自动)", FieldType::I32, FieldValueRef::I32(0), 0.0, 1024.0, 1.0),
+    fld("tiles", "瓦片帧表(;或换行分行,-1空)", FieldType::Text, FieldValueRef::Text("")),
+    fld_r(
+        "pixels_per_unit",
+        "PPU",
+        FieldType::F32,
+        FieldValueRef::F32(32.0),
+        0.01,
+        4096.0,
+        1.0,
+    ),
+    fld_r("origin_x", "原点X", FieldType::F32, FieldValueRef::F32(0.0), -100000.0, 100000.0, 0.5),
+    fld_r("origin_y", "原点Y", FieldType::F32, FieldValueRef::F32(0.0), -100000.0, 100000.0, 0.5),
+    fld("sorting_layer", "排序层", FieldType::Text, FieldValueRef::Text("Background")),
+    fld_r("order", "层内顺序", FieldType::I32, FieldValueRef::I32(0), -100000.0, 100000.0, 1.0),
+    fld("enabled", "启用", FieldType::Bool, FieldValueRef::Bool(true)),
+    fld("tile_tints", "逐格染色(-或RRGGBB[AA])", FieldType::Text, FieldValueRef::Text("")),
+    fld("autotile", "自动拼接(off/mask4)", FieldType::Text, FieldValueRef::Text("off")),
+];
+
+/// 2D 动画状态机。`current` 为运行期写回字段（仍可随场景存盘，缺省取 default_state）。
+static ANIMATOR2D_FIELDS: &[FieldDef] = &[
+    fld("states", "状态表 name:row:frames;...", FieldType::Text, FieldValueRef::Text("")),
+    fld("default_state", "默认状态", FieldType::Text, FieldValueRef::Text("idle")),
+    fld("transitions", "转移 from->to:trigger/bool", FieldType::Text, FieldValueRef::Text("")),
+    fld("playing", "播放中", FieldType::Bool, FieldValueRef::Bool(true)),
+    fld("current", "当前状态(运行期)", FieldType::Text, FieldValueRef::Text("")),
+];
+
+/// 2D 精灵矩形遮罩（几何裁剪，非 stencil / 非 CPU 逐像素）。
+/// 字段顺序即契约顺序，与 [`crate::entity::SpriteMaskComp`] 一致。
+static SPRITE_MASK_FIELDS: &[FieldDef] = &[
+    fld_r("size_x", "遮罩宽", FieldType::F32, FieldValueRef::F32(1.0), 0.0, 10_000.0, 0.1),
+    fld_r("size_y", "遮罩高", FieldType::F32, FieldValueRef::F32(1.0), 0.0, 10_000.0, 0.1),
+    fld_r("offset_x", "中心偏移X", FieldType::F32, FieldValueRef::F32(0.0), -10_000.0, 10_000.0, 0.1),
+    fld_r("offset_y", "中心偏移Y", FieldType::F32, FieldValueRef::F32(0.0), -10_000.0, 10_000.0, 0.1),
+    fld(
+        "mode",
+        "裁剪模式",
+        FieldType::Choice(SPRITE_MASK_MODES),
+        FieldValueRef::Choice(0),
+    ),
+    fld("sorting_layer", "排序层", FieldType::Text, FieldValueRef::Text("Default")),
+    fld("enabled", "启用", FieldType::Bool, FieldValueRef::Bool(true)),
+];
+
+/// 体积云（P0-E）：范围 / 密度 / 颜色 / 风。
+static CLOUD_FIELDS: &[FieldDef] = &[
+    fld("size", "体积尺寸", FieldType::Vec3, FieldValueRef::Vec3([40.0, 16.0, 40.0])),
+    fld_r("density", "密度", FieldType::F32, FieldValueRef::F32(0.55), 0.0, 1.0, 0.01),
+    fld("color", "颜色", FieldType::Color, FieldValueRef::Color(0xF2F6FF)),
+    fld("wind", "风", FieldType::Vec3, FieldValueRef::Vec3([0.6, 0.0, 0.2])),
+    fld("seed", "形状种子", FieldType::U32, FieldValueRef::U32(7)),
+    fld("enabled", "启用", FieldType::Bool, FieldValueRef::Bool(true)),
+];
+
+/// Unity 风格粒子系统的扁平字段表（点号分组：main./emission./shape./vel./col./size./rot./noise./render.）。
+///
+/// 唯一来源是 [`crate::particles::field_table`]；这里落成 `FieldDef` 静态表，
+/// 让 `.bscene` 序列化、Inspector、无头 `component`/`set_component`/`get_component`
+/// 全走同一张 schema。
 static PARTICLE_FIELDS: &[FieldDef] = &[
-    fld("emitting", "发射中", FieldType::Bool, FieldValueRef::Bool(true)),
-    fld_r("rate", "发射率", FieldType::F32, FieldValueRef::F32(20.0), 0.0, 10_000.0, 1.0),
-    fld_r("lifetime", "生命周期", FieldType::F32, FieldValueRef::F32(1.0), 0.0, 600.0, 0.1),
-    fld_r("speed", "速度", FieldType::F32, FieldValueRef::F32(2.0), 0.0, 1000.0, 0.1),
-    fld_r("size", "粒径", FieldType::F32, FieldValueRef::F32(0.2), 0.0, 100.0, 0.01),
-    fld("color", "颜色", FieldType::Color, FieldValueRef::Color(0xFFFFFF)),
+    fld_r("main.duration", "持续时间", FieldType::F32, FieldValueRef::F32(5.0), 0.0, 3600.0, 0.1),
+    fld("main.looping", "循环", FieldType::Bool, FieldValueRef::Bool(true)),
+    fld("main.prewarm", "预热", FieldType::Bool, FieldValueRef::Bool(false)),
+    fld_r("main.start_delay", "起始延迟(最小,最大)", FieldType::Vec2, FieldValueRef::Vec2([0.0, 0.0]), 0.0, 60.0, 0.05),
+    fld_r("main.start_lifetime", "生命(最小,最大)", FieldType::Vec2, FieldValueRef::Vec2([0.8, 1.4]), 0.0, 600.0, 0.05),
+    fld_r("main.start_speed", "速度(最小,最大)", FieldType::Vec2, FieldValueRef::Vec2([1.5, 3.0]), 0.0, 1000.0, 0.05),
+    fld_r("main.start_size", "尺寸(最小,最大)", FieldType::Vec2, FieldValueRef::Vec2([0.08, 0.22]), 0.0, 100.0, 0.01),
+    fld("main.start_color", "起始颜色", FieldType::Color, FieldValueRef::Color(0xFFE0A0)),
+    fld_r("main.gravity", "重力系数", FieldType::F32, FieldValueRef::F32(-0.4), -50.0, 50.0, 0.05),
+    fld("main.space", "模拟空间", FieldType::Choice(crate::particles::SIM_SPACES), FieldValueRef::Choice(1)),
+    fld_r("main.max_particles", "最大粒子数", FieldType::U32, FieldValueRef::U32(1000), 1.0, 200000.0, 1.0),
+    fld("main.play_on_awake", "唤醒即播放", FieldType::Bool, FieldValueRef::Bool(true)),
+    fld_r("main.simulation_speed", "模拟速度", FieldType::F32, FieldValueRef::F32(1.0), 0.0, 20.0, 0.05),
+    fld_r("emission.rate_over_time", "发射率/秒", FieldType::F32, FieldValueRef::F32(20.0), 0.0, 10000.0, 0.5),
+    fld_r("emission.burst_count", "爆发条数", FieldType::U32, FieldValueRef::U32(1), 0.0, 32.0, 1.0),
+    fld_r("emission.burst_time", "首条爆发时间", FieldType::F32, FieldValueRef::F32(0.0), 0.0, 600.0, 0.05),
+    fld_r("emission.burst_size", "首条爆发数量", FieldType::U32, FieldValueRef::U32(12), 0.0, 10000.0, 1.0),
+    fld("shape.kind", "发射器形状", FieldType::Choice(crate::particles::SHAPE_KINDS), FieldValueRef::Choice(0)),
+    fld_r("shape.radius", "半径", FieldType::F32, FieldValueRef::F32(0.35), 0.0, 500.0, 0.01),
+    fld_r("shape.angle", "锥角", FieldType::F32, FieldValueRef::F32(25.0), 0.0, 180.0, 0.5),
+    fld("shape.box", "盒尺寸", FieldType::Vec3, FieldValueRef::Vec3([1.0, 1.0, 1.0])),
+    fld("shape.emit_from_edge", "仅从边缘发射", FieldType::Bool, FieldValueRef::Bool(false)),
+    fld("vel.linear", "恒定速度", FieldType::Vec3, FieldValueRef::Vec3([0.0, 0.0, 0.0])),
+    fld("vel.linear_rand", "速度随机", FieldType::Vec3, FieldValueRef::Vec3([0.0, 0.0, 0.0])),
+    fld_r("vel.radial", "径向速度", FieldType::F32, FieldValueRef::F32(0.0), -100.0, 100.0, 0.05),
+    fld_r("vel.speed_modifier", "速度倍率", FieldType::F32, FieldValueRef::F32(1.0), 0.0, 20.0, 0.05),
+    fld("col.mode", "颜色随生命", FieldType::Choice(crate::particles::COLOR_MODES), FieldValueRef::Choice(1)),
+    fld("size.mode", "尺寸随生命", FieldType::Choice(crate::particles::SIZE_MODES), FieldValueRef::Choice(0)),
+    fld_r("size.scale", "尺寸倍率", FieldType::F32, FieldValueRef::F32(1.0), 0.0, 50.0, 0.05),
+    fld_r("rot.initial", "初始旋转(最小,最大)", FieldType::Vec2, FieldValueRef::Vec2([0.0, 0.0]), -360.0, 360.0, 1.0),
+    fld_r("rot.angular", "角速度(最小,最大)", FieldType::Vec2, FieldValueRef::Vec2([0.0, 0.0]), -720.0, 720.0, 1.0),
+    fld_r("noise.strength", "噪声强度", FieldType::F32, FieldValueRef::F32(0.0), 0.0, 100.0, 0.05),
+    fld_r("noise.frequency", "噪声频率", FieldType::F32, FieldValueRef::F32(0.5), 0.0, 20.0, 0.05),
+    fld_r("noise.scroll", "噪声滚动", FieldType::F32, FieldValueRef::F32(0.0), -20.0, 20.0, 0.05),
+    fld("render.mode", "渲染模式", FieldType::Choice(crate::particles::RENDER_MODES), FieldValueRef::Choice(0)),
+    fld("render.material", "材质/贴图(项目相对)", FieldType::Text, FieldValueRef::Text("")),
+    fld("render.sort", "排序", FieldType::Choice(crate::particles::SORT_MODES), FieldValueRef::Choice(0)),
 ];
 
 static RIGIDBODY_FIELDS: &[FieldDef] = &[
@@ -667,13 +1229,13 @@ static REGISTRY: &[ComponentSchema] = &[
     ComponentSchema {
         kind: ComponentKind::Collider,
         label: "Collider 碰撞",
-        unique: true,
+        unique: false,
         fields: COLLIDER_FIELDS,
     },
     ComponentSchema {
         kind: ComponentKind::Audio,
         label: "Audio 音频",
-        unique: true,
+        unique: false,
         fields: AUDIO_FIELDS,
     },
     ComponentSchema {
@@ -700,11 +1262,123 @@ static REGISTRY: &[ComponentSchema] = &[
         unique: true,
         fields: PHYSICS_FIELDS,
     },
+    ComponentSchema {
+        kind: ComponentKind::VolumeCloud,
+        label: "VolumeCloud 体积云",
+        unique: false,
+        fields: CLOUD_FIELDS,
+    },
+    // 末尾顺序必须与 KIND_ORDER 一致（`registry_order_matches_all`）。
+    ComponentSchema {
+        kind: ComponentKind::AudioListener,
+        label: "AudioListener 监听器",
+        unique: true,
+        fields: AUDIO_LISTENER_FIELDS,
+    },
+    ComponentSchema {
+        kind: ComponentKind::Animator,
+        label: "Animator 动画器",
+        unique: true,
+        fields: ANIMATOR_FIELDS,
+    },
+    ComponentSchema {
+        kind: ComponentKind::Animation,
+        label: "Animation 动画",
+        unique: true,
+        fields: ANIMATION_FIELDS,
+    },
+    ComponentSchema {
+        kind: ComponentKind::Sprite,
+        label: "Sprite 精灵",
+        unique: true,
+        fields: SPRITE_FIELDS,
+    },
+    ComponentSchema {
+        kind: ComponentKind::SpriteAnimation,
+        label: "SpriteAnimation 逐帧动画",
+        unique: true,
+        fields: SPRITE_ANIM_FIELDS,
+    },
+    ComponentSchema {
+        kind: ComponentKind::Collider2D,
+        label: "Collider2D 2D碰撞体",
+        unique: false,
+        fields: COLLIDER2D_FIELDS,
+    },
+    ComponentSchema {
+        kind: ComponentKind::Rigidbody2D,
+        label: "Rigidbody2D 2D刚体",
+        unique: true,
+        fields: RIGIDBODY2D_FIELDS,
+    },
+    ComponentSchema {
+        kind: ComponentKind::Tilemap,
+        label: "Tilemap 2D瓦片地图",
+        unique: true,
+        fields: TILEMAP_FIELDS,
+    },
+    ComponentSchema {
+        kind: ComponentKind::Animator2D,
+        label: "Animator2D 2D动画状态机",
+        unique: true,
+        fields: ANIMATOR2D_FIELDS,
+    },
+    ComponentSchema {
+        kind: ComponentKind::SpriteMask,
+        label: "SpriteMask 2D精灵矩形遮罩",
+        unique: true,
+        fields: SPRITE_MASK_FIELDS,
+    },
+    // P0-FX：Sky/Water/ProceduralMesh（多实例，与 VolumeCloud 同口径）。
+    ComponentSchema {
+        kind: ComponentKind::Sky,
+        label: "Sky 渐变天空",
+        unique: false,
+        fields: SkyComp::FIELDS,
+    },
+    ComponentSchema {
+        kind: ComponentKind::Water,
+        label: "Water 解析水面",
+        unique: false,
+        fields: WaterComp::FIELDS,
+    },
+    ComponentSchema {
+        kind: ComponentKind::ProceduralMesh,
+        label: "ProceduralMesh 程序化网格",
+        unique: false,
+        fields: ProceduralMeshComp::FIELDS,
+    },
 ];
 
 /// 全量 schema。
 pub fn registry() -> &'static [ComponentSchema] {
     REGISTRY
+}
+
+/// 字段名归一：Unity 大小写口语（`useGravity` / `castShadow`）→ 注册表字段名
+/// （`gravity` / `cast_shadow`）。
+///
+/// 四语言脚本、无头 op 都从 Unity 文档抄字段名，所以 `get/set_component` 在
+/// 落到 [`get_field`] / [`set_field`] 前统一过这一层；注册表本身保持 snake_case，
+/// 不引入第二套字段表。
+pub fn canon_field(kind: ComponentKind, raw: &str) -> String {
+    let raw = raw.trim();
+    let mut snake = String::with_capacity(raw.len() + 4);
+    for (i, ch) in raw.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if i > 0 {
+                snake.push('_');
+            }
+            snake.push(ch.to_ascii_lowercase());
+        } else {
+            snake.push(ch);
+        }
+    }
+    match (kind, snake.as_str()) {
+        // Unity `Rigidbody.useGravity` ↔ 注册表 `gravity`（bool）。
+        (ComponentKind::Rigidbody, "use_gravity") => "gravity".to_string(),
+        _ => snake,
+    }
 }
 
 pub fn schema(kind: ComponentKind) -> &'static ComponentSchema {
@@ -733,6 +1407,20 @@ pub fn count(e: &Entity, kind: ComponentKind) -> usize {
         ComponentKind::Particle => e.particles.len(),
         ComponentKind::Rigidbody => e.rigidbodies.len(),
         ComponentKind::Physics => usize::from(e.physics.is_some()),
+        ComponentKind::VolumeCloud => e.clouds.len(),
+        ComponentKind::AudioListener => usize::from(e.listener.is_some()),
+        ComponentKind::Animator => e.animators.len(),
+        ComponentKind::Animation => e.animations.len(),
+        ComponentKind::Sprite => e.sprites.len(),
+        ComponentKind::SpriteAnimation => e.sprite_anims.len(),
+        ComponentKind::Collider2D => e.colliders2d.len(),
+        ComponentKind::Rigidbody2D => e.bodies2d.len(),
+        ComponentKind::Tilemap => e.tilemaps.len(),
+        ComponentKind::Animator2D => e.animators2d.len(),
+        ComponentKind::SpriteMask => e.masks2d.len(),
+        ComponentKind::Sky => e.skies.len(),
+        ComponentKind::Water => e.waters.len(),
+        ComponentKind::ProceduralMesh => e.procedural_meshes.len(),
     }
 }
 
@@ -776,6 +1464,7 @@ pub fn add_default(e: &mut Entity, kind: ComponentKind) -> Result<usize, String>
                 event: "start".to_string(),
                 path: String::new(),
                 line: 0,
+                enabled: true,
             });
             i
         }
@@ -784,16 +1473,29 @@ pub fn add_default(e: &mut Entity, kind: ComponentKind) -> Result<usize, String>
             0
         }
         ComponentKind::Collider => {
+            // GAP-COL-01 已收口：一个实体可以挂多个碰撞体（Unity 的 Box/Sphere 并列），
+            // 返回真实下标，第二个起就是新实例，不再被静默复用第 0 个。
+            let i = e.colliders.len();
             e.colliders.push(ColliderComp::default());
-            0
+            i
         }
         ComponentKind::Audio => {
+            let i = e.audios.len();
             e.audios.push(AudioComp::default());
+            i
+        }
+        ComponentKind::AudioListener => {
+            e.listener = Some(crate::entity::AudioListenerComp::default());
             0
         }
         ComponentKind::Terrain => {
             e.terrains.push(TerrainComp::default());
             0
+        }
+        ComponentKind::VolumeCloud => {
+            let i = e.clouds.len();
+            e.clouds.push(VolumeCloudComp::default());
+            i
         }
         ComponentKind::Particle => {
             let i = e.particles.len();
@@ -807,6 +1509,61 @@ pub fn add_default(e: &mut Entity, kind: ComponentKind) -> Result<usize, String>
         ComponentKind::Physics => {
             e.physics = Some(PhysicsComp::default());
             0
+        }
+        ComponentKind::Animator => {
+            e.animators.push(AnimatorComp::default());
+            0
+        }
+        ComponentKind::Animation => {
+            e.animations.push(AnimationComp::default());
+            0
+        }
+        ComponentKind::Sprite => {
+            e.sprites.push(crate::entity::SpriteComp::default());
+            0
+        }
+        ComponentKind::SpriteAnimation => {
+            e.sprite_anims.push(crate::entity::SpriteAnimComp::default());
+            0
+        }
+        ComponentKind::Collider2D => {
+            let i = e.colliders2d.len();
+            e.colliders2d.push(Collider2DComp::default());
+            i
+        }
+        ComponentKind::Rigidbody2D => {
+            e.bodies2d.push(Rigidbody2DComp::default());
+            0
+        }
+        ComponentKind::Tilemap => {
+            e.tilemaps.push(TilemapComp::default());
+            0
+        }
+        ComponentKind::Animator2D => {
+            let mut a = Animator2DComp::default();
+            // current 初始取 default_state（运行期写回字段）。
+            a.current = a.default_state.clone();
+            e.animators2d.push(a);
+            0
+        }
+        ComponentKind::SpriteMask => {
+            e.masks2d.push(SpriteMaskComp::default());
+            0
+        }
+        ComponentKind::Sky => {
+            let i = e.skies.len();
+            e.skies.push(SkyComp::default());
+            i
+        }
+        ComponentKind::Water => {
+            let i = e.waters.len();
+            e.waters.push(WaterComp::default());
+            i
+        }
+        ComponentKind::ProceduralMesh => {
+            let i = e.procedural_meshes.len();
+            e.procedural_meshes.push(ProceduralMeshComp::default());
+            i
         }
     })
 }
@@ -859,6 +1616,48 @@ pub fn remove_at(e: &mut Entity, kind: ComponentKind, index: usize) -> Result<()
         ComponentKind::Physics => {
             e.physics = None;
         }
+        ComponentKind::VolumeCloud => {
+            e.clouds.remove(index);
+        }
+        ComponentKind::AudioListener => {
+            e.listener = None;
+        }
+        ComponentKind::Animator => {
+            e.animators.remove(index);
+        }
+        ComponentKind::Animation => {
+            e.animations.remove(index);
+        }
+        ComponentKind::Sprite => {
+            e.sprites.remove(index);
+        }
+        ComponentKind::SpriteAnimation => {
+            e.sprite_anims.remove(index);
+        }
+        ComponentKind::Collider2D => {
+            e.colliders2d.remove(index);
+        }
+        ComponentKind::Rigidbody2D => {
+            e.bodies2d.remove(index);
+        }
+        ComponentKind::Tilemap => {
+            e.tilemaps.remove(index);
+        }
+        ComponentKind::Animator2D => {
+            e.animators2d.remove(index);
+        }
+        ComponentKind::SpriteMask => {
+            e.masks2d.remove(index);
+        }
+        ComponentKind::Sky => {
+            e.skies.remove(index);
+        }
+        ComponentKind::Water => {
+            e.waters.remove(index);
+        }
+        ComponentKind::ProceduralMesh => {
+            e.procedural_meshes.remove(index);
+        }
     }
     Ok(())
 }
@@ -888,7 +1687,12 @@ pub fn get_field(
                 "material" => FieldValue::Text(m.material.clone()),
                 "cast_shadow" => FieldValue::Bool(m.cast_shadow),
                 "receive_shadow" => FieldValue::Bool(m.receive_shadow),
-                "visible" => FieldValue::Bool(m.visible),
+                // Unity `Renderer.enabled` 别名：唯一真源是 `MeshRef.visible`。
+                "enabled" | "visible" => FieldValue::Bool(m.visible),
+                "lod1_segment" => FieldValue::Text(m.lod1_segment.clone()),
+                "lod1_distance" => FieldValue::F32(m.lod1_distance),
+                "lod2_segment" => FieldValue::Text(m.lod2_segment.clone()),
+                "lod2_distance" => FieldValue::F32(m.lod2_distance),
                 _ => return None,
             }
         }
@@ -903,6 +1707,17 @@ pub fn get_field(
                 "far" => FieldValue::F32(c.far),
                 "enabled" => FieldValue::Bool(c.enabled),
                 "up" => FieldValue::Vec3(c.up),
+                "projection" => FieldValue::Choice(c.projection),
+                "ortho_size" => FieldValue::F32(c.ortho_size),
+                "pitch" => FieldValue::F32(c.pitch.to_degrees()),
+                "follow" => FieldValue::Text(c.follow.clone()),
+                "follow_smooth" => FieldValue::F32(c.follow_smooth),
+                "bounds_min_x" => FieldValue::F32(c.bounds_min_x),
+                "bounds_min_y" => FieldValue::F32(c.bounds_min_y),
+                "bounds_max_x" => FieldValue::F32(c.bounds_max_x),
+                "bounds_max_y" => FieldValue::F32(c.bounds_max_y),
+                "pixel_perfect" => FieldValue::Bool(c.pixel_perfect),
+                "pixels_per_unit" => FieldValue::F32(c.pixels_per_unit),
                 _ => return None,
             }
         }
@@ -916,6 +1731,11 @@ pub fn get_field(
                 "range" => FieldValue::F32(l.range),
                 "cone" => FieldValue::F32(l.cone_angle),
                 "pitch" => FieldValue::F32(l.pitch),
+                "shadow_size" => FieldValue::Choice(shadow_size_index(l.shadow_size)),
+                "shadow_pcf" => FieldValue::I32(l.shadow_pcf),
+                "depth_bias" => FieldValue::F32(l.depth_bias),
+                "slope_bias" => FieldValue::F32(l.slope_bias),
+                "shadow_cascades" => FieldValue::I32(l.shadow_cascades),
                 "enabled" => FieldValue::Bool(l.enabled),
                 _ => return None,
             }
@@ -925,6 +1745,7 @@ pub fn get_field(
             match field {
                 "event" => FieldValue::Text(s.event.clone()),
                 "path" => FieldValue::Text(s.path.clone()),
+                "enabled" => FieldValue::Bool(s.enabled),
                 _ => return None,
             }
         }
@@ -933,13 +1754,20 @@ pub fn get_field(
             match field {
                 "space" => FieldValue::Choice(u.space.index()),
                 "widget" => FieldValue::Choice(u.widget.index()),
+                "render_mode" => FieldValue::Choice(u.render_mode.index()),
+                "camera" => FieldValue::Text(u.camera.clone()),
+                "sorting_order" => FieldValue::I32(u.sorting_order),
                 "anchor" => FieldValue::Vec2(u.anchor),
+                "anchor_max" => FieldValue::Vec2(u.anchor_max),
+                "pivot" => FieldValue::Vec2(u.pivot),
+                "pos" => FieldValue::Vec2(u.pos),
                 "size" => FieldValue::Vec2(u.size),
                 "text" => FieldValue::Text(u.text.clone()),
                 "color" => FieldValue::Color(u.color),
                 "font_size" => FieldValue::F32(u.font_size),
                 "layer" => FieldValue::I32(u.layer),
                 "visible" => FieldValue::Bool(u.visible),
+                "interactable" => FieldValue::Bool(u.interactable),
                 _ => return None,
             }
         }
@@ -953,6 +1781,16 @@ pub fn get_field(
                 "trigger" => FieldValue::Bool(c.is_trigger),
                 "layer" => FieldValue::U32(c.layer),
                 "enabled" => FieldValue::Bool(c.enabled),
+                "friction" => FieldValue::F32(c.friction),
+                "restitution" => FieldValue::F32(c.restitution),
+                _ => return None,
+            }
+        }
+        ComponentKind::AudioListener => {
+            let l = e.listener.as_ref()?;
+            match field {
+                "enabled" => FieldValue::Bool(l.enabled),
+                "volume" => FieldValue::F32(l.volume),
                 _ => return None,
             }
         }
@@ -960,10 +1798,21 @@ pub fn get_field(
             let a = e.audios.get(index)?;
             match field {
                 "clip" => FieldValue::Text(a.clip.clone()),
+                "output" => FieldValue::Text(a.output.clone()),
+                "mute" => FieldValue::Bool(a.mute),
                 "volume" => FieldValue::F32(a.volume),
+                "pitch" => FieldValue::F32(a.pitch),
                 "looping" => FieldValue::Bool(a.looping),
+                "loop" => FieldValue::Bool(a.looping),
+                "play_on_awake" => FieldValue::Bool(a.play_on_awake),
                 "spatial" => FieldValue::Bool(a.spatial),
+                "spatial_blend" => FieldValue::F32(a.spatial_blend),
+                "doppler_level" => FieldValue::F32(a.doppler_level),
+                "rolloff_mode" => FieldValue::Choice(a.rolloff_mode),
                 "min_dist" => FieldValue::F32(a.min_dist),
+                "max_dist" => FieldValue::F32(a.max_dist),
+                "priority" => FieldValue::U32(a.priority as u32),
+                "pan_stereo" => FieldValue::F32(a.pan_stereo),
                 "enabled" => FieldValue::Bool(a.enabled),
                 _ => return None,
             }
@@ -975,21 +1824,35 @@ pub fn get_field(
                 "segments" => FieldValue::I32(t.segments),
                 "height_scale" => FieldValue::F32(t.height_scale),
                 "texture" => FieldValue::Text(t.texture.clone()),
+                "height_seed" => FieldValue::U32(t.height_seed),
+                "noise_scale" => FieldValue::F32(t.noise_scale),
+                "height_offset" => FieldValue::F32(t.height_offset),
                 "enabled" => FieldValue::Bool(t.enabled),
                 _ => return None,
             }
         }
-        ComponentKind::Particle => {
-            let p = e.particles.get(index)?;
+        ComponentKind::VolumeCloud => {
+            let c = e.clouds.get(index)?;
             match field {
-                "emitting" => FieldValue::Bool(p.emitting),
-                "rate" => FieldValue::F32(p.rate),
-                "lifetime" => FieldValue::F32(p.lifetime),
-                "speed" => FieldValue::F32(p.speed),
-                "size" => FieldValue::F32(p.size),
-                "color" => FieldValue::Color(p.color),
+                "size" => FieldValue::Vec3(c.size),
+                "density" => FieldValue::F32(c.density),
+                "color" => FieldValue::Color(c.color),
+                "wind" => FieldValue::Vec3(c.wind),
+                "seed" => FieldValue::U32(c.seed),
+                "enabled" => FieldValue::Bool(c.enabled),
                 _ => return None,
             }
+        }
+        ComponentKind::Sky => e.skies.get(index)?.get(field)?,
+        ComponentKind::Water => e.waters.get(index)?.get(field)?,
+        ComponentKind::ProceduralMesh => e.procedural_meshes.get(index)?.get(field)?,
+        ComponentKind::Particle => {
+            let p = e.particles.get(index)?;
+            // `emitting` 是运行时开关（不写盘之外的语义），其余走 Unity 点号字段表。
+            if crate::particles::is_runtime_field(field) {
+                return Some(FieldValue::Bool(p.rt.playing));
+            }
+            p.sys.get(crate::particles::legacy_alias(field))?
         }
         ComponentKind::Rigidbody => {
             let r = e.rigidbodies.get(index)?;
@@ -1015,6 +1878,146 @@ pub fn get_field(
                 _ => return None,
             }
         }
+        ComponentKind::Animator => {
+            let a = e.animators.get(index)?;
+            match field {
+                "controller" => FieldValue::Text(a.controller.clone()),
+                "avatar" => FieldValue::Text(a.avatar.clone()),
+                "speed" => FieldValue::F32(a.speed),
+                "apply_root_motion" => FieldValue::Bool(a.apply_root_motion),
+                "update_mode" => FieldValue::Choice(a.update_mode),
+                "culling_mode" => FieldValue::Choice(a.culling_mode),
+                "enabled" => FieldValue::Bool(a.enabled),
+                _ => return None,
+            }
+        }
+        ComponentKind::Animation => {
+            let a = e.animations.get(index)?;
+            match field {
+                "clip" => FieldValue::Text(a.clip.clone()),
+                "clips" => FieldValue::Text(a.clips.clone()),
+                "play_on_awake" => FieldValue::Bool(a.play_on_awake),
+                "wrap_mode" => FieldValue::Choice(a.wrap_mode),
+                "speed" => FieldValue::F32(a.speed),
+                "enabled" => FieldValue::Bool(a.enabled),
+                _ => return None,
+            }
+        }
+        ComponentKind::Sprite => {
+            let s = e.sprites.get(index)?;
+            match field {
+                "texture" => FieldValue::Text(s.texture.clone()),
+                "cell_w" => FieldValue::I32(s.cell_w),
+                "cell_h" => FieldValue::I32(s.cell_h),
+                "columns" => FieldValue::I32(s.columns),
+                "rows" => FieldValue::I32(s.rows),
+                "frame" => FieldValue::I32(s.frame),
+                "region" => FieldValue::Text(s.region.clone()),
+                "pivot" => FieldValue::Vec2(s.pivot),
+                "pixels_per_unit" => FieldValue::F32(s.pixels_per_unit),
+                "sorting_layer" => FieldValue::Text(s.sorting_layer.clone()),
+                "order" => FieldValue::I32(s.order),
+                "color" => FieldValue::Color(s.color),
+                "flip_x" => FieldValue::Bool(s.flip_x),
+                "flip_y" => FieldValue::Bool(s.flip_y),
+                "visible" => FieldValue::Bool(s.visible),
+                "enabled" => FieldValue::Bool(s.enabled),
+                "nine_slice" => FieldValue::Text(s.nine_slice.clone()),
+                _ => return None,
+            }
+        }
+        ComponentKind::SpriteAnimation => {
+            let a = e.sprite_anims.get(index)?;
+            match field {
+                "clip" => FieldValue::Text(a.clip.clone()),
+                "row" => FieldValue::I32(a.row),
+                "frames" => FieldValue::Text(a.frames.clone()),
+                "fps" => FieldValue::F32(a.fps),
+                "loop" => FieldValue::Bool(a.r#loop),
+                "playing" => FieldValue::Bool(a.playing),
+                "speed" => FieldValue::F32(a.speed),
+                "sequence" => FieldValue::Text(a.sequence.clone()),
+                "autoplay" => FieldValue::Bool(a.autoplay),
+                "events" => FieldValue::Text(a.events.clone()),
+                "enabled" => FieldValue::Bool(a.enabled),
+                _ => return None,
+            }
+        }
+        ComponentKind::Collider2D => {
+            let c = e.colliders2d.get(index)?;
+            match field {
+                "shape" => FieldValue::Choice(c.shape.index()),
+                "size_x" => FieldValue::F32(c.size_x),
+                "size_y" => FieldValue::F32(c.size_y),
+                "offset_x" => FieldValue::F32(c.offset_x),
+                "offset_y" => FieldValue::F32(c.offset_y),
+                "is_trigger" => FieldValue::Bool(c.is_trigger),
+                "layer" => FieldValue::U32(c.layer as u32),
+                "mask" => FieldValue::U32(c.mask as u32),
+                "friction" => FieldValue::F32(c.friction),
+                "restitution" => FieldValue::F32(c.restitution),
+                "enabled" => FieldValue::Bool(c.enabled),
+                _ => return None,
+            }
+        }
+        ComponentKind::Rigidbody2D => {
+            let b = e.bodies2d.get(index)?;
+            match field {
+                "body_type" => FieldValue::Choice(b.body_type.index()),
+                "gravity_scale" => FieldValue::F32(b.gravity_scale),
+                "velocity_x" => FieldValue::F32(b.velocity_x),
+                "velocity_y" => FieldValue::F32(b.velocity_y),
+                "mass" => FieldValue::F32(b.mass),
+                "drag" => FieldValue::F32(b.drag),
+                "grounded" => FieldValue::Bool(b.grounded),
+                "enabled" => FieldValue::Bool(b.enabled),
+                _ => return None,
+            }
+        }
+        ComponentKind::Tilemap => {
+            let t = e.tilemaps.get(index)?;
+            match field {
+                "texture" => FieldValue::Text(t.texture.clone()),
+                "tile_w" => FieldValue::I32(t.tile_w),
+                "tile_h" => FieldValue::I32(t.tile_h),
+                "columns" => FieldValue::I32(t.columns),
+                "rows" => FieldValue::I32(t.rows),
+                "tiles" => FieldValue::Text(t.tiles.clone()),
+                "pixels_per_unit" => FieldValue::F32(t.pixels_per_unit),
+                "origin_x" => FieldValue::F32(t.origin_x),
+                "origin_y" => FieldValue::F32(t.origin_y),
+                "sorting_layer" => FieldValue::Text(t.sorting_layer.clone()),
+                "order" => FieldValue::I32(t.order),
+                "enabled" => FieldValue::Bool(t.enabled),
+                "tile_tints" => FieldValue::Text(t.tile_tints.clone()),
+                "autotile" => FieldValue::Text(t.autotile.clone()),
+                _ => return None,
+            }
+        }
+        ComponentKind::Animator2D => {
+            let a = e.animators2d.get(index)?;
+            match field {
+                "states" => FieldValue::Text(a.states.clone()),
+                "default_state" => FieldValue::Text(a.default_state.clone()),
+                "transitions" => FieldValue::Text(a.transitions.clone()),
+                "playing" => FieldValue::Bool(a.playing),
+                "current" => FieldValue::Text(a.current.clone()),
+                _ => return None,
+            }
+        }
+        ComponentKind::SpriteMask => {
+            let m = e.masks2d.get(index)?;
+            match field {
+                "size_x" => FieldValue::F32(m.size_x),
+                "size_y" => FieldValue::F32(m.size_y),
+                "offset_x" => FieldValue::F32(m.offset_x),
+                "offset_y" => FieldValue::F32(m.offset_y),
+                "mode" => FieldValue::Choice(m.mode.index()),
+                "sorting_layer" => FieldValue::Text(m.sorting_layer.clone()),
+                "enabled" => FieldValue::Bool(m.enabled),
+                _ => return None,
+            }
+        }
     })
 }
 
@@ -1027,9 +2030,29 @@ pub fn set_field(
     value: FieldValue,
 ) -> Result<(), String> {
     let sch = schema(kind);
-    let def = sch
-        .field(field)
-        .ok_or_else(|| format!("{} 没有字段「{field}」", sch.label))?;
+    // 粒子：`emitting`（运行时开关）与老字段名先映射到 Unity 点号字段，再做 schema 校验。
+    let orig = field;
+    let field = if kind == ComponentKind::Particle {
+        if crate::particles::is_runtime_field(field) {
+            "main.play_on_awake"
+        } else {
+            crate::particles::legacy_alias(field)
+        }
+    } else {
+        field
+    };
+    let def = sch.field(field).ok_or_else(|| {
+        let mut avail: Vec<&str> = sch.fields.iter().map(|f| f.name).collect();
+        if kind == ComponentKind::Particle {
+            avail.push("emitting");
+        }
+        format!(
+            "{} 没有字段「{}」（可用：{}）",
+            sch.label,
+            orig,
+            avail.join(", ")
+        )
+    })?;
     if index >= count(e, kind) {
         return Err(format!(
             "实体「{}」没有第 {index} 个 {} 组件（共 {} 个）",
@@ -1038,6 +2061,19 @@ pub fn set_field(
             count(e, kind)
         ));
     }
+    // 兼容：Choice 字段允许直接传数字下标（无头 CLI / 老脚本走 U32/I32/F32）。
+    let value = match (&def.ty, value) {
+        (FieldType::Choice(names), FieldValue::U32(i)) if (i as usize) < names.len() => {
+            FieldValue::Choice(i as u8)
+        }
+        (FieldType::Choice(names), FieldValue::I32(i)) if i >= 0 && (i as usize) < names.len() => {
+            FieldValue::Choice(i as u8)
+        }
+        (ty, v) => {
+            let _ = ty;
+            v
+        }
+    };
     let v = def.sanitize(value)?;
     match kind {
         ComponentKind::Transform => {
@@ -1057,7 +2093,12 @@ pub fn set_field(
                 ("material", FieldValue::Text(x)) => m.material = x,
                 ("cast_shadow", FieldValue::Bool(x)) => m.cast_shadow = x,
                 ("receive_shadow", FieldValue::Bool(x)) => m.receive_shadow = x,
-                ("visible", FieldValue::Bool(x)) => m.visible = x,
+                // `enabled` 是 `visible` 的 Unity 别名，写哪一个都落到同一字段。
+                ("enabled" | "visible", FieldValue::Bool(x)) => m.visible = x,
+                ("lod1_segment", FieldValue::Text(x)) => m.lod1_segment = x,
+                ("lod1_distance", FieldValue::F32(x)) => m.lod1_distance = x.max(0.0),
+                ("lod2_segment", FieldValue::Text(x)) => m.lod2_segment = x,
+                ("lod2_distance", FieldValue::F32(x)) => m.lod2_distance = x.max(0.0),
                 _ => unreachable!("schema/type 已校验"),
             }
         }
@@ -1072,6 +2113,18 @@ pub fn set_field(
                 ("far", FieldValue::F32(x)) => c.far = x,
                 ("enabled", FieldValue::Bool(x)) => c.enabled = x,
                 ("up", FieldValue::Vec3(x)) => c.up = x,
+                ("projection", FieldValue::Choice(i)) => c.projection = i,
+                ("ortho_size", FieldValue::F32(x)) => c.ortho_size = x,
+                // 俯仰一律过钳制函数：schema 的 -89..89 之外的值也不能落库。
+                ("pitch", FieldValue::F32(x)) => c.pitch = CameraComp::clamp_pitch(x.to_radians()),
+                ("follow", FieldValue::Text(x)) => c.follow = x,
+                ("follow_smooth", FieldValue::F32(x)) => c.follow_smooth = x,
+                ("bounds_min_x", FieldValue::F32(x)) => c.bounds_min_x = x,
+                ("bounds_min_y", FieldValue::F32(x)) => c.bounds_min_y = x,
+                ("bounds_max_x", FieldValue::F32(x)) => c.bounds_max_x = x,
+                ("bounds_max_y", FieldValue::F32(x)) => c.bounds_max_y = x,
+                ("pixel_perfect", FieldValue::Bool(x)) => c.pixel_perfect = x,
+                ("pixels_per_unit", FieldValue::F32(x)) => c.pixels_per_unit = x,
                 _ => unreachable!("schema/type 已校验"),
             }
         }
@@ -1085,6 +2138,11 @@ pub fn set_field(
                 ("range", FieldValue::F32(x)) => l.range = x,
                 ("cone", FieldValue::F32(x)) => l.cone_angle = x,
                 ("pitch", FieldValue::F32(x)) => l.pitch = x,
+                ("shadow_size", FieldValue::Choice(i)) => l.shadow_size = shadow_size_value(i),
+                ("shadow_pcf", FieldValue::I32(x)) => l.shadow_pcf = x,
+                ("depth_bias", FieldValue::F32(x)) => l.depth_bias = x,
+                ("slope_bias", FieldValue::F32(x)) => l.slope_bias = x,
+                ("shadow_cascades", FieldValue::I32(x)) => l.shadow_cascades = x,
                 ("enabled", FieldValue::Bool(x)) => l.enabled = x,
                 _ => unreachable!("schema/type 已校验"),
             }
@@ -1094,6 +2152,7 @@ pub fn set_field(
             match (field, v) {
                 ("event", FieldValue::Text(x)) => s.event = x,
                 ("path", FieldValue::Text(x)) => s.path = x,
+                ("enabled", FieldValue::Bool(x)) => s.enabled = x,
                 _ => unreachable!("schema/type 已校验"),
             }
         }
@@ -1102,13 +2161,20 @@ pub fn set_field(
             match (field, v) {
                 ("space", FieldValue::Choice(i)) => u.space = UiSpace::from_index(i),
                 ("widget", FieldValue::Choice(i)) => u.widget = UiWidget::from_index(i),
+                ("render_mode", FieldValue::Choice(i)) => u.render_mode = CanvasMode::from_index(i),
+                ("camera", FieldValue::Text(x)) => u.camera = x,
+                ("sorting_order", FieldValue::I32(x)) => u.sorting_order = x,
                 ("anchor", FieldValue::Vec2(x)) => u.anchor = x,
+                ("anchor_max", FieldValue::Vec2(x)) => u.anchor_max = x,
+                ("pivot", FieldValue::Vec2(x)) => u.pivot = x,
+                ("pos", FieldValue::Vec2(x)) => u.pos = x,
                 ("size", FieldValue::Vec2(x)) => u.size = x,
                 ("text", FieldValue::Text(x)) => u.text = x,
                 ("color", FieldValue::Color(x)) => u.color = x,
                 ("font_size", FieldValue::F32(x)) => u.font_size = x,
                 ("layer", FieldValue::I32(x)) => u.layer = x,
                 ("visible", FieldValue::Bool(x)) => u.visible = x,
+                ("interactable", FieldValue::Bool(x)) => u.interactable = x,
                 _ => unreachable!("schema/type 已校验"),
             }
         }
@@ -1122,6 +2188,16 @@ pub fn set_field(
                 ("trigger", FieldValue::Bool(x)) => c.is_trigger = x,
                 ("layer", FieldValue::U32(x)) => c.layer = x,
                 ("enabled", FieldValue::Bool(x)) => c.enabled = x,
+                ("friction", FieldValue::F32(x)) => c.friction = x,
+                ("restitution", FieldValue::F32(x)) => c.restitution = x,
+                _ => unreachable!("schema/type 已校验"),
+            }
+        }
+        ComponentKind::AudioListener => {
+            let l = e.listener.as_mut().ok_or("AudioListener 组件不存在")?;
+            match (field, v) {
+                ("enabled", FieldValue::Bool(x)) => l.enabled = x,
+                ("volume", FieldValue::F32(x)) => l.volume = x,
                 _ => unreachable!("schema/type 已校验"),
             }
         }
@@ -1129,10 +2205,21 @@ pub fn set_field(
             let a = e.audios.get_mut(index).ok_or("Audio 组件不存在")?;
             match (field, v) {
                 ("clip", FieldValue::Text(x)) => a.clip = x,
+                ("output", FieldValue::Text(x)) => a.output = x,
+                ("mute", FieldValue::Bool(x)) => a.mute = x,
                 ("volume", FieldValue::F32(x)) => a.volume = x,
+                ("pitch", FieldValue::F32(x)) => a.pitch = x,
                 ("looping", FieldValue::Bool(x)) => a.looping = x,
+                ("loop", FieldValue::Bool(x)) => a.looping = x,
+                ("play_on_awake", FieldValue::Bool(x)) => a.play_on_awake = x,
                 ("spatial", FieldValue::Bool(x)) => a.spatial = x,
+                ("spatial_blend", FieldValue::F32(x)) => a.spatial_blend = x,
+                ("doppler_level", FieldValue::F32(x)) => a.doppler_level = x,
+                ("rolloff_mode", FieldValue::Choice(i)) => a.rolloff_mode = i,
                 ("min_dist", FieldValue::F32(x)) => a.min_dist = x,
+                ("max_dist", FieldValue::F32(x)) => a.max_dist = x,
+                ("priority", FieldValue::U32(x)) => a.priority = x.min(255) as u8,
+                ("pan_stereo", FieldValue::F32(x)) => a.pan_stereo = x,
                 ("enabled", FieldValue::Bool(x)) => a.enabled = x,
                 _ => unreachable!("schema/type 已校验"),
             }
@@ -1144,21 +2231,64 @@ pub fn set_field(
                 ("segments", FieldValue::I32(x)) => t.segments = x,
                 ("height_scale", FieldValue::F32(x)) => t.height_scale = x,
                 ("texture", FieldValue::Text(x)) => t.texture = x,
+                ("height_seed", FieldValue::U32(x)) => t.height_seed = x,
+                ("noise_scale", FieldValue::F32(x)) => t.noise_scale = x,
+                ("height_offset", FieldValue::F32(x)) => t.height_offset = x,
                 ("enabled", FieldValue::Bool(x)) => t.enabled = x,
                 _ => unreachable!("schema/type 已校验"),
             }
         }
-        ComponentKind::Particle => {
-            let p = e.particles.get_mut(index).ok_or("Particle 组件不存在")?;
+        ComponentKind::VolumeCloud => {
+            let c = e.clouds.get_mut(index).ok_or("VolumeCloud 组件不存在")?;
             match (field, v) {
-                ("emitting", FieldValue::Bool(x)) => p.emitting = x,
-                ("rate", FieldValue::F32(x)) => p.rate = x,
-                ("lifetime", FieldValue::F32(x)) => p.lifetime = x,
-                ("speed", FieldValue::F32(x)) => p.speed = x,
-                ("size", FieldValue::F32(x)) => p.size = x,
-                ("color", FieldValue::Color(x)) => p.color = x,
+                ("size", FieldValue::Vec3(x)) => c.size = x,
+                ("density", FieldValue::F32(x)) => c.density = x,
+                ("color", FieldValue::Color(x)) => c.color = x,
+                ("wind", FieldValue::Vec3(x)) => c.wind = x,
+                ("seed", FieldValue::U32(x)) => c.seed = x,
+                ("enabled", FieldValue::Bool(x)) => c.enabled = x,
                 _ => unreachable!("schema/type 已校验"),
             }
+        }
+        // P0-FX：字段级夹紧（如 wave_count 1..=5）在 scene_fx 的 set 内完成。
+        ComponentKind::Sky => {
+            let c = e.skies.get_mut(index).ok_or("Sky 组件不存在")?;
+            c.set(field, v)?;
+        }
+        ComponentKind::Water => {
+            let c = e.waters.get_mut(index).ok_or("Water 组件不存在")?;
+            c.set(field, v)?;
+        }
+        ComponentKind::ProceduralMesh => {
+            let c = e
+                .procedural_meshes
+                .get_mut(index)
+                .ok_or("ProceduralMesh 组件不存在")?;
+            c.set(field, v)?;
+        }
+        ComponentKind::Particle => {
+            let p = e.particles.get_mut(index).ok_or("Particle 组件不存在")?;
+            if crate::particles::is_runtime_field(orig) {
+                match v {
+                    FieldValue::Bool(on) => {
+                        if on {
+                            p.rt.start();
+                        } else {
+                            p.rt.stop();
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "Particle.{field} 需要 bool，收到 {other:?}"
+                        ))
+                    }
+                }
+                return Ok(());
+            }
+            p.sys
+                .set(field, &v)
+                .map_err(|err| format!("Particle.{orig}：{err}"))?;
+            return Ok(());
         }
         ComponentKind::Rigidbody => {
             let r = e
@@ -1187,17 +2317,180 @@ pub fn set_field(
                 _ => unreachable!("schema/type 已校验"),
             }
         }
+        ComponentKind::Animator => {
+            let a = e.animators.get_mut(index).ok_or("Animator 组件不存在")?;
+            match (field, v) {
+                ("controller", FieldValue::Text(x)) => a.controller = x,
+                ("avatar", FieldValue::Text(x)) => a.avatar = x,
+                ("speed", FieldValue::F32(x)) => a.speed = x,
+                ("apply_root_motion", FieldValue::Bool(x)) => a.apply_root_motion = x,
+                ("update_mode", FieldValue::Choice(i)) => a.update_mode = i,
+                ("culling_mode", FieldValue::Choice(i)) => a.culling_mode = i,
+                ("enabled", FieldValue::Bool(x)) => a.enabled = x,
+                _ => unreachable!("schema/type 已校验"),
+            }
+        }
+        ComponentKind::Animation => {
+            let a = e.animations.get_mut(index).ok_or("Animation 组件不存在")?;
+            match (field, v) {
+                ("clip", FieldValue::Text(x)) => a.clip = x,
+                ("clips", FieldValue::Text(x)) => a.clips = x,
+                ("play_on_awake", FieldValue::Bool(x)) => a.play_on_awake = x,
+                ("wrap_mode", FieldValue::Choice(i)) => a.wrap_mode = i,
+                ("speed", FieldValue::F32(x)) => a.speed = x,
+                ("enabled", FieldValue::Bool(x)) => a.enabled = x,
+                _ => unreachable!("schema/type 已校验"),
+            }
+        }
+        ComponentKind::Sprite => {
+            let s = e.sprites.get_mut(index).ok_or("Sprite 组件不存在")?;
+            match (field, v) {
+                ("texture", FieldValue::Text(x)) => s.texture = x,
+                ("cell_w", FieldValue::I32(x)) => s.cell_w = x,
+                ("cell_h", FieldValue::I32(x)) => s.cell_h = x,
+                ("columns", FieldValue::I32(x)) => s.columns = x,
+                ("rows", FieldValue::I32(x)) => s.rows = x,
+                ("frame", FieldValue::I32(x)) => s.frame = x,
+                ("region", FieldValue::Text(x)) => s.region = x,
+                ("pivot", FieldValue::Vec2(x)) => s.pivot = x,
+                ("pixels_per_unit", FieldValue::F32(x)) => s.pixels_per_unit = x,
+                ("sorting_layer", FieldValue::Text(x)) => s.sorting_layer = x,
+                ("order", FieldValue::I32(x)) => s.order = x,
+                ("color", FieldValue::Color(x)) => s.color = x,
+                ("flip_x", FieldValue::Bool(x)) => s.flip_x = x,
+                ("flip_y", FieldValue::Bool(x)) => s.flip_y = x,
+                ("visible", FieldValue::Bool(x)) => s.visible = x,
+                ("enabled", FieldValue::Bool(x)) => s.enabled = x,
+                ("nine_slice", FieldValue::Text(x)) => s.nine_slice = x,
+                _ => unreachable!("schema/type 已校验"),
+            }
+        }
+        ComponentKind::SpriteAnimation => {
+            let a = e
+                .sprite_anims
+                .get_mut(index)
+                .ok_or("SpriteAnimation 组件不存在")?;
+            match (field, v) {
+                ("clip", FieldValue::Text(x)) => a.clip = x,
+                ("row", FieldValue::I32(x)) => a.row = x,
+                ("frames", FieldValue::Text(x)) => a.frames = x,
+                ("fps", FieldValue::F32(x)) => a.fps = x,
+                ("loop", FieldValue::Bool(x)) => a.r#loop = x,
+                ("playing", FieldValue::Bool(x)) => a.playing = x,
+                ("speed", FieldValue::F32(x)) => a.speed = x,
+                ("sequence", FieldValue::Text(x)) => a.sequence = x,
+                ("autoplay", FieldValue::Bool(x)) => a.autoplay = x,
+                ("events", FieldValue::Text(x)) => a.events = x,
+                ("enabled", FieldValue::Bool(x)) => a.enabled = x,
+                _ => unreachable!("schema/type 已校验"),
+            }
+        }
+        ComponentKind::Collider2D => {
+            let c = e
+                .colliders2d
+                .get_mut(index)
+                .ok_or("Collider2D 组件不存在")?;
+            match (field, v) {
+                ("shape", FieldValue::Choice(i)) => c.shape = Collider2DShape::from_index(i),
+                ("size_x", FieldValue::F32(x)) => c.size_x = x,
+                ("size_y", FieldValue::F32(x)) => c.size_y = x,
+                ("offset_x", FieldValue::F32(x)) => c.offset_x = x,
+                ("offset_y", FieldValue::F32(x)) => c.offset_y = x,
+                ("is_trigger", FieldValue::Bool(x)) => c.is_trigger = x,
+                ("layer", FieldValue::U32(x)) => c.layer = (x.min(7)) as u8,
+                ("mask", FieldValue::U32(x)) => c.mask = (x.min(255)) as u8,
+                ("friction", FieldValue::F32(x)) => c.friction = x,
+                ("restitution", FieldValue::F32(x)) => c.restitution = x,
+                ("enabled", FieldValue::Bool(x)) => c.enabled = x,
+                _ => unreachable!("schema/type 已校验"),
+            }
+        }
+        ComponentKind::Rigidbody2D => {
+            let b = e
+                .bodies2d
+                .get_mut(index)
+                .ok_or("Rigidbody2D 组件不存在")?;
+            match (field, v) {
+                ("body_type", FieldValue::Choice(i)) => b.body_type = BodyType2D::from_index(i),
+                ("gravity_scale", FieldValue::F32(x)) => b.gravity_scale = x,
+                ("velocity_x", FieldValue::F32(x)) => b.velocity_x = x,
+                ("velocity_y", FieldValue::F32(x)) => b.velocity_y = x,
+                ("mass", FieldValue::F32(x)) => b.mass = x,
+                ("drag", FieldValue::F32(x)) => b.drag = x,
+                ("grounded", FieldValue::Bool(x)) => b.grounded = x,
+                ("enabled", FieldValue::Bool(x)) => b.enabled = x,
+                _ => unreachable!("schema/type 已校验"),
+            }
+        }
+        ComponentKind::Tilemap => {
+            let t = e.tilemaps.get_mut(index).ok_or("Tilemap 组件不存在")?;
+            match (field, v) {
+                ("texture", FieldValue::Text(x)) => t.texture = x,
+                ("tile_w", FieldValue::I32(x)) => t.tile_w = x,
+                ("tile_h", FieldValue::I32(x)) => t.tile_h = x,
+                ("columns", FieldValue::I32(x)) => t.columns = x,
+                ("rows", FieldValue::I32(x)) => t.rows = x,
+                ("tiles", FieldValue::Text(x)) => t.tiles = x,
+                ("pixels_per_unit", FieldValue::F32(x)) => t.pixels_per_unit = x,
+                ("origin_x", FieldValue::F32(x)) => t.origin_x = x,
+                ("origin_y", FieldValue::F32(x)) => t.origin_y = x,
+                ("sorting_layer", FieldValue::Text(x)) => t.sorting_layer = x,
+                ("order", FieldValue::I32(x)) => t.order = x,
+                ("enabled", FieldValue::Bool(x)) => t.enabled = x,
+                ("tile_tints", FieldValue::Text(x)) => t.tile_tints = x,
+                ("autotile", FieldValue::Text(x)) => t.autotile = x,
+                _ => unreachable!("schema/type 已校验"),
+            }
+        }
+        ComponentKind::Animator2D => {
+            let a = e
+                .animators2d
+                .get_mut(index)
+                .ok_or("Animator2D 组件不存在")?;
+            match (field, v) {
+                ("states", FieldValue::Text(x)) => a.states = x,
+                ("default_state", FieldValue::Text(x)) => a.default_state = x,
+                ("transitions", FieldValue::Text(x)) => a.transitions = x,
+                ("playing", FieldValue::Bool(x)) => a.playing = x,
+                ("current", FieldValue::Text(x)) => a.current = x,
+                _ => unreachable!("schema/type 已校验"),
+            }
+        }
+        ComponentKind::SpriteMask => {
+            let m = e
+                .masks2d
+                .get_mut(index)
+                .ok_or("SpriteMask 组件不存在")?;
+            match (field, v) {
+                ("size_x", FieldValue::F32(x)) => m.size_x = x,
+                ("size_y", FieldValue::F32(x)) => m.size_y = x,
+                ("offset_x", FieldValue::F32(x)) => m.offset_x = x,
+                ("offset_y", FieldValue::F32(x)) => m.offset_y = x,
+                ("mode", FieldValue::Choice(i)) => m.mode = SpriteMaskMode::from_index(i),
+                ("sorting_layer", FieldValue::Text(x)) => m.sorting_layer = x,
+                ("enabled", FieldValue::Bool(x)) => m.enabled = x,
+                _ => unreachable!("schema/type 已校验"),
+            }
+        }
     }
     Ok(())
 }
 
 /// 列出实体全部组件实例与字段值（`list` 命令；只读）。
 pub fn list(e: &Entity) -> Vec<ComponentData> {
+    list_with_index(e).into_iter().map(|(_, d)| d).collect()
+}
+
+/// 同 [`list`]，但带**实例下标**（多实例组件的唯一正确来源）。
+///
+/// 任何“显示/编辑某个实例”的代码都必须用这里的下标，不能用 0 顶替——
+/// 否则两个 Script 会显示成同一个（历史缺陷，已修）。
+pub fn list_with_index(e: &Entity) -> Vec<(usize, ComponentData)> {
     let mut out = Vec::new();
     for &kind in KIND_ORDER {
         for i in 0..count(e, kind) {
             if let Some(d) = ComponentData::from_entity(e, kind, i) {
-                out.push(d);
+                out.push((i, d));
             }
         }
     }
@@ -1226,6 +2519,16 @@ impl ComponentData {
     ///
     /// Transform 是固有组件：不加实例，直接写既有 Transform 的字段（index 0）。
     pub fn apply_to(&self, e: &mut Entity) -> Result<usize, String> {
+        self.apply_to_seq(e, 0)
+    }
+
+    /// 多实例还原：`nth` = 本节点里**同 kind 第几个**快照（0 起）。
+    ///
+    /// - `Transform`：永远写既有 Transform。
+    /// - `Mesh` / `Collider` 的第 0 个：复用已存在实例（Mesh 会自动带 Collider，场景文件里再写
+    ///   一次 Collider 不该变成两个）；第 1 个起**追加新实例**，从而支持一个实体多个 Collider。
+    /// - 其余 kind：每次都追加新实例（多 Script 必须逐条保住）。
+    pub fn apply_to_seq(&self, e: &mut Entity, nth: usize) -> Result<usize, String> {
         let sch = schema(self.kind);
         if self.values.len() != sch.fields.len() {
             return Err(format!(
@@ -1243,9 +2546,10 @@ impl ComponentData {
         }
         // 场景/模板还原是幂等的：Mesh 自动带 Collider 之后，文件里再写一遍 Collider
         // 不应该报「已存在」，直接复用第 0 个实例填字段（与 Unity 反序列化语义一致）。
+        // 但从第 2 个同 kind 快照起必须**追加新实例**（一个实体多个 Collider / 多个 Script）。
         let idx = match self.kind {
-            ComponentKind::Collider if !e.colliders.is_empty() => 0,
-            ComponentKind::Mesh if e.mesh.is_some() => 0,
+            ComponentKind::Collider if nth == 0 && !e.colliders.is_empty() => 0,
+            ComponentKind::Mesh if nth == 0 && e.mesh.is_some() => 0,
             _ => add_default(e, self.kind)?,
         };
         for (f, v) in sch.fields.iter().zip(self.values.iter()) {
@@ -1256,6 +2560,10 @@ impl ComponentData {
 }
 
 /// 一行摘要（检查器值列/日志）。
+fn is_canvas_summary(u: &UiComp) -> bool {
+    u.widget == UiWidget::Canvas
+}
+
 pub fn summary(e: &Entity, kind: ComponentKind, index: usize) -> String {
     let g = |name: &str| {
         get_field(e, kind, index, name)
@@ -1287,10 +2595,15 @@ pub fn summary(e: &Entity, kind: ComponentKind, index: usize) -> String {
                 None => return String::new(),
             };
             format!(
-                "fov {:.0}° depth {} mask 0x{:08X}{}",
+                "fov {:.0}° depth {} mask 0x{:08X}{}{}",
                 c.fov_y.to_degrees(),
                 c.depth,
                 c.layer_mask,
+                if c.pitch.abs() > 1e-6 {
+                    format!(" pitch {:.0}°", c.pitch.to_degrees())
+                } else {
+                    String::new()
+                },
                 if c.main { " · 主相机" } else { "" }
             )
         }
@@ -1324,6 +2637,20 @@ pub fn summary(e: &Entity, kind: ComponentKind, index: usize) -> String {
             } else {
                 format!(" · {}", u.text)
             };
+            if is_canvas_summary(u) {
+                return format!(
+                    "Canvas {} · sort {} · {:.0}×{:.0}{}",
+                    u.render_mode.as_str(),
+                    u.sorting_order,
+                    u.size[0],
+                    u.size[1],
+                    if u.camera.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · 相机 {}", u.camera.trim())
+                    }
+                );
+            }
             format!(
                 "{} / {} {:.0}×{:.0}{}",
                 u.space.as_str(),
@@ -1345,6 +2672,10 @@ pub fn summary(e: &Entity, kind: ComponentKind, index: usize) -> String {
                 if c.is_trigger { " · 触发" } else { "" }
             )
         }
+        ComponentKind::AudioListener => match e.listener.as_ref() {
+            Some(l) => format!("监听器 {} 音量 {:.2}", if l.enabled { "开" } else { "关" }, l.volume),
+            None => String::new(),
+        },
         ComponentKind::Audio => {
             let a = match e.audios.get(index) {
                 Some(a) => a,
@@ -1367,16 +2698,57 @@ pub fn summary(e: &Entity, kind: ComponentKind, index: usize) -> String {
                 t.size[0], t.size[1], t.segments
             )
         }
+        ComponentKind::VolumeCloud => {
+            let c = match e.clouds.get(index) {
+                Some(c) => c,
+                None => return String::new(),
+            };
+            format!(
+                "{:.0}×{:.0}×{:.0} 密度 {:.2}",
+                c.size[0], c.size[1], c.size[2], c.density
+            )
+        }
+        ComponentKind::Sky => {
+            let c = match e.skies.get(index) {
+                Some(c) => c,
+                None => return String::new(),
+            };
+            format!("强度 {:.2} 太阳盘 {:.0}", c.intensity, c.sun_disc)
+        }
+        ComponentKind::Water => {
+            let c = match e.waters.get(index) {
+                Some(c) => c,
+                None => return String::new(),
+            };
+            format!(
+                "y={:.1} 波{} 清晰{:.2} 泡沫{:.2}",
+                c.level, c.wave_count, c.clarity, c.foam
+            )
+        }
+        ComponentKind::ProceduralMesh => {
+            let c = match e.procedural_meshes.get(index) {
+                Some(c) => c,
+                None => return String::new(),
+            };
+            format!(
+                "{} ×{} 细分{} 种子{}",
+                c.preset_name(),
+                c.count,
+                c.subdiv,
+                c.seed
+            )
+        }
         ComponentKind::Particle => {
             let p = match e.particles.get(index) {
                 Some(p) => p,
                 None => return String::new(),
             };
             format!(
-                "{}{} 匀速 {:.1}",
-                p.rate,
-                if p.emitting { " 发射" } else { " 停止" },
-                p.speed
+                "{} 存活 · {:.0}/s · {} · {}",
+                p.rt.alive.len(),
+                p.sys.emission.rate_over_time,
+                p.sys.shape_kind_str(),
+                if p.rt.playing { "播放" } else { "停止" }
             )
         }
         ComponentKind::Rigidbody => {
@@ -1412,6 +2784,167 @@ pub fn summary(e: &Entity, kind: ComponentKind, index: usize) -> String {
                 p.friction,
                 p.restitution,
                 if p.is_static { " 静态" } else { " 动态" }
+            )
+        }
+        ComponentKind::Animator => {
+            let a = match e.animators.get(index) {
+                Some(a) => a,
+                None => return String::new(),
+            };
+            let ctrl = if a.controller.is_empty() {
+                "（无控制器）"
+            } else {
+                a.controller.as_str()
+            };
+            format!(
+                "{} · speed {:.2}{}",
+                ctrl,
+                a.speed,
+                if a.enabled { "" } else { " · 禁用" }
+            )
+        }
+        ComponentKind::Animation => {
+            let a = match e.animations.get(index) {
+                Some(a) => a,
+                None => return String::new(),
+            };
+            let clip = if a.clip.is_empty() {
+                "（未指定剪辑）"
+            } else {
+                a.clip.as_str()
+            };
+            format!(
+                "{} · speed {:.2}{}",
+                clip,
+                a.speed,
+                if a.enabled { "" } else { " · 禁用" }
+            )
+        }
+        ComponentKind::Sprite => {
+            let s = match e.sprites.get(index) {
+                Some(s) => s,
+                None => return String::new(),
+            };
+            let tex = if s.texture.is_empty() {
+                "（未指定纹理）".to_string()
+            } else {
+                s.texture.rsplit('/').next().unwrap_or(&s.texture).to_string()
+            };
+            format!(
+                "{} · 帧 {} · {:.0}ppu · {}#{}{}",
+                tex,
+                s.frame,
+                s.pixels_per_unit,
+                s.sorting_layer,
+                s.order,
+                if s.enabled && s.visible { "" } else { " · 隐藏" }
+            )
+        }
+        ComponentKind::SpriteAnimation => {
+            let a = match e.sprite_anims.get(index) {
+                Some(a) => a,
+                None => return String::new(),
+            };
+            let clip = if a.clip.is_empty() {
+                "（未指定剪辑）"
+            } else {
+                a.clip.as_str()
+            };
+            format!(
+                "{} · {:.1}fps · {}{}",
+                clip,
+                a.fps,
+                if a.r#loop { "循环" } else { "单次" },
+                if a.playing { " · 播放中" } else { " · 停止" }
+            )
+        }
+        ComponentKind::Collider2D => {
+            let c = match e.colliders2d.get(index) {
+                Some(c) => c,
+                None => return String::new(),
+            };
+            format!(
+                "{} {:.2}×{:.2} offset({:.2},{:.2}) L{}/{:02x} μ{:.2} e{:.2}{}{}",
+                c.shape.as_str(),
+                c.size_x,
+                c.size_y,
+                c.offset_x,
+                c.offset_y,
+                c.layer,
+                c.mask,
+                c.friction,
+                c.restitution,
+                if c.is_trigger { " · 触发" } else { "" },
+                if c.enabled { "" } else { " · 禁用" }
+            )
+        }
+        ComponentKind::Rigidbody2D => {
+            let b = match e.bodies2d.get(index) {
+                Some(b) => b,
+                None => return String::new(),
+            };
+            format!(
+                "{} v({:.2},{:.2}) g{:.2} m{:.2} drag{:.2}{}{}",
+                b.body_type.as_str(),
+                b.velocity_x,
+                b.velocity_y,
+                b.gravity_scale,
+                b.mass,
+                b.drag,
+                if b.grounded { " · 接地" } else { "" },
+                if b.enabled { "" } else { " · 禁用" }
+            )
+        }
+        ComponentKind::Tilemap => {
+            let t = match e.tilemaps.get(index) {
+                Some(t) => t,
+                None => return String::new(),
+            };
+            let cells = crate::tilemap2d::parse_tiles(&t.tiles).filled_count();
+            format!(
+                "{} {}×{} 格{} · {}ppu{}{}",
+                if t.texture.is_empty() {
+                    "(无纹理)"
+                } else {
+                    &t.texture
+                },
+                t.tile_w,
+                t.tile_h,
+                cells,
+                t.pixels_per_unit,
+                t.sorting_layer,
+                if t.enabled { "" } else { " · 禁用" }
+            )
+        }
+        ComponentKind::Animator2D => {
+            let a = match e.animators2d.get(index) {
+                Some(a) => a,
+                None => return String::new(),
+            };
+            format!(
+                "{} → {}{}",
+                if a.current.is_empty() {
+                    &a.default_state
+                } else {
+                    &a.current
+                },
+                a.default_state,
+                if a.playing { "" } else { " · 暂停" }
+            )
+        }
+        ComponentKind::SpriteMask => {
+            let m = match e.masks2d.get(index) {
+                Some(m) => m,
+                None => return String::new(),
+            };
+            format!(
+                "{} {:.2}×{:.2} @({:.2},{:.2}){}",
+                m.mode.as_str(),
+                m.size_x,
+                m.size_y,
+                m.offset_x,
+                m.offset_y,
+                if m.enabled { "" } else { " · 禁用" }
             )
         }
     }
@@ -1473,15 +3006,19 @@ pub fn parse_field_value(ty: FieldType, s: &str) -> Option<FieldValue> {
         FieldType::F32 => FieldValue::F32(s.parse().ok()?),
         FieldType::I32 => FieldValue::I32(s.parse().ok()?),
         FieldType::U32 => {
-            let hex = s
-                .strip_prefix("0x")
-                .or_else(|| s.strip_prefix("0X"))
-                .unwrap_or(s);
-            FieldValue::U32(
-                u32::from_str_radix(hex, 16)
-                    .or_else(|_| s.parse::<u32>())
-                    .ok()?,
-            )
+            // 显式 `0x` 前缀 → 只按十六进制；纯十进制数字 → 只按十进制；
+            // 其余（如 `ff`/`b0`）才退回十六进制。
+            // 曾经的顺序是"先十六进制、失败再十进制"，导致十进制 `165` 被读成
+            // 0x165 再被 clamp 到 255 —— 掩码这类 U32 字段存盘再读回就静默改值。
+            let is_dec = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            let v = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                u32::from_str_radix(hex, 16).ok()?
+            } else if is_dec {
+                s.parse::<u32>().ok()?
+            } else {
+                u32::from_str_radix(s, 16).or_else(|_| s.parse::<u32>()).ok()?
+            };
+            FieldValue::U32(v)
         }
         FieldType::Bool => FieldValue::Bool(match s.to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => true,
@@ -1841,10 +3378,12 @@ mod tests {
 
     #[test]
     fn inspector_enabled_field_only_on_disableable_components() {
-        // Transform 是固有组件，不可禁用；Mesh/Script/Ui 等 schema 也没有 enabled 字段。
+        // Transform 是固有组件，不可禁用；Ui 只有 visible，没有 enabled。
         assert!(schema(ComponentKind::Transform).enabled_field().is_none());
-        assert!(schema(ComponentKind::Mesh).enabled_field().is_none());
-        assert!(schema(ComponentKind::Script).enabled_field().is_none());
+        assert!(schema(ComponentKind::Ui).enabled_field().is_none());
+        // Mesh（Renderer.enabled 别名 visible）与 Script（Behaviour.enabled）本轮起可启停。
+        assert!(schema(ComponentKind::Mesh).enabled_field().is_some());
+        assert!(schema(ComponentKind::Script).enabled_field().is_some());
         // Camera/Light/Collider/Audio/Terrain/Rigidbody 头部启用勾选有 schema 字段支撑。
         for k in [
             ComponentKind::Camera,

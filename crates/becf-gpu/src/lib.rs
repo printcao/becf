@@ -8,8 +8,34 @@
 //! 逐三角 tint/深度”的扫描转换；后续 PBR / 阴影 / 后处理再升级到着色器管线。
 
 pub mod aa;
+// 近平面裁剪（clip-space w>=eps）：纯函数，Sutherland–Hodgman + 扇形三角化。
+// Android EGL 上下文基座（仅 android 编译；Windows 路径不受影响）。
+#[cfg(target_os = "android")]
+pub mod android_egl;
+// Android 逐阶段 GL 错误定位（首个错误 file:line + 节流计数）。
+#[cfg(target_os = "android")]
+pub mod android_gl_diag;
+// Android GLES3 立即模式 shader 提交（VAO/VBO + u_mvp），路线 A。
+#[cfg(target_os = "android")]
+pub mod android_immediate;
+// Android 固定管线调用拦截器（残留调用即 FATAL + file:line + 计数）。
+// 正常 shader 路径下这些包装器不会被调用，dead_code 是预期的（安全网）。
+#[cfg(target_os = "android")]
+#[allow(dead_code)]
+pub mod android_fixed_guard;
+// Android 统一日志（tag BECF + 文件 + stderr tee + 信号），供 engine/mainstream 复用。
+#[cfg(target_os = "android")]
+pub use becf_platform::android_log;
+pub mod clip;
 pub mod gl_fixed;
 pub mod grass_gpu;
+// PC/Android 共用的唯一渲染日志（[gl]/[shader]/[frame-gl]，Android 走 logcat BECF）。
+pub mod render_log;
+// G0/G1：GPU 场景管线（着色器光照/阴影；CPU 只上传几何与灯光数组）。
+pub mod scene_gl;
+// 独立的沙滩/水面复刻场景（previewr.html 1:1），与 scene_gl 水面互不影响。
+pub mod scene_ocean;
+pub mod sdf_batch;
 pub mod text_atlas;
 pub mod ui_batch;
 #[cfg(feature = "vk")]
@@ -19,6 +45,30 @@ pub use aa::{AaActual, AaMode};
 pub use gl_fixed::GlFixedRaster;
 #[cfg(feature = "vk")]
 pub use vk_stream::VkStream;
+pub use scene_gl::{GpuLight, GpuMaterial, GpuMesh, SceneGl, SceneStats, ShadowQuality};
+pub use scene_ocean::{OceanParams, OceanScene, OceanStats, OceanToggles};
+pub use render_log::{frame_stats, gl_info, shader_log};
+
+/// 逐阶段 GL 错误打点（`crate::gl_check!("pass-name")`）。
+///
+/// * Android：走 `android_gl_diag::checkpoint`，粘性错误一次取净，并记录
+///   "首个错误的 file:line + 节流计数"，logcat tag `BECF` 可查；
+/// * Windows：默认 no-op（固定管线自检已有自己的 `glGetError` 打点，这里只
+///   保证调用点在两个平台都能编译——这也是 arm64 产物不再引用 WGL 符号的前提：
+///   平台差异只允许出现在 `#[cfg]` 里，不允许出现"只在 Windows 存在的宏"）。
+#[macro_export]
+macro_rules! gl_check {
+    ($tag:expr) => {{
+        #[cfg(target_os = "android")]
+        {
+            $crate::android_gl_diag::checkpoint($tag, file!(), line!());
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = &$tag;
+        }
+    }};
+}
 
 /// 建一个 GPU 光栅后端；失败时返回原因（调用方回退 CPU 光栅）。
 ///

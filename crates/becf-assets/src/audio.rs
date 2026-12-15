@@ -33,6 +33,8 @@ pub const AUDIO_SEG_VERSION: u8 = 1;
 pub const AUDIO_CODEC_OPUS: u8 = 1;
 /// 编码 ID：Ogg/Vorbis（源资产里有 1 个真 Vorbis，必须支持）。
 pub const AUDIO_CODEC_VORBIS: u8 = 2;
+/// 编码 ID：WAV/PCM（打包进 `BECFAST1` 时统一转成 s16le，此 ID 仅记录源编码）。
+pub const AUDIO_CODEC_PCM: u8 = 0;
 /// 段头固定长度。
 pub const AUDIO_HEADER_LEN: usize = 30;
 
@@ -83,6 +85,168 @@ pub fn decode_ogg_bytes(bytes: &[u8]) -> Result<DecodedAudio, String> {
             "未知 Ogg 编码（首包标识 {:02X?}）：只接 Opus/Vorbis",
             id
         ))
+    }
+}
+
+/// 统一音频分派：RIFF/WAVE → WAV；OggS → Opus/Vorbis；其它明确报错（绝不返回静音）。
+///
+/// 打包期 `bundle-audio` 与运行期旧路径都走这里，避免"工具能解、引擎不能解"的漂移。
+pub fn decode_any_audio(bytes: &[u8]) -> Result<DecodedAudio, String> {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return decode_wav_bytes(bytes);
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
+        return decode_ogg_bytes(bytes);
+    }
+    Err(format!(
+        "无法识别的音频容器（前 12 字节 {:02X?}）：只支持 WAV/PCM 与 Ogg(Opus/Vorbis)",
+        bytes.get(0..12).unwrap_or(&[])
+    ))
+}
+
+/// 最小 WAV 解码：PCM u8 / PCM i16 / IEEE float32。
+///
+/// 不支持的编码（24/32bit PCM、EXTENSIBLE）返回 Err 并说明原因，**不当静音**。
+/// 与引擎旧实现同源（2026-12-13 下沉到 becf-assets，供打包器与运行期共用）。
+pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedAudio, String> {
+    if bytes.len() < 44 {
+        return Err("WAV 太短（<44 字节）".to_string());
+    }
+    if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("不是 RIFF/WAVE".to_string());
+    }
+    let mut pos = 12usize;
+    let mut fmt: Option<(u16, u16, u32, u16)> = None;
+    let mut data: Option<&[u8]> = None;
+    while pos + 8 <= bytes.len() {
+        let id = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]];
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let body = pos + 8;
+        let end = body.saturating_add(size).min(bytes.len());
+        if &id == b"fmt " && end >= body + 16 {
+            let format = u16::from_le_bytes([bytes[body], bytes[body + 1]]);
+            let channels = u16::from_le_bytes([bytes[body + 2], bytes[body + 3]]);
+            let rate = u32::from_le_bytes([
+                bytes[body + 4],
+                bytes[body + 5],
+                bytes[body + 6],
+                bytes[body + 7],
+            ]);
+            let bits = u16::from_le_bytes([bytes[body + 14], bytes[body + 15]]);
+            fmt = Some((format, channels, rate, bits));
+        } else if &id == b"data" {
+            data = Some(&bytes[body..end]);
+        }
+        pos = end + (size & 1);
+    }
+    let (format, channels, rate, bits) = fmt.ok_or_else(|| "WAV 缺 fmt 块".to_string())?;
+    let data = data.ok_or_else(|| "WAV 缺 data 块".to_string())?;
+    if channels == 0 || rate == 0 {
+        return Err(format!("WAV 参数非法 ch={channels} sr={rate}"));
+    }
+    let ch = channels as usize;
+    let mut samples: Vec<f32> = Vec::new();
+    match (format, bits) {
+        (1, 8) => {
+            for b in data {
+                samples.push((*b as f32 - 128.0) / 128.0);
+            }
+        }
+        (1, 16) => {
+            for c in data.chunks_exact(2) {
+                let v = i16::from_le_bytes([c[0], c[1]]);
+                samples.push(v as f32 / 32768.0);
+            }
+        }
+        (3, 32) => {
+            for c in data.chunks_exact(4) {
+                let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                samples.push(v.clamp(-1.0, 1.0));
+            }
+        }
+        (f, b) => {
+            return Err(format!(
+                "WAV 不支持的编码 format={f} bits={b}（支持 PCM8/PCM16/F32）"
+            ))
+        }
+    }
+    if samples.is_empty() {
+        return Err("WAV data 为空".to_string());
+    }
+    let frames = (samples.len() / ch) as u64;
+    let (peak, rms) = peak_rms(&samples);
+    Ok(DecodedAudio {
+        codec: AUDIO_CODEC_PCM,
+        sample_rate: rate,
+        channels,
+        source_rate: rate,
+        pre_skip: 0,
+        frames,
+        granule_frames: Some(frames),
+        packets: 1,
+        peak,
+        rms,
+        samples,
+    })
+}
+
+impl DecodedAudio {
+    /// 转成打包用的 16-bit little-endian PCM（interleaved）。
+    /// 采样先 clamp 到 [-1,1]，避免削波溢出成噪声。
+    pub fn to_pcm_s16le(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.samples.len() * 2);
+        for s in &self.samples {
+            let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    /// 由 bundle 里的 s16le PCM 重建 f32 片段（运行期不再解码）。
+    pub fn from_pcm_s16le(
+        pcm: &[u8],
+        channels: u16,
+        sample_rate: u32,
+        frames: u64,
+        codec: u8,
+    ) -> Result<DecodedAudio, String> {
+        if channels == 0 || sample_rate == 0 {
+            return Err(format!(
+                "PCM 头非法 ch={channels} sr={sample_rate}"
+            ));
+        }
+        if pcm.len() % 2 != 0 {
+            return Err(format!("PCM 字节数 {} 不是偶数（s16le 截断）", pcm.len()));
+        }
+        let mut samples = Vec::with_capacity(pcm.len() / 2);
+        for c in pcm.chunks_exact(2) {
+            samples.push(i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0);
+        }
+        let expect_frames = samples.len() / channels as usize;
+        if frames != 0 && expect_frames as u64 != frames {
+            return Err(format!(
+                "PCM 帧数不符：头里 {frames}，实际 {expect_frames}"
+            ));
+        }
+        let (peak, rms) = peak_rms(&samples);
+        Ok(DecodedAudio {
+            codec,
+            sample_rate,
+            channels,
+            source_rate: sample_rate,
+            pre_skip: 0,
+            frames: expect_frames as u64,
+            granule_frames: Some(expect_frames as u64),
+            packets: 1,
+            peak,
+            rms,
+            samples,
+        })
     }
 }
 

@@ -11,7 +11,7 @@
 //! 每一步的 HRESULT 都写进错误消息，绝不吞错。
 //!
 //! 权威 GUID/槽位出处：Windows SDK `mscoree.h`（10.0.16299.0/um）；
-//! 本机实跑证据见 `C# 宿主验证`。
+//! 本机实跑证据见 `docs/验收/D-CSharp-20261209.md`。
 
 // COM vtable 字段名沿用 Windows SDK 的 PascalCase（Start/GetInterface 等）；
 // GUID 常量沿用 SDK 的 PascalCase；GetProcAddress 与 pyhost 的 extern 声明
@@ -22,8 +22,13 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::vm::Host;
+
+use super::hostcall::{self, REQ_FILE, RESP_FILE};
 
 type HRESULT = i32;
 type DWORD = u32;
@@ -173,7 +178,9 @@ fn hr_text(hr: HRESULT) -> String {
 }
 
 /// 初始化 CLR（主路径 + 回退）。成功返回宿主裸指针；失败返回带逐步 HRESULT 的错误。
-fn init_clr() -> Result<*mut ICLRRuntimeHost, String> {
+///
+/// `pub(crate)`：内存引导器/其它 C# 入口复用同一进程级 CLR 与调用锁。
+pub(crate) fn init_clr() -> Result<*mut ICLRRuntimeHost, String> {
     let cached = HOST.load(Ordering::SeqCst);
     if !cached.is_null() {
         return Ok(cached);
@@ -299,7 +306,11 @@ pub struct DispatchOutcome {
     pub status: u32,
 }
 
-/// 在指定 DLL 上调用 Bridge.Dispatch。
+/// 在指定 DLL 上调用 Bridge.Dispatch（旧签名，无真实宿主）。
+///
+/// 内部走 [`crate::host::NullGameHost`]：C# 事件里若调用文件信箱宿主函数，
+/// 会收到 `E...` 错误响应而不是崩溃。新代码应使用
+/// [`dispatch_in_dll_with_host`] 传入真实 `Host`。
 ///
 /// `event` 为**裸事件名**（如 `tick`）；harness 反射时统一查找 `on_<event>`。
 pub fn dispatch_in_dll(
@@ -309,10 +320,32 @@ pub fn dispatch_in_dll(
     result_path: &Path,
     error_path: &Path,
 ) -> Result<DispatchOutcome, String> {
-    use super::compiler::escape_field;
+    let mut null_host = crate::host::NullGameHost;
+    dispatch_in_dll_with_host(
+        dll,
+        event,
+        arg,
+        result_path,
+        error_path,
+        &mut null_host,
+    )
+}
 
-    let _lock = CALL_LOCK.lock().map_err(|e| format!("CLR 调用锁中毒: {e}"))?;
-    let host = init_clr()?;
+/// 在指定 DLL 上调用 Bridge.Dispatch，并在调用期间运行 C#→Rust 文件信箱服务线程。
+///
+/// 信箱文件固定在进程当前工作目录（`becf_host_req.txt` / `becf_host_resp.txt`），
+/// 与 C# `BecfHost.Call` 的相对路径一致。**每次 Dispatch 起一个服务线程**，
+/// 用裸指针把 `host` 传给它；`ExecuteInDefaultAppDomain` 返回后立即置停止位并
+/// `join`，保证 Dispatch 返回前线程已退出、不泄漏后台线程。
+pub fn dispatch_in_dll_with_host(
+    dll: &Path,
+    event: &str,
+    arg: &str,
+    result_path: &Path,
+    error_path: &Path,
+    host: &mut dyn Host,
+) -> Result<DispatchOutcome, String> {
+    use super::compiler::escape_field;
 
     let payload = format!(
         "{}\t{}\t{}\t{}",
@@ -321,17 +354,140 @@ pub fn dispatch_in_dll(
         escape_field(&result_path.to_string_lossy()),
         escape_field(&error_path.to_string_lossy())
     );
+    run_dispatch(
+        dll,
+        "BecfGenerated.Bridge",
+        "Dispatch",
+        &payload,
+        host,
+    )
+}
 
-    let dll_w = wide(&dll.to_string_lossy());
-    let type_w = wide("BecfGenerated.Bridge");
-    let method_w = wide("Dispatch");
-    let arg_w = wide(&payload);
+/// 内存程序集 Dispatch（正式包路径）：
+///
+/// 脚本 PE 字节（BECFPKG1 内的 C# 程序集）经 base64 包进外层 payload，
+/// 由固定引导器 `BecfGenerated.MemLoader.Dispatch` 调 `Assembly.Load(byte[])`
+/// 后反射调用脚本 harness。全程不把脚本 DLL 写到磁盘；文件信箱与
+/// [`dispatch_in_dll_with_host`] 完全一致。
+pub fn dispatch_in_memory_with_host(
+    script_bytes: &[u8],
+    event: &str,
+    arg: &str,
+    result_path: &Path,
+    error_path: &Path,
+    host: &mut dyn Host,
+) -> Result<DispatchOutcome, String> {
+    use super::compiler::escape_field;
+
+    let loader = super::memloader::ensure_dll()?;
+
+    // 内层仍是 harness 的 event\targ\tresult\terror（字段已转义）。
+    let inner = format!(
+        "{}\t{}\t{}\t{}",
+        escape_field(event),
+        escape_field(arg),
+        escape_field(&result_path.to_string_lossy()),
+        escape_field(&error_path.to_string_lossy())
+    );
+    let b64 = super::memloader::encode_base64(script_bytes);
+    // 引导器按第一个真实 tab 切出 base64 与内层 payload。
+    let wrapper = format!("{b64}\t{inner}");
+
+    run_dispatch(
+        &loader,
+        "BecfGenerated.MemLoader",
+        "Dispatch",
+        &wrapper,
+        host,
+    )
+}
+
+/// 通用 CLR 派发：调用期间运行 C#→Rust 文件信箱服务线程，
+/// `ExecuteInDefaultAppDomain` 返回前 join，不泄漏后台线程。
+///
+/// `assembly` 是承载入口类型的磁盘程序集（文件模式=脚本 DLL；内存模式=
+/// 固定引导器），`type_name`/`method_name` 为入口，`payload` 为已转义的
+/// 单行参数。
+fn run_dispatch(
+    assembly: &Path,
+    type_name: &str,
+    method_name: &str,
+    payload: &str,
+    host: &mut dyn Host,
+) -> Result<DispatchOutcome, String> {
+    let _lock = CALL_LOCK.lock().map_err(|e| format!("CLR 调用锁中毒: {e}"))?;
+    let clr_host = init_clr()?;
+
+    // 信箱路径：进程工作目录（C# 侧用相对文件名，两边必须是同一个目录）。
+    let cwd = std::env::current_dir()
+        .map_err(|e| format!("获取进程工作目录失败（文件信箱需要）: {e}"))?;
+    let req_path = cwd.join(REQ_FILE);
+    let resp_path = cwd.join(RESP_FILE);
+    // 清掉上一次 Dispatch 的残留，避免 C# 读到旧请求/旧响应。
+    let _ = std::fs::remove_file(&req_path);
+    let _ = std::fs::remove_file(&resp_path);
+
+    // 胖指针拆成两个 usize 再过线程边界（`*mut dyn Host` 不是 Send，且 edition
+    // 2021 的闭包精确捕获会把包装结构体的字段直接捕获，所以不能用包装结构体绕过）；
+    // 线程只在本函数作用域内使用，join 返回后 host 才可能被释放。
+    let fat: (*mut (), *const ()) = unsafe { std::mem::transmute(host as *mut dyn Host) };
+    let host_data = fat.0 as usize;
+    let host_vt = fat.1 as usize;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = stop.clone();
+    let req_worker = req_path.clone();
+    let resp_worker = resp_path.clone();
+
+    // 引擎正式包：`bridge::with_host` 已安装线程本地 Host，C# 走
+    // `DllImport("mainstream.dll")` → `becf_cs_host_call` 快路径，**不需要**
+    // 文件信箱线程。旧实现无条件每事件起一个线程再 join，8 个 C# 敌人脚本
+    // 每帧约 60ms（16fps 的根因）；只有测试/无 cdylib 的兜底路径才启动信箱。
+    let need_mailbox = !crate::csharp::bridge::has_current_host();
+    let worker = if need_mailbox {
+        Some(
+            std::thread::Builder::new()
+                .name("becf-cs-host-mailbox".to_string())
+                .spawn(move || {
+                    // SAFETY: 由同一 Dispatch 内的 host 胖指针拆分而来，join 前有效。
+                    let ptr: *mut dyn Host = unsafe {
+                        std::mem::transmute::<(*mut (), *const ()), *mut dyn Host>((
+                            host_data as *mut (),
+                            host_vt as *const (),
+                        ))
+                    };
+                    while !stop_worker.load(Ordering::Relaxed) {
+                        if req_worker.exists() {
+                            match hostcall::serve_once(&req_worker, &resp_worker, unsafe {
+                                &mut *ptr
+                            }) {
+                                Ok(true) | Ok(false) => {}
+                                Err(e) => {
+                                    // 瞬时 IO 错误（文件占用等）：打印后下一轮重试；
+                                    // 请求级错误已由 serve_once 写成 E 响应。
+                                    eprintln!("[becf-csharp] host mailbox: {e}");
+                                }
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(hostcall::POLL_INTERVAL_MS));
+                    }
+                })
+                .map_err(|e| format!("启动 C# 宿主信箱服务线程失败: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    let assembly_w = wide(&assembly.to_string_lossy());
+    let type_w = wide(type_name);
+    let method_w = wide(method_name);
+    let arg_w = wide(payload);
     let mut ret: DWORD = 0xDEAD;
 
     let hr = unsafe {
-        ((*(*host).vtbl).ExecuteInDefaultAppDomain)(
-            host as LPVOID,
-            dll_w.as_ptr(),
+        ((*(*clr_host).vtbl).ExecuteInDefaultAppDomain)(
+            clr_host as LPVOID,
+            assembly_w.as_ptr(),
             type_w.as_ptr(),
             method_w.as_ptr(),
             arg_w.as_ptr(),
@@ -339,12 +495,23 @@ pub fn dispatch_in_dll(
         )
     };
 
+    // 无论 CLR 调用成功还是失败，都必须停掉并 join 信箱线程（若启动），再返回。
+    if let Some(worker) = worker {
+        stop.store(true, Ordering::Relaxed);
+        let join_result = worker.join();
+        let _ = std::fs::remove_file(&req_path);
+        let _ = std::fs::remove_file(&resp_path);
+        if join_result.is_err() {
+            return Err("C# 宿主信箱服务线程 panic（已 join，未泄漏线程）".to_string());
+        }
+    }
+
     if hr != 0 {
         return Err(format!(
             "ExecuteInDefaultAppDomain({}::{}.{}) 失败：{}",
-            dll.display(),
-            "BecfGenerated.Bridge",
-            "Dispatch",
+            assembly.display(),
+            type_name,
+            method_name,
             hr_text(hr)
         ));
     }

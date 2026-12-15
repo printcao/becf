@@ -50,6 +50,9 @@ pub struct OutlinerRow {
 }
 
 /// 徽标的固定显示顺序；只保留实体实际拥有的组件。
+///
+/// P0-ICON：名单与 [`crate::icon_registry::IconKind`] 一一对应（常用 `ComponentKind`
+/// 全覆盖），新增组件只要进注册表就在这里补一行，避免「树里看不出是什么」。
 const BADGE_ORDER: &[&str] = &[
     "Mesh",
     "Camera",
@@ -61,6 +64,15 @@ const BADGE_ORDER: &[&str] = &[
     "Audio",
     "Terrain",
     "Particle",
+    "Sprite",
+    "VolumeCloud",
+    "Sky",
+    "Water",
+    "ProceduralMesh",
+    "Animator",
+    "AudioListener",
+    "Dialogue",
+    "Trigger",
 ];
 
 /// 按固定顺序返回实体拥有的徽标。

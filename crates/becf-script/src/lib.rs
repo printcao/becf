@@ -29,11 +29,13 @@
 
 pub mod ai;
 pub mod ast;
+pub mod audio_api;
 pub mod backend;
 pub mod blackboard;
 pub mod bytecode;
 pub mod bundle;
 pub mod compiler;
+pub mod component_api;
 pub mod container;
 pub mod csharp;
 pub mod embed;
@@ -47,8 +49,16 @@ pub mod library;
 pub mod lua_exec;
 pub mod net;
 pub mod parser;
+// 2026-12-15 Android 交叉编译：pyhost 是无条件 Windows 模块（OsStrExt/LoadLibraryExW）。
+// Windows 仍走原文件，行为零变化；Android 走同名桩模块，runtime_status 返回 Unsupported。
+#[cfg(not(target_os = "android"))]
+pub mod pyhost;
+#[cfg(target_os = "android")]
+#[path = "pyhost_android.rs"]
 pub mod pyhost;
 pub mod runtime;
+pub mod scriptpkg;
+pub mod scripttail;
 pub mod stdhost;
 pub mod vm;
 
@@ -65,6 +75,10 @@ pub use compiler::{
     compile, compile_library_source, compile_named, compile_with_hosts, compile_with_options,
     CompileOptions, CompiledModule, ExportSymbol, Program, ScriptError,
 };
+pub use component_api::{
+    bridge_names as component_bridge_names, dispatch as component_dispatch,
+    ENGINE_COMPONENT_HOST_FNS, SCRIPT_ALIASES as COMPONENT_SCRIPT_ALIASES,
+};
 pub use library::{
     decode_library, encode_library, pack_libraries, unpack_libraries, CliLibraryResolver,
     DllLibraryResolver, FileLibraryResolver, LibraryError, LibManifest, LibraryResolver,
@@ -77,6 +91,15 @@ pub use container::{
 pub use host::{CompositeHost, HostCategory, HostFnInfo, LogHost, HOST_CATALOG};
 pub use net::{CancelToken, NetPolicy, DEFAULT_TIMEOUT};
 pub use runtime::{Event, EventBus, EventHost, ScriptRuntime, ScriptSlot};
+pub use scriptpkg::{
+    build_package, compile_source_file, host_descriptor, normalize_key, parse_files_list,
+    parse_package, ManifestEntry, ScriptEntry, ScriptLang, ScriptPackage, PY_ABI, PKG_MAGIC,
+    PKG_VERSION,
+};
+pub use scripttail::{
+    append_tail, embed_package_file, read_dll_stripped, read_tail, strip_package_file,
+    strip_tail, TailError, TAIL_MAGIC, FOOTER_LEN,
+};
 pub use stdhost::StdHost;
 pub use vm::{Builtin, Host, Value, Vm};
 pub use vm::{clear_random_sequence, random_next, set_random_seed, set_random_sequence};

@@ -78,13 +78,33 @@ fn invoke_host(name: &str, args: &[Value]) -> Result<Value, String> {
     ))
 }
 
-fn set_runtime_error(api: &PyApi, msg: &str) {
+/// 在当前事件/内嵌调用绑定的 Host 上执行一段统一语义（组件/音频桥共用）。
+///
+/// 为什么不直接复用 [`invoke_host`]：组件/音频需要先经过
+/// [`crate::component_api::dispatch`] / [`crate::audio_api::dispatch_audio`]
+/// 做参数默认值、字段归一与 `0/-1 → Err` 转换；这里只负责拿到 `&mut dyn Host`。
+/// 无活动 Host 时明确报错，绝不静默返回 nil。
+pub(crate) fn with_current_host<R>(
+    f: impl FnOnce(&mut dyn Host) -> R,
+) -> Result<R, String> {
+    let ptr = HOST.with(|c| *c.borrow());
+    let Some(ptr) = ptr else {
+        return Err(
+            "组件/音频调用未绑定 Host：当前 Python 执行没有活动的 Host（事件/内嵌接线缺失）"
+                .to_string(),
+        );
+    };
+    let host = unsafe { &mut *ptr };
+    Ok(f(host))
+}
+
+pub(crate) fn set_runtime_error(api: &PyApi, msg: &str) {
     let cmsg = CString::new(msg).unwrap_or_else(|_| CString::new("Python error").unwrap());
     unsafe { (api.PyErr_SetString)(api.PyExc_RuntimeError, cmsg.as_ptr()) };
 }
 
 /// 从参数元组取第 idx 项并转成 Rust 字符串。
-fn arg_name(api: &PyApi, args: *mut PyObject, idx: isize) -> Result<String, String> {
+pub(crate) fn arg_name(api: &PyApi, args: *mut PyObject, idx: isize) -> Result<String, String> {
     let item = unsafe { (api.PyTuple_GetItem)(args, idx) };
     if item.is_null() {
         return Err("参数元组越界".into());

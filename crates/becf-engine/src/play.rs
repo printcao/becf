@@ -14,10 +14,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 use becf_gpu::{AaActual, AaMode};
 
@@ -346,7 +346,12 @@ struct PlayApp {
     cfg: AppConfig,
     game: Box<dyn Game>,
     window: Option<Arc<Window>>,
+    #[cfg(not(target_os = "android"))]
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    // Android：自建 EGL 直显后端（当前仅完成上下文/surface 建立与版本查询；
+    // 游戏 GL 绘制仍绑定 WGL，帧级对接是 GAP，见 docs/android）。
+    #[cfg(target_os = "android")]
+    android_egl: Option<crate::android_egl::AndroidEgl>,
     fb: Framebuffer,
     /// 实际后端标签（周期 fps 日志用），如 `gl(GlFixedRaster)` / `rust(diagnostic-only)`。
     backend_label: String,
@@ -358,6 +363,12 @@ struct PlayApp {
     fps_acc: f32,
     fps_frames: u32,
     scale: f32,
+    /// 正式版窗口是否已锁定/隐藏光标。`game-only` 没有 `App::sync_play_cursor_grab`，
+    /// 必须由本外壳自己维护；否则包内 exe 光标常显、`DeviceEvent::MouseMotion`
+    /// 也没有任何消费者，FPS 视角会完全不动。
+    cursor_grabbed: bool,
+    /// 窗口是否在前台；失焦必须释放光标，回焦重新锁定。
+    focused: bool,
     scratch: Vec<u32>,
     paused: bool,
     exited: bool,
@@ -375,6 +386,31 @@ struct PlayApp {
     frame_no: u64,
     /// 上一次呈现路径标签（切换时额外打一行）。
     present_mode: &'static str,
+    /// G 线诊断抓帧会话：仅在 `--capture` 生效时为 Some（正式版无头出帧）。
+    capture: Option<CaptureSession>,
+    /// P0-SKY：上一帧天空实际模式与三角数（日志/证据用）。
+    sky_mode: crate::skybox::SkyboxMode,
+    sky_tris: usize,
+    /// P0-PHYS：Play 侧物理世界（`BECF_PLAY_PHYSICS=1` / `--physics-demo` / `BECF_PLAY_SCENE=<bscene>`）。
+    phys_world: Option<crate::entity::EntityWorld>,
+    phys: crate::physics_runtime::PhysicsRuntime,
+    /// 演示计时（自动起跳用）。
+    phys_t: f32,
+    phys_player: Option<crate::entity::EntityId>,
+    phys_jumped: bool,
+    /// 上一帧物理盒三角数（日志/证据）。
+    phys_tris: usize,
+    /// P0-AUDIO：场景音频运行时（play_on_awake / play_stop / 3D 衰减 / 离线混音）。
+    audio: crate::audio::AudioRuntime,
+    /// 输出设备（`None` = 无设备；已在 `[audio]` 日志里写明原因）。
+    audio_dev: Option<crate::audio::AudioEngine>,
+    /// 已推给设备的 voice 数（日志）。
+    audio_pushed: usize,
+}
+
+/// 正式版是否应该隐藏/锁定光标。抓帧会话与自动化跳过硬门禁；失焦必须释放。
+fn cursor_grab_wanted(focused: bool, capture: bool, skip: bool) -> bool {
+    focused && !capture && !skip
 }
 
 impl PlayApp {
@@ -416,11 +452,79 @@ impl PlayApp {
             backend.diagnostic,
         );
 
+        // 无头出帧会话：`--capture` 生效时建（正式版也能离屏抓帧，出帧即退）。
+        let capture = cfg
+            .capture
+            .clone()
+            .filter(|c| c.enabled)
+            .map(CaptureSession::new);
+        // 抓帧看门狗：与开发版同口径，超时强退（exit code 3），避免进程常驻。
+        if capture.is_some() && !std::env::args().any(|a| a == "--capture-hold") {
+            let timeout_s = std::env::args()
+                .position(|a| a == "--capture-timeout")
+                .and_then(|i| std::env::args().nth(i + 1))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(90);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(timeout_s));
+                eprintln!(
+                    "[capture] 看门狗超时 {timeout_s}s 仍未出帧，强制退出（--capture-timeout 可调）"
+                );
+                std::process::exit(3);
+            });
+        }
+
+        let (phys_world, phys_player) = phys_world_init();
+
+        // P0-AUDIO：Play 进场按 AudioSource.play_on_awake 起播，并尝试打开输出设备。
+        let audio_root = audio_project_root();
+        let mut audio = crate::audio::AudioRuntime::new();
+        let started = match game.scene_world() {
+            Some(w) => audio.start_scene(w, &audio_root),
+            None => 0,
+        };
+        let audio_dev = match crate::audio::AudioEngine::new() {
+            Ok(e) => {
+                eprintln!(
+                    "[audio] 输出设备就绪 device={} sr={} ch={}",
+                    e.device_name, e.out_rate, e.out_channels
+                );
+                Some(e)
+            }
+            Err(e) => {
+                eprintln!(
+                    "[audio] 无输出设备：{e}（Play 内不出声；离线混音/导出 WAV 仍可用）"
+                );
+                None
+            }
+        };
+        if started > 0 || !audio.voices.is_empty() {
+            eprintln!(
+                "[audio] play_on_awake 起播 {started} 条 root={}",
+                audio_root.display()
+            );
+        }
+        let audio_pushed = match (&audio_dev, audio.voices.is_empty()) {
+            (Some(dev), false) => match audio.push_to_device(dev) {
+                Ok(n) => {
+                    eprintln!("[audio] 已推 {n} 条 voice 到设备混音器");
+                    n
+                }
+                Err(e) => {
+                    eprintln!("[audio] 推送到设备失败：{e}");
+                    0
+                }
+            },
+            _ => 0,
+        };
         Ok(PlayApp {
             cfg,
             game,
             window: None,
+            #[cfg(not(target_os = "android"))]
             surface: None,
+            #[cfg(target_os = "android")]
+            android_egl: None,
             fb,
             backend_label,
             font: FontSet::load_system(),
@@ -431,6 +535,8 @@ impl PlayApp {
             fps_acc: 0.0,
             fps_frames: 0,
             scale: 1.0,
+            cursor_grabbed: false,
+            focused: true,
             scratch: Vec::new(),
             paused: false,
             exited: false,
@@ -444,9 +550,90 @@ impl PlayApp {
             direct_ok: false,
             frame_no: 0,
             present_mode: "init",
+            capture,
+            sky_mode: crate::skybox::SkyboxMode::Procedural,
+            sky_tris: 0,
+            phys_world,
+            phys: crate::physics_runtime::PhysicsRuntime::new(),
+            phys_t: 0.0,
+            phys_player,
+            phys_jumped: false,
+            phys_tris: 0,
+            audio,
+            audio_dev,
+            audio_pushed,
         })
     }
 
+    /// P0-PHYS：推进本帧物理并把碰撞体画成 GPU 盒（Play 与 `--capture` 同一路径）。
+    ///
+    /// 口径：模拟在 CPU（固定 50Hz），绘制走 `tri_world_g`（GPU 三角），日志标
+    /// `sim=cpu(50Hz) render=gpu`。不是 PhysX，缺的能力见 `physics_runtime::GAPS`。
+    fn phys_frame(&mut self, dt: f32, cam: &crate::game::EditorCamera) {
+        let Some(world) = self.phys_world.as_mut() else {
+            return;
+        };
+        self.phys_t += dt;
+        let stats = self.phys.step(world, dt);
+        let mut jump_log = String::new();
+        if let Some(p) = self.phys_player {
+            // 演示：1.0s 后一旦 grounded 就起跳（等价宿主/脚本 `rb.velocity.y = 6`）。
+            if !self.phys_jumped && self.phys_t > 1.0 {
+                if let Ok(v) = self.phys.try_jump(p, 6.0) {
+                    self.phys_jumped = true;
+                    jump_log = format!(" jump=vy{:.2}", v[1]);
+                }
+            }
+            if self.frame_no % 15 == 0 {
+                let (y, vy) = match world.get(p) {
+                    Some(e) => (e.transform.pos[1], self.phys.velocity(p)[1]),
+                    None => (0.0, 0.0),
+                };
+                eprintln!(
+                    "[phys] t={:.2} frame={} y={:.3} vy={:.3} grounded={} dyn={} static={} sim=cpu(50Hz) render=gpu{}",
+                    self.phys_t,
+                    self.frame_no,
+                    y,
+                    vy,
+                    self.phys.is_grounded(p),
+                    stats.dynamic,
+                    stats.statics,
+                    jump_log
+                );
+            }
+        }
+
+        // GPU 盒绘制（世界空间 AABB → 12 三角）
+        let w = self.fb.width as f32;
+        let h = self.fb.height as f32;
+        if w < 1.0 || h < 1.0 {
+            return;
+        }
+        let view = becf_core::math::Mat4::look_at(cam.eye, cam.target, cam.up);
+        let mvp = becf_core::math::Mat4::perspective(cam.fov_y, w / h, 0.1, 1000.0).mul(&view);
+        let mut tris = 0usize;
+        for e in &world.entities {
+            let color = if e.rigidbodies.iter().any(|rb| rb.enabled && !rb.kinematic) {
+                0xE0A030
+            } else if e.colliders.iter().any(|c| c.is_trigger) {
+                0x40A0E0
+            } else {
+                0x556055
+            };
+            for c in &e.colliders {
+                if !c.enabled {
+                    continue;
+                }
+                if let Some(a) = crate::physics_runtime::collider_aabb(world, e.id, c) {
+                    draw_aabb_tris(&mut self.fb, &mvp, &a, color);
+                    tris += 12;
+                }
+            }
+        }
+        self.phys_tris = tris;
+    }
+
+    #[cfg(not(target_os = "android"))]
     fn rebuild_surface(&mut self) -> Result<(), String> {
         let Some(window) = self.window.clone() else {
             return Ok(());
@@ -460,6 +647,31 @@ impl PlayApp {
         Ok(())
     }
 
+    #[cfg(target_os = "android")]
+    fn rebuild_surface(&mut self) -> Result<(), String> {
+        // Android：窗口创建后建立 EGL surface。游戏帧绘制尚未接到 EGL（GAP），
+        // 这里只保证 ANativeWindow→EGLDisplay/Config/Context/Surface 链路可建。
+        let Some(window) = self.window.clone() else {
+            return Ok(());
+        };
+        match crate::android_egl::AndroidEgl::from_window(&window) {
+            Ok(egl) => {
+                eprintln!(
+                    "[android-egl] surface ready {}x{} gl={}",
+                    egl.width,
+                    egl.height,
+                    egl.gl_version.as_deref().unwrap_or("?")
+                );
+                self.android_egl = Some(egl);
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("[android-egl] init failed: {e}");
+                Err(e)
+            }
+        }
+    }
+
     fn sync_size(&mut self) {
         let Some(w) = &self.window else { return };
         let size = w.inner_size();
@@ -470,10 +682,17 @@ impl PlayApp {
         let lw = (size.width as f32 * rs / dpi).round().max(320.0) as usize;
         let lh = (size.height as f32 * rs / dpi).round().max(240.0) as usize;
         self.fb.resize(lw, lh);
+        #[cfg(not(target_os = "android"))]
         if let Some(s) = &mut self.surface {
             if let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
                 let _ = s.resize(nw, nh);
             }
+        }
+        // Android EGL surface 尺寸变化的重建在帧循环/resize 事件中处理（GAP：当前仅记录）。
+        #[cfg(target_os = "android")]
+        if let Some(egl) = &mut self.android_egl {
+            egl.width = size.width as i32;
+            egl.height = size.height as i32;
         }
     }
 
@@ -572,6 +791,7 @@ impl PlayApp {
         true
     }
 
+    #[cfg(not(target_os = "android"))]
     fn present_softbuffer(&mut self) {
         let Some(s) = &mut self.surface else { return };
         let Some(w) = &self.window else { return };
@@ -599,6 +819,12 @@ impl PlayApp {
         let _ = buf.present();
     }
 
+    /// Android：不做 CPU 帧拷贝冒充 GPU 出图（红线）。游戏帧 EGL 呈现是 GAP。
+    #[cfg(target_os = "android")]
+    fn present_softbuffer(&mut self) {
+        // no-op：最终画面必须走 EGL/GLES；此处禁止把 fb 像素经 CPU 上屏。
+    }
+
     /// 呈现路径切换日志（只在实际切换时打一行，避免刷屏）。
     fn log_present_mode(&mut self, direct: bool) {
         self.frame_no = self.frame_no.wrapping_add(1);
@@ -610,6 +836,47 @@ impl PlayApp {
             );
             self.present_mode = mode;
         }
+    }
+
+    /// 正式版没有 `App::sync_play_cursor_grab`，这里补齐：窗口在前台就隐藏并锁定光标，
+    /// 失焦/抓帧自动化则释放。否则包内 exe 光标常显，`mouse_delta` 也没有原始设备来源。
+    fn sync_cursor_grab(&mut self) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let skip = self.capture.is_some()
+            || std::env::var_os("BECF_EDITOR_NO_CURSOR_LOCK").is_some();
+        let want = cursor_grab_wanted(self.focused, self.capture.is_some(), skip);
+        if want == self.cursor_grabbed {
+            return;
+        }
+
+        let _ = window.set_cursor_visible(!want);
+        let mode = if want {
+            CursorGrabMode::Locked
+        } else {
+            CursorGrabMode::None
+        };
+        let mut result = window.set_cursor_grab(mode);
+        // 个别 Windows 驱动不支持 Locked，退到 Confined；光标仍隐藏，至少能拿到设备位移。
+        if want && result.is_err() {
+            result = window.set_cursor_grab(CursorGrabMode::Confined);
+        }
+        self.cursor_grabbed = want && result.is_ok();
+        // 抓取切换必然伴随光标跳变：丢掉上一帧位移，避免被当成一次视角甩动。
+        self.input.mouse_delta = Vec2::ZERO;
+        self.input.raw_delta = Vec2::ZERO;
+        self.input.raw_seen = false;
+        if want {
+            self.input.mouse = Vec2::new(self.cfg.width * 0.5, self.cfg.height * 0.5);
+        }
+        eprintln!(
+            "[input] play_grab={}{} focused={} result={:?}",
+            if want { "locked" } else { "released" },
+            if skip { " (capture/no-cursor-lock skipped)" } else { "" },
+            self.focused,
+            result.as_ref().err()
+        );
     }
 
     fn frame(&mut self) {
@@ -687,7 +954,53 @@ impl PlayApp {
             }
         }
 
+        if let Some(sess) = self.capture.as_ref() {
+            sess.begin_frame_trace(&mut self.fb);
+        }
         self.fb.clear(BG_DEEP);
+
+        // ── P0-SKY：先天空，再 grid/实体（与 Scene 同一个 GPU sky pass） ──
+        // 相机用 Game 的 game_camera()，MVP 与 Scene 同口径（EditorSceneRenderer::view_proj）。
+        if let Some(cam) = self.game.game_camera() {
+            let vp = Rect::new(0.0, 0.0, self.fb.width as f32, self.fb.height as f32);
+            // 正式包（game-only）没有 `editor_render`，这里按同一口径现算 MVP：
+            // 全屏 vp ⇒ viewport_matrix 为恒等，直接 look_at × perspective。
+            // （与 `EditorSceneRenderer::view_proj` 同公式，改那边要同步改这里。）
+            let aspect = if vp.h > 1e-6 { vp.w / vp.h } else { 1.0 };
+            let view = becf_core::math::Mat4::look_at(cam.eye, cam.target, cam.up);
+            let mvp = becf_core::math::Mat4::perspective(cam.fov_y, aspect, 0.1, 1000.0).mul(&view);
+            let root = std::env::var("BECF_PROJECT_ROOT").ok().map(std::path::PathBuf::from);
+            let stats = crate::skybox::draw_skybox(
+                &mut self.fb,
+                &self.game.effective_sky(),
+                &mvp,
+                [cam.eye.x, cam.eye.y, cam.eye.z],
+                850.0,
+                root.as_deref(),
+            );
+            self.sky_mode = stats.mode;
+            self.sky_tris = stats.tris;
+            if let Some(f) = &stats.fatal {
+                eprintln!("[skybox] {f}");
+            }
+        }
+
+        // ── 3D 世界：正式版唯一接缝（sky 之后、HUD overlay 之前） ──
+        // HUD overlay 是独立的透明层，3D 三角画进去不参与合成，所以必须先画主帧。
+        self.fb.clear_depth();
+        let world_cam = self.game.game_camera();
+        let full_rect = Rect::new(
+            0.0,
+            0.0,
+            self.fb.width as f32,
+            self.fb.height as f32,
+        );
+        self.game.draw_world_3d(&mut self.fb, full_rect, world_cam.as_ref());
+
+        // ── P0-PHYS：物理推进 + GPU 盒绘制（Play 与 `--capture` 同一条路径）──
+        if let Some(cam) = self.game.game_camera() {
+            self.phys_frame(dt, &cam);
+        }
 
         let mut want_resume = false;
         let mut want_exit = false;
@@ -710,6 +1023,8 @@ impl PlayApp {
                 request_resume: false,
                 request_settlement: false,
                 editor_gizmo_drag: false,
+                // 独立播放器：主画面归宿主。
+                world_source: crate::game::WorldSource::Host,
                 editor_view: None,
                 editor_near_far: (0.1, 1000.0),
             };
@@ -718,6 +1033,16 @@ impl PlayApp {
             want_exit = ctx.request_exit;
         }
         self.fb.end_hud_overlay();
+
+        // 3D 资产线：Host 独立播放时让 AudioListener 跟随相机、声源跟随实体。
+        // （编辑器 Game 视图由 level_game.rs 自己的 AudioRuntime 处理。）
+        let host_eye = self
+            .game
+            .game_camera()
+            .map(|c| [c.eye.x, c.eye.y, c.eye.z]);
+        if let Some(world) = self.game.scene_world() {
+            self.audio.sync_from_world(world, host_eye);
+        }
 
         if want_resume {
             self.paused = false;
@@ -750,8 +1075,127 @@ impl PlayApp {
             self.fb.composite_hud_overlay();
             self.present_softbuffer();
         }
+        // 离屏抓帧（正式版无头出帧）：目标帧写 PNG + JSON，默认出帧即退。
+        if let Some(session) = self.capture.as_mut() {
+            if session.tick() {
+                let backend = self
+                    .fb
+                    .gpu_kind()
+                    .or_else(|| self.fb.external_backend())
+                    .unwrap_or("rust")
+                    .to_string();
+                let source = self.game.capture_source();
+                // 独立游戏运行时没有编辑器相机上下文：传 None，CLI/env 相机仍生效。
+                match session.write_capture(&mut self.fb, source, &backend, None) {
+                    Ok(art) => {
+                        eprintln!(
+                            "[capture] frame={} backend={} png={} json={}",
+                            art.frame,
+                            art.backend,
+                            art.png.display(),
+                            art.json.display()
+                        );
+                        crate::runlog::event(
+                            "capture",
+                            &[
+                                ("frame", art.frame.to_string()),
+                                ("png", art.png.display().to_string()),
+                                ("json", art.json.display().to_string()),
+                                ("backend", art.backend.clone()),
+                            ],
+                        );
+                        let hold = std::env::args().any(|a| a == "--capture-hold");
+                        if !hold {
+                            eprintln!("[capture] 出帧即退（--capture-hold 可保留进程）");
+                            crate::runlog::finish(0, "capture done");
+                            std::process::exit(0);
+                        }
+                    }
+                    Err(e) => eprintln!("[capture] 抓帧失败: {e}"),
+                }
+            }
+        }
+
         self.log_present_mode(direct_expected && self.direct_ok);
+        self.feed_runlog(direct_expected && self.direct_ok);
         self.input.begin_frame();
+    }
+
+    /// 运行日志逐帧喂入（与开发版同口径：帧号/后端/三角数/draw call/相机/黑屏）。
+    fn feed_runlog(&mut self, direct_handled: bool) {
+        let f = self.frame_no;
+        let (w, h) = (self.fb.width, self.fb.height);
+        let backend = self
+            .fb
+            .gpu_kind()
+            .or_else(|| self.fb.external_backend())
+            .unwrap_or("rust")
+            .to_string();
+        let present: &'static str = if self.capture.is_some() {
+            "offscreen"
+        } else if direct_handled {
+            "swap"
+        } else {
+            "softbuffer"
+        };
+        crate::runlog::render_info(
+            &backend,
+            &self.fb.gpu_info_line().unwrap_or_default(),
+            w,
+            h,
+            self.fb.aa_resolve_mode(),
+            direct_handled,
+            self.direct_enabled && self.direct_ok,
+            present,
+        );
+        let (tris, draws) = if let Some(s) = self.fb.gpu_last_stats() {
+            (s.tris, self.fb.gpu_draw_calls())
+        } else if let Some(s) = self.fb.external_last_stats() {
+            (s.tris, 0)
+        } else {
+            (0, 0)
+        };
+        let cam = self.game.game_camera();
+        let luma = if f <= 1 || f % 10 == 0 {
+            self.fb
+                .pixels_for_read("runlog")
+                .ok()
+                .map(|px| {
+                    let step = (px.len() / 20_000).max(1);
+                    let (mut sum, mut n, mut nonbg) = (0f64, 0u64, 0u64);
+                    for c in px.iter().step_by(step) {
+                        let r = (c >> 16) & 0xFF;
+                        let g = (c >> 8) & 0xFF;
+                        let b = c & 0xFF;
+                        sum += 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
+                        n += 1;
+                        if *c != 0 && *c != 0x000B_0D10 {
+                            nonbg += 1;
+                        }
+                    }
+                    let n = n.max(1) as f64;
+                    ((sum / n) as f32, (nonbg as f64 / n) as f32)
+                })
+        } else {
+            None
+        };
+        crate::runlog::frame(crate::runlog::FrameSample {
+            frame: f,
+            mode: if self.paused { "paused" } else { "play" },
+            present,
+            direct: direct_handled,
+            width: w,
+            height: h,
+            tris,
+            draws,
+            fps: self.fps,
+            cam_eye: cam.as_ref().map(|c| [c.eye.x, c.eye.y, c.eye.z]),
+            cam_target: cam.as_ref().map(|c| [c.target.x, c.target.y, c.target.z]),
+            cam_fov: cam.as_ref().map(|c| c.fov_y.to_degrees()),
+            pixels_valid: self.fb.pixels_valid(),
+            luma,
+            sections: None,
+        });
     }
 }
 
@@ -782,6 +1226,7 @@ impl ApplicationHandler for PlayApp {
                     return;
                 }
                 self.sync_size();
+                self.sync_cursor_grab();
                 w.request_redraw();
             }
             Err(e) => {
@@ -794,6 +1239,20 @@ impl ApplicationHandler for PlayApp {
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                if !focused {
+                    self.input.clear_all();
+                    // 抓取失败时 cursor_grabbed 可能为 false，但光标仍被隐藏；
+                    // 失焦必须无条件恢复，不能依赖 sync_cursor_grab 的幂等短路。
+                    if let Some(w) = &self.window {
+                        let _ = w.set_cursor_visible(true);
+                        let _ = w.set_cursor_grab(CursorGrabMode::None);
+                    }
+                    self.cursor_grabbed = false;
+                }
+                self.sync_cursor_grab();
+            }
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
                     self.sync_size();
@@ -853,6 +1312,24 @@ impl ApplicationHandler for PlayApp {
         }
     }
 
+    fn device_event(
+        &mut self,
+        _el: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        let DeviceEvent::MouseMotion { delta } = event else {
+            return;
+        };
+        // 抓帧自动化只认时间线注入；真实鼠标抖动不能污染同一批帧。
+        if self.capture.is_some() || !self.focused {
+            return;
+        }
+        let s = if self.scale > 0.01 { self.scale } else { 1.0 };
+        self.input
+            .raw_motion((delta.0 as f32) / s, (delta.1 as f32) / s);
+    }
+
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let now = Instant::now();
         let target = self.next_frame;
@@ -887,7 +1364,21 @@ pub fn run(game: Box<dyn Game>, mut cfg: AppConfig) -> Result<(), String> {
         Err(e) => return Err(e),
     }
 
+    #[cfg(not(target_os = "android"))]
     let el = EventLoop::new().map_err(|e| e.to_string())?;
+    // Android：winit 要求用 EventLoopBuilderExtAndroid 注入 android-activity 的 AndroidApp。
+    #[cfg(target_os = "android")]
+    let el = {
+        use winit::platform::android::EventLoopBuilderExtAndroid;
+        let app = crate::android_bridge::take_android_app().ok_or_else(|| {
+            "AndroidApp 未注入：android_main 未调用 becf_engine::android_bridge::set_android_app"
+                .to_string()
+        })?;
+        winit::event_loop::EventLoopBuilder::new()
+            .with_android_app(app)
+            .build()
+            .map_err(|e| e.to_string())?
+    };
     el.set_control_flow(ControlFlow::WaitUntil(
         Instant::now() + Duration::from_millis(8),
     ));
@@ -913,7 +1404,15 @@ pub fn run(game: Box<dyn Game>, mut cfg: AppConfig) -> Result<(), String> {
 
 #[cfg(test)]
 mod render_gate_tests {
-    use super::{classify_backend, BackendKind};
+    use super::{classify_backend, cursor_grab_wanted, BackendKind};
+
+    #[test]
+    fn game_cursor_grab_requires_focus_and_real_window() {
+        assert!(cursor_grab_wanted(true, false, false));
+        assert!(!cursor_grab_wanted(false, false, false), "失焦必须释放光标");
+        assert!(!cursor_grab_wanted(true, true, false), "抓帧会话不得锁光标");
+        assert!(!cursor_grab_wanted(true, false, true), "自动化跳过不得锁光标");
+    }
 
     #[test]
     fn default_and_aliases_classify_as_gl() {
@@ -943,5 +1442,142 @@ mod render_gate_tests {
     fn unknown_backend_is_fatal() {
         assert!(classify_backend("vulkan", true).is_err());
         assert!(classify_backend("nope", false).is_err());
+    }
+}
+
+/// P0-PHYS 演示世界：地面 + 墙 + 平台 + 玩家（Rigidbody + BoxCollider）。
+///
+/// 触发条件：`BECF_PLAY_PHYSICS=1` 或 CLI `--physics-demo`；另可用
+/// 音频 clip 相对路径的解析根（`BECF_PROJECT_ROOT` → `BECF_GAMES_ROOT` → cwd）。
+fn audio_project_root() -> std::path::PathBuf {
+    for k in ["BECF_PROJECT_ROOT", "BECF_GAMES_ROOT"] {
+        if let Ok(v) = std::env::var(k) {
+            if !v.trim().is_empty() {
+                return std::path::PathBuf::from(v);
+            }
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+}
+/// `BECF_PLAY_SCENE=<xxx.bscene>` 直接拿场景里的刚体/碰撞体跑物理。
+fn phys_world_init() -> (Option<crate::entity::EntityWorld>, Option<crate::entity::EntityId>) {
+    use crate::entity::{ColliderComp, EntityKind, EntityWorld, RigidbodyComp};
+    if let Ok(path) = std::env::var("BECF_PLAY_SCENE") {
+        match crate::scene_io::load_world_from_path(std::path::Path::new(&path)) {
+            Ok(mut w) => {
+                crate::physics_runtime::unify_legacy_physics(&mut w);
+                let player = w
+                    .entities
+                    .iter()
+                    .find(|e| e.rigidbodies.iter().any(|rb| rb.enabled))
+                    .map(|e| e.id);
+                eprintln!("[phys] 场景物理已加载 {}（刚体 {} 个）", path, player.is_some() as u32);
+                return (Some(w), player);
+            }
+            Err(e) => eprintln!("[phys] BECF_PLAY_SCENE 读失败：{e}"),
+        }
+    }
+    let demo = std::env::var("BECF_PLAY_PHYSICS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+        || std::env::args().any(|a| a == "--physics-demo");
+    if !demo {
+        return (None, None);
+    }
+    let mut w = EntityWorld::new("phys_demo");
+    let ground = w.insert("ground", "Ground", EntityKind::default());
+    if let Some(e) = w.get_mut(ground) {
+        e.transform.pos = [0.0, -0.5, 0.0];
+        e.colliders.push(ColliderComp {
+            shape: crate::entity::ColliderShape::Box,
+            size: [20.0, 1.0, 20.0],
+            friction: 0.6,
+            ..Default::default()
+        });
+    }
+    let wall = w.insert("wall", "Wall", EntityKind::default());
+    if let Some(e) = w.get_mut(wall) {
+        e.transform.pos = [3.0, 1.0, 0.0];
+        e.colliders.push(ColliderComp {
+            shape: crate::entity::ColliderShape::Box,
+            size: [0.5, 3.0, 6.0],
+            ..Default::default()
+        });
+    }
+    let plat = w.insert("platform", "Platform", EntityKind::default());
+    if let Some(e) = w.get_mut(plat) {
+        e.transform.pos = [-2.5, 1.0, 0.0];
+        e.colliders.push(ColliderComp {
+            shape: crate::entity::ColliderShape::Box,
+            size: [2.0, 0.3, 2.0],
+            ..Default::default()
+        });
+    }
+    let player = w.insert("player", "Player", EntityKind::default());
+    if let Some(e) = w.get_mut(player) {
+        e.transform.pos = [0.0, 4.0, 0.0];
+        e.rigidbodies.push(RigidbodyComp::default());
+        e.colliders.push(ColliderComp {
+            shape: crate::entity::ColliderShape::Box,
+            size: [1.0, 1.0, 1.0],
+            ..Default::default()
+        });
+    }
+    eprintln!("[phys] 演示世界：ground/wall/platform/player（player y=4 自由落体 → 起跳）");
+    (Some(w), Some(player))
+}
+
+/// 世界 AABB → 12 个 GPU 三角（每面两片，颜色按面微调以便分辨朝向）。
+fn draw_aabb_tris(
+    fb: &mut becf_core::framebuffer::Framebuffer,
+    mvp: &becf_core::math::Mat4,
+    a: &crate::physics_runtime::Aabb,
+    rgb: u32,
+) {
+    use becf_core::math::Vec3;
+    let c = |d: f32| -> u32 {
+        let f = 0.75 + 0.25 * d;
+        becf_core::color::rgb(
+            (((rgb >> 16) & 0xFF) as f32 * f) as u8,
+            (((rgb >> 8) & 0xFF) as f32 * f) as u8,
+            ((rgb & 0xFF) as f32 * f) as u8,
+        )
+    };
+    let p = |i: usize| {
+        Vec3::new(
+            if i & 1 == 0 { a.min[0] } else { a.max[0] },
+            if i & 2 == 0 { a.min[1] } else { a.max[1] },
+            if i & 4 == 0 { a.min[2] } else { a.max[2] },
+        )
+    };
+    // 六个面：各取 4 角（0..7 位编码 x/y/z）
+    let faces: [[usize; 4]; 6] = [
+        [0, 2, 6, 4], // -x
+        [1, 5, 7, 3], // +x
+        [0, 4, 5, 1], // -y
+        [2, 3, 7, 6], // +y
+        [0, 1, 3, 2], // -z
+        [4, 6, 7, 5], // +z
+    ];
+    for (fi, f) in faces.iter().enumerate() {
+        let col = c(if fi % 2 == 0 { 0.0 } else { 1.0 });
+        fb.tri_world_g(
+            mvp,
+            p(f[0]),
+            col,
+            p(f[1]),
+            col,
+            p(f[2]),
+            col,
+        );
+        fb.tri_world_g(
+            mvp,
+            p(f[0]),
+            col,
+            p(f[2]),
+            col,
+            p(f[3]),
+            col,
+        );
     }
 }

@@ -153,6 +153,177 @@ pub const HOST_CATALOG: &[HostFnInfo] = &[
         signature: "physics_apply_force(id, fx, fy)",
         description: "对二维刚体施加力",
     },
+    // ── 通用组件反射（P0-SCRIPT-COMP，三语言共用；引擎签名见
+    //    `becf-engine/src/runtime_api.rs`，脚本侧语义见 `component_api.rs`）──
+    HostFnInfo {
+        name: "add_component",
+        category: HostCategory::Physics,
+        signature: "add_component(entity, kind) -> index",
+        description: "运行期 AddComponent，写进 EntityWorld 并参与物理/渲染；唯一组件重复加返回已有下标，-1=未知类型",
+    },
+    HostFnInfo {
+        name: "get_component",
+        category: HostCategory::Physics,
+        signature: "get_component(entity, kind, index, field) -> value",
+        description: "读组件字段（字段名同 Inspector / .bscene）",
+    },
+    HostFnInfo {
+        name: "set_component",
+        category: HostCategory::Physics,
+        signature: "set_component(entity, kind, index, field, value) -> 1/0",
+        description: "写组件字段；value 支持 num/str/bool/[x,y,z]",
+    },
+    HostFnInfo {
+        name: "remove_component",
+        category: HostCategory::Physics,
+        signature: "remove_component(entity, kind, index) -> 1/0",
+        description: "Destroy 组件实例（Unity Destroy(component) 语义）",
+    },
+    HostFnInfo {
+        name: "component_get",
+        category: HostCategory::Physics,
+        signature: "component_get(entity, kind, field) -> value",
+        description: "get_component 的 index=0 简写（脚本别名）",
+    },
+    HostFnInfo {
+        name: "component_set",
+        category: HostCategory::Physics,
+        signature: "component_set(entity, kind, field, value) -> 1/0",
+        description: "set_component 的 index=0 简写（脚本别名）",
+    },
+    HostFnInfo {
+        name: "component_field",
+        category: HostCategory::Physics,
+        signature: "component_field(entity, kind, field) -> value",
+        description: "同 component_get（Unity 口语别名）",
+    },
+    HostFnInfo {
+        name: "set_gravity",
+        category: HostCategory::Physics,
+        signature: "set_gravity(x, y, z) -> 1/0",
+        description: "全局重力（Lua/Python 侧写作 Physics.gravity = [x,y,z]）",
+    },
+    HostFnInfo {
+        name: "get_gravity",
+        category: HostCategory::Physics,
+        signature: "get_gravity() -> [x, y, z]",
+        description: "读全局重力（Lua/Python 侧写作 Physics.gravity）",
+    },
+    HostFnInfo {
+        name: "rigidbody_velocity",
+        category: HostCategory::Physics,
+        signature: "rigidbody_velocity(entity) -> [x, y, z]",
+        description: "读刚体线速度",
+    },
+    HostFnInfo {
+        name: "set_rigidbody_velocity",
+        category: HostCategory::Physics,
+        signature: "set_rigidbody_velocity(entity, x, y, z) -> 1/0",
+        description: "写刚体线速度（跳跃键常用）",
+    },
+    HostFnInfo {
+        name: "try_jump",
+        category: HostCategory::Physics,
+        signature: "try_jump(entity, speed) -> 1/0",
+        description: "接地则给竖直速度并返回 1",
+    },
+    HostFnInfo {
+        name: "is_grounded",
+        category: HostCategory::Physics,
+        signature: "is_grounded(entity) -> 1/0",
+        description: "是否接地",
+    },
+    HostFnInfo {
+        name: "physics_step",
+        category: HostCategory::Physics,
+        signature: "physics_step(dt) -> 步数",
+        description: "推进一帧物理（固定 50Hz 子步）；运行期新建刚体/碰撞体本帧即生效",
+    },
+    // ── 2D 精灵（契约 docs/2d/2D-组件字段与无头op契约.md 第 5 节；entity 均可省略）──
+    HostFnInfo {
+        name: "sprite_set_texture",
+        category: HostCategory::Texture,
+        signature: "sprite_set_texture([entity,] path) -> 1/0",
+        description: "换纹理；不传 entity = 当前脚本实体",
+    },
+    HostFnInfo {
+        name: "sprite_set_atlas",
+        category: HostCategory::Texture,
+        signature: "sprite_set_atlas([entity,] cell_w, cell_h, columns, rows) -> 1/0",
+        description: "设图集网格（单元格宽高与行列数）",
+    },
+    HostFnInfo {
+        name: "sprite_set_region",
+        category: HostCategory::Texture,
+        signature: "sprite_set_region([entity,] x, y, w, h) -> 1/0",
+        description: "显式子矩形（像素，左上原点）；非空时覆盖 cell 推导",
+    },
+    HostFnInfo {
+        name: "sprite_set_frame",
+        category: HostCategory::Texture,
+        signature: "sprite_set_frame([entity,] frame) -> 1/0",
+        description: "直接定位帧（行优先 row*columns+col）",
+    },
+    HostFnInfo {
+        name: "sprite_frame",
+        category: HostCategory::Texture,
+        signature: "sprite_frame([entity,]) -> frame",
+        description: "读当前帧号",
+    },
+    HostFnInfo {
+        name: "sprite_direction",
+        category: HostCategory::Texture,
+        signature: "sprite_direction([entity,] dir) -> 1/0",
+        description: "设方向行：0=down 1=up 2=left 3=right",
+    },
+    HostFnInfo {
+        name: "sprite_play",
+        category: HostCategory::Texture,
+        signature: "sprite_play([entity,] clip[, loop, speed]) -> 1/0",
+        description: "播放剪辑；clip 名与 row 由调用方先用 set_component 配好",
+    },
+    HostFnInfo {
+        name: "sprite_pause",
+        category: HostCategory::Texture,
+        signature: "sprite_pause([entity,]) -> 1/0",
+        description: "暂停播放",
+    },
+    HostFnInfo {
+        name: "sprite_resume",
+        category: HostCategory::Texture,
+        signature: "sprite_resume([entity,]) -> 1/0",
+        description: "继续播放",
+    },
+    HostFnInfo {
+        name: "sprite_stop",
+        category: HostCategory::Texture,
+        signature: "sprite_stop([entity,]) -> 1/0",
+        description: "停止并回到第 0 帧",
+    },
+    HostFnInfo {
+        name: "sprite_is_playing",
+        category: HostCategory::Texture,
+        signature: "sprite_is_playing([entity,]) -> 0/1",
+        description: "播放状态",
+    },
+    HostFnInfo {
+        name: "sprite_animation_frame",
+        category: HostCategory::Texture,
+        signature: "sprite_animation_frame([entity,]) -> n",
+        description: "当前帧在序列中的下标（帧号证据用）",
+    },
+    HostFnInfo {
+        name: "sprite_sorting",
+        category: HostCategory::Texture,
+        signature: "sprite_sorting([entity,] layer, order) -> 1/0",
+        description: "设排序层名（Background/Default/Foreground/UI）与同层顺序",
+    },
+    HostFnInfo {
+        name: "sprite_flip",
+        category: HostCategory::Texture,
+        signature: "sprite_flip([entity,] flip_x, flip_y) -> 1/0",
+        description: "水平/垂直翻转",
+    },
     // ── JSON（StdHost 已实现）──
     HostFnInfo {
         name: "json_load",
@@ -203,6 +374,12 @@ pub const HOST_CATALOG: &[HostFnInfo] = &[
         category: HostCategory::Mixed,
         signature: "world_to_screen(x, y, z) -> [sx, sy, visible]",
         description: "把三维世界坐标投影到屏幕；visible=0/1 表示是否在视锥内。结果由引擎镜像到 world.* 供 Lua 读取",
+    },
+    HostFnInfo {
+        name: "screen_to_world",
+        category: HostCategory::Mixed,
+        signature: "screen_to_world(sx, sy[, depth]) -> [wx, wy, wz]",
+        description: "world_to_screen 的反函数。2D 正交：返回该像素对应的地平面点 [x,y,0]（depth 忽略）；3D 透视：沿该像素视线取 depth 处（缺省=相机近平面）。无相机/未布景时返回 [0,0,0]，与 world_to_screen 的 visible=0 对称",
     },
     HostFnInfo {
         name: "health",
@@ -314,6 +491,27 @@ impl Host for LogHost {
 
     fn known_names(&self) -> &[&str] {
         &["print", "log"]
+    }
+}
+
+/// 空宿主：所有调用返回 [`Value::Nil`]、不记录、不报错。
+///
+/// 用于没有真实游戏宿主的旧调用路径（例如 C# 事件经
+/// `dispatch_in_dll` 老签名调用、或单元测试里只验证事件字符串往返）。
+/// C# 文件信箱桥在这种宿主上会把未实现/无返回值的调用编码成 `N`/`E`，
+/// 不会 panic 穿过 FFI 边界。
+#[derive(Default, Debug, Clone, Copy)]
+pub struct NullGameHost;
+
+impl Host for NullGameHost {
+    fn call(&mut self, _name: &str, _args: &[Value]) -> Value {
+        Value::Nil
+    }
+
+    fn known_names(&self) -> &[&str] {
+        // 空名单表示“兜底宿主”：接受任意名字（与引擎 EntityHost 的显式名单不同，
+        // 这里不做名字校验；C# 信箱白名单在 hostcall 层单独把关）。
+        &[]
     }
 }
 

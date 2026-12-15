@@ -1,12 +1,12 @@
 //! GPU UI 批处理：把 HUD 的版式几何**直接发成屏幕空间纹理三角形**，一张字体图集
-//! 承载全部文字与纯色填充（`渲染后端约束` 要求的“纹理四边形 + 字体图集”）。
+//! 承载全部文字与纯色填充（`docs/port/红线-渲染后端.md` 要求的“纹理四边形 + 字体图集”）。
 //!
 //! 数据流：`hud_ui` 的版式数学（弧、环、多边形、字排）→ 本模块生成三角形 →
 //! [`becf_core::framebuffer::Framebuffer::tri_clip_uv_raw`] → 已挂接的
 //! `GpuRaster`（gl）→ 固定管线批处理（同一图集 id 的三角形会并进同一次
 //! `glDrawArrays`）→ 抓帧/直显。
 //!
-//! 三条硬约束（改动前先读 `HUD 约束` §4）：
+//! 三条硬约束（改动前先读 `docs/port/核对/UI-hud.js.md` §4）：
 //! 1. **只有一张纹理**：全部四边形/字形都从 [`crate::text_atlas::TextAtlas`] 取 UV，
 //!    纯色与渐变也从图集左上角的纯白块取；这样 HUD 全部三角形共享一个纹理 id，
 //!    GL 侧合成一批。
@@ -27,8 +27,10 @@
 
 use becf_core::framebuffer::Framebuffer;
 use becf_core::text::FontSet;
+use becf_core::text_sdf::SdfText;
 use becf_core::texture::Texture;
 
+use crate::sdf_batch::{self, SdfBatch, SdfStyle};
 use crate::text_atlas::TextAtlas;
 
 /// 裁剪空间 w：`1/w = 7.9` → `glOrtho(..,8,-8)` 下深度 ≈0.994，压在世界之上（见模块注释第 3 条）。
@@ -71,6 +73,9 @@ pub fn halo_offsets(u: f32, cheap: bool) -> Vec<(f32, f32, f32)> {
 /// 一帧的 UI 批处理统计与几何发射器。
 #[derive(Default)]
 pub struct UiBatch {
+    /// 仅测试用：按发 quad 的顺序记 (颜色, 是否光晕)，用来钉「整行两遍」的顺序。
+    #[cfg(test)]
+    pub emitted: Vec<(u32, bool)>,
     pub quads: u64,
     pub tris: u64,
     pub glyphs: u64,
@@ -78,6 +83,15 @@ pub struct UiBatch {
     pub dropped: u64,
     /// 本批归属的帧号（`Framebuffer::frame_seq`）；不一致时自动重置统计。
     pub frame: u64,
+    /// 对照取证用：`true` 时退回「逐字：先光晕后正身」的旧顺序（修复前的碎块成因）。
+    /// 生产路径不得置位，只有 `hud_halo_before_after` 这类取证用例会打开。
+    pub legacy_halo_order: bool,
+    /// `BECF_UI_SDF=1` 时懒加载的 SDF 文字渲染器（默认 `None`，关路径零开销）。
+    sdf: Option<SdfText>,
+    /// SDF 分批器（与 `UiBatch` 统计并列）。
+    sdfb: SdfBatch,
+    /// 环境开关缓存：`None`=尚未读取；`Some(true/false)`。
+    sdf_on: Option<bool>,
 }
 
 impl UiBatch {
@@ -88,12 +102,80 @@ impl UiBatch {
     /// 帧号变了就清空统计（每次 HUD 绘制入口调一次）。
     pub fn sync_frame(&mut self, frame: u64) {
         if self.frame != frame {
+            // 换帧前打印上一帧 SDF 批次汇总（仅 BECF_UI_SDF=1）。
+            if self.sdf_enabled() {
+                let (g, b, _d) = self.sdfb.stats();
+                if g > 0 {
+                    let t = self.sdfb.timing();
+                    let (cells, lines, bytes) = self.sdfb.cache_stats();
+                    let total = t.glyph_hits + t.glyph_misses;
+                    let hr = if total > 0 {
+                        t.glyph_hits as f64 / total as f64
+                    } else {
+                        0.0
+                    };
+                    eprintln!(
+                        "ui_sdf=on glyphs={g} batch={b} geom_ms={:.3} mask_ms={:.3} fill_ms={:.3} \
+                         hits={} misses={} hit_rate={hr:.4} blend_px={} cells={cells} lines={lines} cache_kb={}",
+                        t.geom_ns as f64 / 1e6,
+                        t.mask_ns as f64 / 1e6,
+                        t.fill_ns as f64 / 1e6,
+                        t.glyph_hits,
+                        t.glyph_misses,
+                        t.blend_px,
+                        bytes / 1024,
+                    );
+                }
+            }
             self.frame = frame;
             self.quads = 0;
             self.tris = 0;
             self.glyphs = 0;
             self.dropped = 0;
+            self.sdfb.sync_frame(frame);
         }
+    }
+
+    /// 读取（并缓存）`BECF_UI_SDF`。默认 0=关；仅 `1`/`true` 开启。
+    pub fn sdf_enabled(&mut self) -> bool {
+        if self.sdf_on.is_none() {
+            self.sdf_on = Some(sdf_batch::ui_sdf_enabled());
+        }
+        self.sdf_on.unwrap_or(false)
+    }
+
+    /// 测试/验收用：强制开关（`None` 恢复读环境变量）。
+    #[doc(hidden)]
+    pub fn set_sdf_override(&mut self, on: Option<bool>) {
+        self.sdf_on = on;
+    }
+
+    /// SDF 通路：整行排版 + 分批收集 + 一次 flush。
+    ///
+    /// `body=false` 是光晕两遍排版的第一趟：SDF 自带 outline/glow/shadow，
+    /// 不做 halo 副本，直接跳过，避免重复绘制。
+    fn text_ex_sdf(
+        &mut self,
+        fb: &mut Framebuffer,
+        x: f32,
+        y: f32,
+        text: &str,
+        px: f32,
+        color: u32,
+        alpha: u8,
+        body: bool,
+    ) {
+        if !body {
+            return;
+        }
+        let sdf = self.sdf.get_or_insert_with(SdfText::new);
+        let style = SdfStyle::new(color, alpha);
+        // 12/24/48 一律从 48px 烘的距离场按比例缩放（见 sdf_batch 模块注释）。
+        self.sdfb.text(sdf, x, y, text, px, 48.0, &style);
+        self.sdfb.flush(fb, &sdf.atlas);
+        let (g, _b, d) = self.sdfb.stats();
+        self.glyphs = g;
+        self.dropped = d;
     }
 
     /// 单个纹理三角形（唯一出口）。
@@ -151,8 +233,45 @@ impl UiBatch {
         let p = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
         let t = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
         self.tri_uv(fb, tex, [p[0], p[1], p[2]], [t[0], t[1], t[2]], rgba);
-        self.tri_uv(fb, tex, [p[0], p[2], p[3]], [t[0], t[2], t[3]], rgba);
+        // 第二个三角的斜边与第一个共用：像素中心恰好落在斜边上时，两个三角的
+        // 边函数容差 `-1e-4` 会同时接受它 → 该像素被混合两次（半透明内容上表现为
+        // 一条“重影”斜线）。把第二个三角的斜边顶点朝自己的内部平移一个亚像素量，
+        // 让边界像素只归属一个三角；平移量保证归一化边函数越界 > 1e-4。
+        self.quad_uv_second_tri(fb, tex, (x0, y0, x1, y1), t, rgba);
         self.quads += 1;
+    }
+
+    /// `quad_uv` 的第二三角（`P00, P11, P01`）。见 `quad_uv` 里斜边去重的说明。
+    fn quad_uv_second_tri(
+        &mut self,
+        fb: &mut Framebuffer,
+        tex: &Texture,
+        r: (f32, f32, f32, f32),
+        t: [[f32; 2]; 4],
+        rgba: u32,
+    ) {
+        let (x0, y0, x1, y1) = r;
+        let (dw, dh) = (x1 - x0, y1 - y0);
+        let len = (dw * dw + dh * dh).sqrt();
+        let mut a = [x0, y0];
+        let mut b = [x1, y1];
+        if len > 1e-6 {
+            // 斜边法向，指向包含 P01 的一侧。
+            let (mut nx, mut ny) = (-dh / len, dw / len);
+            if dh * ny < 0.0 {
+                nx = -nx;
+                ny = -ny;
+            }
+            // 归一化边函数位移 = delta * len / area；要求 > 1e-4，
+            // 取 5e-4 留 5 倍余量，并夹到 [1e-3, 5e-2] px。
+            let area = dw * dh;
+            let delta = (5e-4 * area / len).clamp(1e-3, 5e-2);
+            a = [x0 + nx * delta, y0 + ny * delta];
+            b = [x1 + nx * delta, y1 + ny * delta];
+        }
+        let p = [a, b, [x0, y1]];
+        let tt = [t[0], t[2], t[3]];
+        self.tri_uv(fb, tex, p, tt, rgba);
     }
 
     /// 纯色四边形（从图集纯白块取 UV）。
@@ -457,14 +576,23 @@ impl UiBatch {
         // `body = false`：这一趟只铺光晕（`text_tracked` 的整行两趟排版用）。
         body: bool,
     ) {
+        // BECF_UI_SDF=1：走单通道 SDF 批渲染（48px 场缩放）。默认关闭，
+        // 下面的四边形/halo 路径逐位不变。
+        if self.sdf_enabled() {
+            self.text_ex_sdf(fb, x, y, text, px, color, alpha, body);
+            return;
+        }
         let o = if bold { (px * 0.045).clamp(0.35, 0.6) } else { 0.0 };
-        // (dx, dy, alpha 乘数, 颜色)：光晕副本在前，正身最后。
-        let mut passes: Vec<(f32, f32, f32, u32)> = Vec::with_capacity(64);
+        // 光晕副本（`--halo` 三层 × 8 方向）与正身**分两趟整行发**：
+        // 逐字发会让后一个字的 halo 盖到前一个字的正身上 → 密排中文碎块
+        // （诊断文档 3.5：整行先铺光晕、再画正身）。这里改成两遍扫描。
+        let mut halo_passes: Vec<(f32, f32, f32, u32)> = Vec::new();
         if let Some(hu) = halo_u {
             for (dx, dy, m) in halo_offsets(hu, bold) {
-                passes.push((dx, dy, m, HALO_COLOR));
+                halo_passes.push((dx, dy, m, HALO_COLOR));
             }
         }
+        let mut body_passes: Vec<(f32, f32, f32, u32)> = Vec::with_capacity(10);
         if bold {
             for (dx, dy) in [
                 (-o, 0.0f32),
@@ -476,14 +604,94 @@ impl UiBatch {
                 (-o * 0.7, o * 0.7),
                 (o * 0.7, -o * 0.7),
             ] {
-                passes.push((dx, dy, 1.0, color));
+                body_passes.push((dx, dy, 1.0, color));
             }
         }
         if body {
-            passes.push((0.0, 0.0, 1.0, color));
+            body_passes.push((0.0, 0.0, 1.0, color));
         }
 
         let baseline = y + px * font.ascent_ratio;
+
+        // 复现「修前」的逐字顺序：每个字先铺自己的光晕再画正身。只用于
+        // `docs/2d/shots/sdf/ui-equiv/hud-halo-before/after.png` 的对照取证，
+        // 生产路径永远走下面整行两遍。
+        if self.legacy_halo_order && !halo_passes.is_empty() {
+            let mut pen_x = x;
+            for ch in text.chars() {
+                if ch == '\n' {
+                    continue;
+                }
+                let Some(cell) = atlas.glyph(font, ch, px) else {
+                    pen_x += px * 0.5;
+                    continue;
+                };
+                if cell.w > 0 && cell.h > 0 {
+                    let gx = (pen_x + cell.xmin as f32).floor();
+                    let gy = (baseline - cell.ymin as f32 - cell.h as f32).floor();
+                    let tex = atlas.texture();
+                    for (dx, dy, m, col) in halo_passes.iter().chain(body_passes.iter()) {
+                        let a = (alpha as f32 * m).round();
+                        if a < 1.0 {
+                            continue;
+                        }
+                        let rgba = ((a as u32).min(255) << 24) | (col & 0x00FF_FFFF);
+                        let x0 = gx + dx;
+                        let y0 = gy + dy;
+                        self.quad_uv(
+                            fb,
+                            tex,
+                            (x0, y0, x0 + cell.w as f32, y0 + cell.h as f32),
+                            (cell.u0, cell.v0, cell.u1, cell.v1),
+                            rgba,
+                        );
+                    }
+                    self.glyphs += 1;
+                }
+                pen_x += cell.advance;
+            }
+            return;
+        }
+
+        // 第 1 遍：整行只铺光晕（正身一个都不画）。
+        if !halo_passes.is_empty() {
+            let mut pen_x = x;
+            for ch in text.chars() {
+                if ch == '\n' {
+                    continue;
+                }
+                let Some(cell) = atlas.glyph(font, ch, px) else {
+                    pen_x += px * 0.5;
+                    continue;
+                };
+                if cell.w > 0 && cell.h > 0 {
+                    let gx = (pen_x + cell.xmin as f32).floor();
+                    let gy = (baseline - cell.ymin as f32 - cell.h as f32).floor();
+                    let tex = atlas.texture();
+                    for (dx, dy, m, col) in &halo_passes {
+                        let a = (alpha as f32 * m).round();
+                        if a < 1.0 {
+                            continue;
+                        }
+                        let rgba = ((a as u32).min(255) << 24) | (col & 0x00FF_FFFF);
+                        let x0 = gx + dx;
+                        let y0 = gy + dy;
+                        #[cfg(test)]
+                        self.emitted.push((rgba, true));
+                        self.quad_uv(
+                            fb,
+                            tex,
+                            (x0, y0, x0 + cell.w as f32, y0 + cell.h as f32),
+                            (cell.u0, cell.v0, cell.u1, cell.v1),
+                            rgba,
+                        );
+                    }
+                }
+                pen_x += cell.advance;
+            }
+        }
+
+        // 第 2 遍：整行画正身（此时本行所有光晕都已落盘，不会再压住任何字）。
         let mut pen_x = x;
         for ch in text.chars() {
             if ch == '\n' {
@@ -495,17 +703,19 @@ impl UiBatch {
                 continue;
             };
             if cell.w > 0 && cell.h > 0 {
-                let gx = pen_x;
-                let gy = baseline - cell.ymin as f32 - cell.h as f32;
+                let gx = (pen_x + cell.xmin as f32).floor();
+                let gy = (baseline - cell.ymin as f32 - cell.h as f32).floor();
                 let tex = atlas.texture();
-                for (dx, dy, m, col) in &passes {
+                for (dx, dy, m, col) in &body_passes {
                     let a = (alpha as f32 * m).round();
                     if a < 1.0 {
                         continue;
                     }
                     let rgba = ((a as u32).min(255) << 24) | (col & 0x00FF_FFFF);
-                    let x0 = gx + cell.xmin as f32 + dx;
+                    let x0 = gx + dx;
                     let y0 = gy + dy;
+                    #[cfg(test)]
+                    self.emitted.push((rgba, false));
                     self.quad_uv(
                         fb,
                         tex,
@@ -747,6 +957,65 @@ mod tests {
         b.text(&mut fb, &mut atlas, &mut font, 10.0, 10.0, "100", 22.0, 0xFFF4EF, 255, true);
         assert!(b.glyphs >= 3, "三个数字都应出四边形，实际 {}", b.glyphs);
         assert!(b.tris >= 3 * 2, "粗体每个字形 9 次偏移 × 2 三角");
+    }
+
+    #[test]
+    fn text_ex_emits_all_halo_quads_before_any_body_quad() {
+        // 回归：密排中文碎块的成因是「逐字」发 halo，后一个字的 halo 压住前一个字的正身。
+        // 修法是整行两遍：先铺完整行光晕，再画整行正身。这条用例钉住顺序。
+        let mut font = FontSet::load_system();
+        if !font.is_ok() {
+            return;
+        }
+        let mut fb = fb_with_fake();
+        let mut atlas = TextAtlas::new();
+        let mut b = UiBatch::new();
+        b.text_ex(
+            &mut fb, &mut atlas, &mut font, 10.0, 20.0, "任务卡标题", 26.0, 0xFFF4EF, 255, false,
+            Some(1.0), true,
+        );
+        let halo_n = halo_offsets(1.0, false).len();
+        let halo_quads = b.emitted.iter().filter(|(_, h)| *h).count();
+        let body_quads = b.emitted.iter().filter(|(_, h)| !*h).count();
+        assert_eq!(halo_quads, b.glyphs as usize * halo_n, "光晕数量 = 字数 × 层数");
+        assert_eq!(body_quads, b.glyphs as usize, "正身每字一个");
+        // 关键断言：任何一个正身之前不能出现「后面又冒出光晕」——即 halo 段必须全部在前。
+        let first_body = b.emitted.iter().position(|(_, h)| !*h).expect("应有正身");
+        assert!(
+            b.emitted[first_body..].iter().all(|(_, h)| !*h),
+            "正身开始后不允许再发光晕（必须整行两遍）"
+        );
+    }
+
+    /// 像素中心约定回归：4×4 不透明纯色四边形 `(10,10,14,14)`。
+    ///
+    /// 像素中心在 `(i+0.5, j+0.5)` → 命中 `x∈[10,13], y∈[10,13]`；
+    /// 在 `(i, j)` → 命中 `[11,14]`（整体 +1 px，就是换到四边形出口后
+    /// 文字「整字下沉 1px」的成因）。钉住这条，防止以后有人动 `tri_uv`
+    /// 的边函数把约定改回去。
+    #[test]
+    fn quad_uv_uses_pixel_centers_at_half_offset() {
+        let mut fb = Framebuffer::new(64, 64);
+        fb.clear(0x00000000);
+        let mut atlas = TextAtlas::new();
+        let mut b = UiBatch::new();
+        b.solid_quad(&mut fb, &mut atlas, (10.0, 10.0, 14.0, 14.0), 0xFFFFFF, 255);
+        let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for y in 0..64usize {
+            for x in 0..64usize {
+                if fb.pixels[y * 64 + x] != 0 {
+                    x0 = x0.min(x as i32);
+                    x1 = x1.max(x as i32);
+                    y0 = y0.min(y as i32);
+                    y1 = y1.max(y as i32);
+                }
+            }
+        }
+        assert_eq!(
+            (x0, y0, x1, y1),
+            (10, 10, 13, 13),
+            "4×4 四边形必须命中 (10,10)-(13,13)：像素中心在 +0.5"
+        );
     }
 
     #[test]

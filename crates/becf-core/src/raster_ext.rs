@@ -1,13 +1,15 @@
 //! 外部光栅后端加载与 ABI（renderflow.dll）。
 //!
-//! 设计口径（资产与产物格式 第 15 节）：Rust 软件光栅是基准与回退；C++ 后端
+//! 设计口径（docs/port/00 第 15 节）：Rust 软件光栅是基准与回退；C++ 后端
 //! 实现同一语义，通过 `extern "C"` 扁平接口接收帧缓冲描述 + 三角形。
 //! 跨边界只有 POD 与裸指针，缓冲由 Rust 持有（C++ 只写不分配），异常在
 //! C++ 入口内收敛为错误码。
 //!
 //! 加载路径：由调用方给候选文件名，依次尝试 exe 同目录 / 当前目录。
 
-use std::ffi::{c_void, CString};
+use std::ffi::c_void;
+#[cfg(windows)]
+use std::ffi::CString;
 
 /// 帧目标描述（与 renderflow/src/rf.h 的 `RfFrame` 逐字段一致）。
 #[repr(C)]
@@ -59,6 +61,10 @@ type FnTriUv = unsafe extern "C" fn(
 type FnEnd = unsafe extern "C" fn() -> i32;
 type FnStats = unsafe extern "C" fn(*mut RfStats) -> i32;
 
+// 2026-12-15 Android 交叉编译门控：kernel32 仅 Windows 存在。
+// 本模块的 GpuRaster/RfStats/RfFrame 等契约跨平台保留（framebuffer/becf-gpu 依赖），
+// 仅动态加载 renderflow.dll 的 FFI 与 load/Drop 走 Windows；Android 用下方桩返回 Unsupported。
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryA(name: *const u8) -> *mut c_void;
@@ -81,6 +87,7 @@ pub struct ExtRaster {
 
 impl ExtRaster {
     /// 尝试加载；失败返回可读原因（不 panic）。
+    #[cfg(windows)]
     pub fn load(candidates: &[&str]) -> Result<ExtRaster, String> {
         let mut tried = Vec::new();
         for cand in candidates {
@@ -132,6 +139,17 @@ impl ExtRaster {
             });
         }
         Err(format!("renderflow.dll 未找到（尝试：{}）", tried.join(", ")))
+    }
+
+    /// Android/非 Windows：renderflow 动态库加载暂未接线（GAP-ANDROID-RENDERFLOW-LOAD）。
+    /// 不 panic、不假装加载成功；调用方按 Err 走既有回退路径。
+    #[cfg(not(windows))]
+    pub fn load(_candidates: &[&str]) -> Result<ExtRaster, String> {
+        Err(
+            "[Unsupported] renderflow 动态加载仅实现于 Windows（kernel32 LoadLibraryA）；\
+             Android 需用 librenderflow.so 并经 dlopen/AAsset 路径接线（GAP-ANDROID-RENDERFLOW-LOAD）"
+                .to_string(),
+        )
     }
 
     pub fn begin(&self, f: &RfFrame) -> i32 {
@@ -230,11 +248,17 @@ impl ExtRaster {
 
 impl Drop for ExtRaster {
     fn drop(&mut self) {
+        #[cfg(windows)]
         if !self.lib.is_null() {
             unsafe {
                 FreeLibrary(self.lib);
             }
             self.lib = std::ptr::null_mut();
+        }
+        // 非 Windows：lib 恒为 null（load 桩不构造实例），无需释放。
+        #[cfg(not(windows))]
+        {
+            let _ = self.lib;
         }
     }
 }
@@ -262,9 +286,41 @@ pub trait GpuRaster {
         "gpu"
     }
 
+    /// 诊断/运行日志：本帧实际 draw call 数（默认未知 = 0）。
+    fn frame_draw_calls(&self) -> u64 {
+        0
+    }
+
+    /// 诊断/运行日志：本帧提交的三角形数（默认未知 = 0）。
+    fn frame_triangles(&self) -> u64 {
+        0
+    }
+
+    /// 诊断/运行日志：适配器信息（GL_VERSION / RENDERER / VENDOR 等）。
+    fn info_line(&self) -> Option<&str> {
+        None
+    }
+
     /// 开始一帧。`pixels` 是当前 CPU 帧缓冲内容（GPU 以其为底图，
     /// 保证 3D 之前的 2D 背景与半透明混合结果一致）；`clip` = (x0, y0, x1, y1)。
     fn begin(&mut self, width: i32, height: i32, pixels: &[u32], clip: (f32, f32, f32, f32));
+
+    /// 声明「接下来这批三角形用的是正交投影」（`clip.w` 恒为 1）。
+    ///
+    /// 正交下 `inv = 1/w` 对每个顶点都等于 1，深度会退化成同一个值：深度比较方向是
+    /// 「越大越近、初值 0」，于是先画的天空（`depthWrite=true`）之后所有几何都被等深度
+    /// 判掉，整帧只剩天空。后端收到 `true` 时应改用裁剪 z 造深度（近大远小，单调）。
+    ///
+    /// 默认空实现 = 保持旧口径（`1/w`）：透视路径完全不受影响；尚未实现该逻辑的后端
+    /// （如 VK）行为不变，由调用方在文档里注明限制。
+    fn set_ortho_projection(&mut self, _on: bool) {}
+
+    /// 开/关深度测试（默认空实现）。
+    ///
+    /// 2D 精灵按 `sorting_layer/order` 的画序自后向前提交，**语义上不参与深度竞争**：
+    /// 留着深度测试只会让先画的天空（或同深度的后一遍天空）把精灵整块判掉。
+    /// 因此精灵段显式关深度测试、画序即层级。
+    fn set_depth_test(&mut self, _on: bool) {}
 
     /// Gouraud 三角（三顶点异色）。
     fn tri_flat3(
@@ -452,6 +508,14 @@ pub trait GpuRaster {
         _screen_w: f32,
         _screen_h: f32,
     ) -> bool {
+        false
+    }
+
+    /// Android 方案 2：softbuffer 回读合成路径下，把最终 CPU 帧（XRGB8888→RGBA8，
+    /// alpha 强制 255）上传为纹理，等比 letterbox 到真实 EGL surface 并画全屏 quad，
+    /// 随后由调用方 `swap_present`。PC 走 softbuffer/GDI，默认不支持（false）。
+    /// 这是“GPU 几何回读 + CPU 合成后的上屏拷贝”，不是 CPU 光栅化几何。
+    fn present_upload_frame(&mut self, _width: u32, _height: u32, _rgba: &[u8]) -> bool {
         false
     }
 

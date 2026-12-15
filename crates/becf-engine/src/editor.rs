@@ -13,7 +13,7 @@ use crate::component::{self, FieldValue};
 use crate::entity_ui::{
     hit_add_menu, hit_hierarchy, hit_inspector, layout_add_menu, layout_hierarchy,
     layout_inspector, AddMenuLayout, CompRef, ComponentKind, CommandHistory, EditorModel,
-    EntityCommand, FieldDraft, FieldRowControl, HierIcon, HierLayout, InspectorCard,
+    EntityCommand, FieldDraft, FieldRowControl, HierLayout, InspectorCard,
     InspectorFieldRow, InspectorHit, InspectorLayout, RenameDraft, StepperDir,
 };
 use crate::editor_gizmo::{
@@ -22,8 +22,8 @@ use crate::editor_gizmo::{
     transform_basis, CoordMode, GizmoAxis, GizmoGeometry, GizmoMode, PivotMode,
 };
 use crate::game::{
-    pick_node_aabb, project_aabb_screen, screen_ray, AabbPick, EditorCamera, EditorPose, Game,
-    ItemKind,
+    pick_node_aabb, project_aabb_screen, ray_aabb_t, screen_ray, AabbPick, EditorCamera, EditorPose,
+    Game, ItemKind,
 };
 use crate::input::{Input, Key};
 use crate::panel::CapabilityPanel;
@@ -37,6 +37,68 @@ pub enum LogLevel {
     Warn,
     Error,
     Debug,
+}
+
+/// 项目维度（Unity 的 2D / 3D 模板语义）：**项目属性，不是视图开关**。
+///
+/// 由 `project.json` 的 `template` 决定，编辑器内不可修改：
+/// - [`ProjectDimension::TwoD`]：Scene 视图恒为正交 2D 相机，禁自由视角/gizmo；
+/// - [`ProjectDimension::ThreeD`]：3D 自由相机为主，允许切 2D 俯视辅助视图；
+/// - [`ProjectDimension::Empty`]：空白项目，两种视图都允许（默认 3D）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectDimension {
+    Empty,
+    TwoD,
+    ThreeD,
+}
+
+impl ProjectDimension {
+    /// 从 `project.json` 的 `template` 解析（大小写与首尾空白都不敏感）。
+    pub fn from_template(template: &str) -> Self {
+        match template.trim().to_ascii_lowercase().as_str() {
+            "2d" | "2" => Self::TwoD,
+            "3d" | "3" => Self::ThreeD,
+            _ => Self::Empty,
+        }
+    }
+
+    /// 是否把 Scene 视图锁死为 2D（2D 项目不允许出现 3D 自由视角）。
+    pub fn locks_to_2d(self) -> bool {
+        self == Self::TwoD
+    }
+
+    /// 启动时的视图模式（2D 项目强制正交，其余默认 3D）。
+    pub fn default_mode_3d(self) -> bool {
+        !self.locks_to_2d()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Empty => "空项目",
+            Self::TwoD => "2D 游戏",
+            Self::ThreeD => "3D 游戏",
+        }
+    }
+
+    /// `project.json` 里写回的 template 值。
+    pub fn template(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::TwoD => "2d",
+            Self::ThreeD => "3d",
+        }
+    }
+
+    /// 读项目目录的 `project.json` 取维度；缺失/无 template 视为空项目。
+    pub fn load(dir: &std::path::Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(dir.join("project.json")) else {
+            return Self::Empty;
+        };
+        let Ok(root) = becf_json::parse(&text) else {
+            return Self::Empty;
+        };
+        Self::from_template(root.get("template").and_then(|v| v.as_str()).unwrap_or(""))
+    }
 }
 
 /// `becf_core::color::Color` 是 `u32` 别名，这里补一个 `Color::rgb(r,g,b)` 的
@@ -75,7 +137,7 @@ pub struct Layout {
 /// 原作无对应参数（GAP-EDIT-VIEW：待设计文档确认）。
 ///
 /// 注意：3D 模式下本状态目前只驱动编辑器叠加层读数；真实世界相机/拾取投影需
-/// `becf-engine/src/game.rs` 串行窗口接入（见 编辑器界面约定 报备 1）。
+/// `becf-engine/src/game.rs` 串行窗口接入（见 docs/port/进度/B-界面.md 报备 1）。
 #[derive(Clone, Copy, Debug)]
 pub struct ViewportCam {
     pub zoom: f32,
@@ -146,7 +208,7 @@ impl ViewportCam {
     }
 }
 
-// ── Unity Scene 视图自由相机（2026-12-12 定稿，编辑器场景导航设计）──
+// ── Unity Scene 视图自由相机（2026-12-12 定稿，docs/port/编辑器场景导航-设计-20261212.md）──
 //
 // 这是 Edit 态视口的**唯一**相机状态：pos/yaw/pitch/pivot 四字段 + 瞬态 vel。
 // Play 期间整体冻结（enter_play 快照、update 早退），Stop 后按快照逐字段还原。
@@ -175,6 +237,10 @@ pub const EDIT_CAM_FOCUS_MARGIN: f32 = 1.6;
 pub const EDIT_CAM_DEFAULT_FOCUS_DIST: f32 = 10.0;
 /// 编辑器视口垂直 FOV（弧度）。沿用 engine 实际渲染值 60°（camera.js:21 `persp(60)`）。
 pub const EDIT_CAM_FOV_Y: f32 = 60.0_f32.to_radians();
+/// 2D 项目 Scene 视图的正交基准半高（世界单位，zoom=1 时）。
+pub const EDIT_2D_ORTHO_H: f32 = 4.0;
+/// 2D 项目 Scene 相机到画面的距离（只用于 near/far 落点，正交下不改变缩放）。
+pub const EDIT_2D_CAM_DIST: f32 = 10.0;
 /// 速度低于该阈值且无输入时直接归零（保证"松键滑停"在有限帧内精确为 0）。
 pub const EDIT_CAM_VEL_EPS: f32 = 1e-3;
 /// 轨道角速度低于该阈值（rad/s）且无拖拽时直接归零（拖拽惯性滑停用）。
@@ -302,12 +368,7 @@ impl EditorCamController {
 
     /// 渲染/拾取描述符（FOV 固定 60°，up=Y）。
     pub fn descriptor(&self) -> EditorCamera {
-        EditorCamera {
-            eye: self.pos,
-            target: self.pivot,
-            up: Vec3::UP,
-            fov_y: EDIT_CAM_FOV_Y,
-        }
+        EditorCamera::perspective(self.pos, self.pivot, Vec3::UP, EDIT_CAM_FOV_Y)
     }
 
     pub fn is_look_active(&self) -> bool {
@@ -603,6 +664,42 @@ impl EditorCamController {
         self.pivot = self.pos + self.forward() * t;
         self.vel = Vec3::ZERO;
     }
+}
+
+/// 局部包围盒经 `pos/yaw/scale` 变换后的世界 AABB（8 角取包络）。
+///
+/// 用于 `Frame Selected`：模型顶点 AABB 是局部空间的，必须按实体世界变换包络，
+/// 否则旋转 90° 后会拿错中心与半径。
+pub(crate) fn world_aabb_of_local_bounds(
+    mn: [f32; 3],
+    mx: [f32; 3],
+    pos: [f32; 3],
+    yaw: f32,
+    scale: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for ix in 0..2 {
+        for iy in 0..2 {
+            for iz in 0..2 {
+                let p = [
+                    if ix == 0 { mn[0] } else { mx[0] },
+                    if iy == 0 { mn[1] } else { mx[1] },
+                    if iz == 0 { mn[2] } else { mx[2] },
+                ];
+                let w = crate::editor_render::world_point(pos, yaw, scale, p);
+                for (i, v) in [w.x, w.y, w.z].into_iter().enumerate() {
+                    if v < lo[i] {
+                        lo[i] = v;
+                    }
+                    if v > hi[i] {
+                        hi[i] = v;
+                    }
+                }
+            }
+        }
+    }
+    (lo, hi)
 }
 
 /// 左侧大纲面板最小/最大宽度。数值提取自原 `layout()` 的 clamp。
@@ -1028,6 +1125,9 @@ struct GizmoDragState {
     /// 平移/缩放：世界单位/像素；旋转：弧度/像素。
     world_per_px: f32,
     committed: bool,
+    /// P0-6：Collider2D 手柄拖拽载荷。`Some` 时 update/end 走碰撞体分支，
+    /// 上面的 transform 字段闲置（仅为复用同一套按下/移动/松手状态机）。
+    collider: Option<crate::collider_gizmo::ColliderDragPayload>,
 }
 
 /// 世界变换反解为局部 transform：与 `EntityWorld::world_transform` 的累加互逆。
@@ -1061,14 +1161,437 @@ fn world_to_local(
     }
 }
 
+/// Project 面板文件类型角标（字母 + 颜色），与 Unity 的类型图标同义。
+fn project_file_badge(name: &str) -> (&'static str, u32) {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "becf" => ("B", ACCENT),
+        "lua" => ("L", OK),
+        "py" => ("Py", INFO),
+        "cs" => ("C#", WARN),
+        "bscene" => ("S", TEXT_MUTED),
+        "png" | "jpg" | "jpeg" | "tga" => ("T", OK),
+        "obj" | "gltf" | "glb" => ("M", WARN),
+        "ogg" | "wav" | "opus" => ("A", INFO),
+        "json" | "toml" => ("{}", TEXT_FAINT),
+        _ => ("·", TEXT_FAINT),
+    }
+}
+
+/// 相机视锥 8 个世界角点：先近平面 4 点（左上/右上/右下/左下），再远平面 4 点。
+///
+/// 朝向沿用引擎实体约定：前向 `(sin yaw, 0, cos yaw)`，右向 `(cos yaw, 0, -sin yaw)`，
+/// 上向 `+Y`（实体 Transform 只有 yaw，没有 roll/pitch；与 [`CameraComp::resolve_world`] 一致）。
+/// `aspect` 由视口宽高比给出；退化值（<=0）时按 16:9 处理。
+fn camera_frustum_corners(
+    fov_y: f32,
+    near: f32,
+    far: f32,
+    aspect: f32,
+    pos: [f32; 3],
+    yaw: f32,
+) -> [[f32; 3]; 8] {
+    let fwd = [yaw.sin(), 0.0, yaw.cos()];
+    let right = [yaw.cos(), 0.0, -yaw.sin()];
+    let aspect = if aspect > 1e-4 { aspect } else { 16.0 / 9.0 };
+    let tan_half = (fov_y * 0.5).tan().abs().max(1e-4);
+    let near = near.max(0.01);
+    let far = far.max(near + 0.01);
+    let mut out = [[0.0f32; 3]; 8];
+    for (i, d) in [near, far].iter().enumerate() {
+        let half_h = tan_half * *d;
+        let half_w = half_h * aspect;
+        let cx = pos[0] + fwd[0] * *d;
+        let cy = pos[1] + fwd[1] * *d;
+        let cz = pos[2] + fwd[2] * *d;
+        // 角点顺序：左上、右上、右下、左下（屏幕语义，便于连线）。
+        let corners = [(-1.0f32, 1.0f32), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)];
+        for (j, (sx, sy)) in corners.iter().enumerate() {
+            out[i * 4 + j] = [
+                cx + right[0] * half_w * sx,
+                cy + half_h * sy,
+                cz + right[2] * half_w * sx,
+            ];
+        }
+    }
+    out
+}
+
+/// 内置脚本编辑器的会话状态（Unity 之外的增强：写盘格式不变，外部 IDE 仍可打开）。
+pub struct ScriptEditorState {
+    pub buf: crate::editor_script::CodeBuffer,
+    pub hl: crate::editor_script::HighlightState,
+    /// C# 保存后的预检查结果：`(ok, 每行 文件:行:列 消息)`。
+    pub precheck: Option<(bool, Vec<String>)>,
+    /// 光标闪烁计时（秒）。
+    pub caret_t: f32,
+    /// E（2026-12-14）：滚轮小数余量（触控板像素级 wheel 累计，避免小增量被丢）。
+    pub scroll_accum: f32,
+}
+
+/// Project 面板的一行（目录或文件；由 [`crate::asset_db::AssetDb`] 的条目派生，
+/// 不另建一套扫描）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectRow {
+    /// 项目相对路径（含扩展名；目录不带尾斜杠）。
+    pub rel: String,
+    pub name: String,
+    pub depth: usize,
+    pub is_dir: bool,
+}
+
+/// Hierarchy 拖拽改父会话（K：把实体 A 拖到 B 上 → `Reparent(A, B)`）。
+#[derive(Clone, Debug)]
+pub struct HierDrag {
+    /// 被拖动的实体。
+    pub entity: EntityId,
+    /// 按下时的鼠标位置；移动超过阈值后才判定为拖拽。
+    pub start: Vec2,
+    /// 是否已越过拖拽阈值。
+    pub active: bool,
+    /// 当前鼠标下的目标父实体（`None` = 根级 / 面板外）。
+    pub target: Option<EntityId>,
+    /// 本帧落点是否合法（成环/挂自己 = false，松开时拒绝）。
+    pub valid: bool,
+    /// 落点提示文案（"松开挂到 X 下" / "禁止：…"）。
+    pub hint: String,
+}
+
+/// Project 面板资产拖拽会话（把模型从 Project 拖到 Hierarchy/Scene 实例化）。
+#[derive(Clone, Debug)]
+pub struct ProjectDragState {
+    /// 项目相对路径（含扩展名，`/` 分隔）。
+    pub rel: String,
+    /// 按下时的鼠标位置；移动超过阈值后才判定为拖拽，避免与单击/双击冲突。
+    pub start: Vec2,
+    /// 是否已越过拖拽阈值（true=正在拖拽，松开即按落点投放）。
+    pub active: bool,
+}
+
+/// Mesh 检查器“选择模型”弹出列表的临时 UI 状态（不进撤销/序列化）。
+#[derive(Clone, Debug)]
+pub struct MeshPickerState {
+    /// 正在编辑的实体。
+    pub entity: EntityId,
+    /// 触发按钮/字段锚点（屏幕坐标）。
+    pub anchor: Rect,
+    /// 弹出面板矩形（点击外部关闭用）。
+    pub panel: Rect,
+    /// 可选项：(项目相对路径, 行矩形)。
+    pub rows: Vec<(String, Rect)>,
+    /// H（2026-12-14）：模型列表滚动偏移（px）。此前列表超过 260px 面板的部分
+    /// 既画到面板外（糊在下面的检查器上）又点不到。
+    pub scroll: f32,
+    /// 内容总高（含标题栏 24px），用于滚轮夹紧。
+    pub content_h: f32,
+    /// 全部可选模型（滚动时按偏移重算 `rows`）。
+    pub models: Vec<String>,
+}
+
+/// Project 面板「新建脚本」的四种语言（Unity 的 Create > C# Script 对应本引擎的四种后端）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptKind {
+    CSharp,
+    Becf,
+    Lua,
+    Python,
+}
+
+impl ScriptKind {
+    fn ext(self) -> &'static str {
+        match self {
+            ScriptKind::CSharp => "cs",
+            ScriptKind::Becf => "becf",
+            ScriptKind::Lua => "lua",
+            ScriptKind::Python => "py",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ScriptKind::CSharp => "C# Script",
+            ScriptKind::Becf => "BECF Script",
+            ScriptKind::Lua => "Lua Script",
+            ScriptKind::Python => "Python Script",
+        }
+    }
+
+    /// 新建脚本的模板（保证新文件能被对应后端直接解析：类名/BECF 顶层函数/Lua/Python 都合法）。
+    fn template(self, stem: &str) -> String {
+        match self {
+            ScriptKind::CSharp => format!(
+                "// {stem}.cs —— 新建 C# 脚本\nusing System;\n\npublic static class {cls}\n{{\n    public static void Run()\n    {{\n    }}\n}}\n",
+                cls = cs_ident(stem)
+            ),
+            ScriptKind::Becf => {
+                format!("// {stem}.becf —— 新建 BECF 脚本\n\nfn {fn_name}() {{\n}}\n", fn_name = becf_ident(stem))
+            }
+            ScriptKind::Lua => format!("-- {stem}.lua —— 新建 Lua 脚本\n\nlocal M = {{}}\n\nfunction M.run()\nend\n\nreturn M\n"),
+            ScriptKind::Python => format!("# {stem}.py —— 新建 Python 脚本\n\n\ndef run():\n    pass\n"),
+        }
+    }
+}
+
+/// 把文件名转成合法 C# 标识符（非法字符折成 `_`，数字开头加前缀）。
+fn cs_ident(stem: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in stem.chars().enumerate() {
+        if c.is_alphanumeric() || c == '_' {
+            if i == 0 && c.is_ascii_digit() {
+                out.push('_');
+            }
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "NewScript".to_string()
+    } else {
+        out
+    }
+}
+
+/// BECF 顶层函数名（与 C# 同规则即可，BECF 标识符允许中文）。
+fn becf_ident(stem: &str) -> String {
+    let cleaned: String = stem
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    if cleaned.is_empty() {
+        "new_script".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Project 面板的模态对话框（新建文件夹 / 新建脚本 / 重命名 / 删除确认）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectDialogKind {
+    NewFolder,
+    NewScript(ScriptKind),
+    Rename,
+    Delete,
+    /// J（3D 收口）：把实体子树另存为预制体（落 `prefabs/<name>.bscene`）。
+    NewPrefab(EntityId),
+    /// 2D 收口（2026-12-14）：新建场景（落 `scenes/<name>.bscene` + 写 `project.json` 场景列表）。
+    NewScene,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectDialog {
+    pub kind: ProjectDialogKind,
+    /// 目标目录（项目相对，空串 = 项目根）。
+    pub dir: String,
+    /// 输入框草稿（新建时的名字 / 重命名后的名字）。
+    pub name: String,
+    /// 重命名/删除的目标（项目相对路径）。
+    pub target: String,
+    pub error: Option<String>,
+}
+
+/// 右键菜单作用域（Unity 语义：空白处 = Create，实体上 = 实体操作）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CtxScope {
+    /// Hierarchy 空白：`Create` 子菜单。
+    HierarchyBlank,
+    /// Hierarchy 某个实体行：Create Empty Child / Rename / Duplicate / Delete。
+    HierarchyEntity(EntityId),
+    /// Project 空白：Create（Folder / Script…）/ Import / Reveal。
+    ProjectBlank,
+    /// Project 某个条目（相对路径）：Rename / Delete / Reimport / Reveal。
+    ProjectEntry(usize),
+}
+
+/// 右键菜单一项。`action == ""` 视为分隔线（不可点）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CtxItem {
+    pub label: String,
+    pub action: &'static str,
+    pub enabled: bool,
+    pub children: Vec<CtxItem>,
+}
+
+impl CtxItem {
+    fn new(label: &str, action: &'static str) -> Self {
+        Self {
+            label: label.to_string(),
+            action,
+            enabled: true,
+            children: Vec::new(),
+        }
+    }
+
+    fn off(label: &str, action: &'static str) -> Self {
+        Self {
+            label: label.to_string(),
+            action,
+            enabled: false,
+            children: Vec::new(),
+        }
+    }
+
+    fn sub(label: &str, action: &'static str, children: Vec<CtxItem>) -> Self {
+        Self {
+            label: label.to_string(),
+            action,
+            enabled: true,
+            children,
+        }
+    }
+
+    fn sep() -> Self {
+        Self {
+            label: String::new(),
+            action: "",
+            enabled: false,
+            children: Vec::new(),
+        }
+    }
+
+    fn is_sep(&self) -> bool {
+        // 分隔线：无标签、无动作、无子项；带子项的父项 action 为空，不能算分隔线。
+        self.action.is_empty() && self.label.is_empty() && self.children.is_empty()
+    }
+}
+
+/// 右键菜单状态（Hierarchy / Project 共用；子菜单一级）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CtxMenu {
+    pub scope: CtxScope,
+    pub anchor: Vec2,
+    pub items: Vec<CtxItem>,
+    pub panel: Rect,
+    pub open_sub: Option<usize>,
+    pub sub_panel: Rect,
+    /// 打开当帧的帧号：同一帧的右键不得立刻把菜单关掉。
+    pub opened_frame: u64,
+}
+
+/// Unity 语义中心视口标签。
+///
+/// - [`ViewportTab::Scene`]：编辑器相机 + 编辑叠加层（gizmo/选框/网格）。
+/// - [`ViewportTab::Game`]：运行画面（game camera + HUD），不画 Scene gizmo/工具条。
+///
+/// 进入 Play **不自动切换**标签（Unity 默认保留当前标签）；只有用户点 Game 才显示
+/// 运行场景。Edit 态恒为 Scene。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ViewportTab {
+    #[default]
+    Scene,
+    Game,
+}
+
+/// chrome 绘制阶段（CPU 软渲染路径两阶段；GPU 路径用 [`ChromePhase::Full`]）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChromePhase {
+    /// 清屏/背景 + 输入 + 全部面板（GPU 路径；中心背景透明）。
+    #[default]
+    Full,
+    /// 仅清屏/画背景后返回（世界渲染前调用）。
+    BackgroundOnly,
+    /// 跳过清屏/背景，只做输入与面板（视口叠加层之后调用，保证面板最后覆盖）。
+    PanelsOnly,
+}
+
+/// 2D 收口（2026-12-14）：Project 面板的 PNG 贴图预览弹窗状态。
+///
+/// 像素已解码成 `0xAARRGGBB`（与 `Framebuffer::blit` 同口径），alpha<8 记为洋红透明键，
+/// 于是预览里的透明区和精灵实际渲染的透明区一致。
+pub struct TexPreview {
+    pub rel: String,
+    pub w: u32,
+    pub h: u32,
+    pub px: Vec<u32>,
+    /// 解码失败时的红字（弹窗里显示，不静默吞掉）。
+    pub err: Option<String>,
+    /// 「已武装」门控：打开弹窗的那一帧**不能**按「点窗外」关闭。
+    ///
+    /// `draw()` 的绘制顺序是「底部面板先画、覆盖层后画」：项目面板里双击 png
+    /// 会在同一帧把 `tex_preview = Some(..)`，紧接着末尾的 `draw_tex_preview`
+    /// 立刻跑到，此时 `ui.input.mouse_pressed[0]` 仍是那次双击的按下、鼠标也还
+    /// 停在项目面板上 → `click_out` 恒真 → 弹窗当帧被丢弃（用户看到的「闪一下」）。
+    /// 所以创建时为 `false`，`draw_tex_preview` 见到 `false` 就跳过「点窗外」判定，
+    /// 并在该帧末尾置 `true`（等价于吃掉开窗那一次按下）。「关闭」按钮与 Esc
+    /// 不受此门控影响，否则按钮第一帧点不动。
+    pub armed: bool,
+}
+
+/// 教程（2026-12-14）：编辑器「帮助 → 教程」模态面板状态。
+///
+/// 正文**只**来自 [`crate::guides`]（编译期内嵌 `docs/**/*.md`），面板自己不做任何
+/// 文档存储；左列表走现成的 `list_wheel` 滚动/命中，右侧正文按行级 Markdown 渲染。
+pub struct GuidePanel {
+    /// 当前选中教程在 `guides::GUIDES` 里的下标。
+    sel: usize,
+    /// 正文纵向滚动（像素）。
+    scroll: f32,
+    /// 左列表滚动（像素）。
+    list_scroll: f32,
+    /// 搜索框文本（按 id / 标题过滤；走 `Input::text` 那套输入通道）。
+    query: String,
+    /// 已经画过的帧数：用来吃掉"打开它那一下的鼠标按下"（否则点菜单的
+    /// `mouse_pressed` 会在同一帧被当成"点窗外"把面板立刻关掉）。
+    age: u32,
+    /// 折行缓存键：`(选中下标, 正文可用宽度取整)`；变化时重建 `lines`。
+    cache_key: (usize, i32),
+    /// 折行后的渲染行（已去掉 `#`/`**`，带样式与缩进）。
+    lines: Vec<GuideLine>,
+}
+
+/// 一行渲染结果的样式。行级处理，够用且不引外部 Markdown 库。
+#[derive(Clone, Copy, PartialEq)]
+enum GuideStyle {
+    /// 空行/分隔（只占高度）。
+    Gap,
+    /// `# ` 一级标题。
+    H1,
+    /// `## ` 二级标题。
+    H2,
+    /// `### ` 及更深标题。
+    H3,
+    /// 普通段落。
+    Body,
+    /// `- `/`* `/`1. ` 列表项。
+    List,
+    /// ``` 代码块内的一行。
+    Code,
+    /// `> ` 引用 / 表格行。
+    Quote,
+    /// `---` 分隔线。
+    Rule,
+}
+
+/// 折行后的一行：样式 + 缩进 + 该行字号（高度由样式推导）。
+struct GuideLine {
+    text: String,
+    style: GuideStyle,
+    /// 左缩进（像素）。
+    indent: f32,
+    /// 列表项标记（`•` / `1.`），正文行为空。
+    marker: String,
+}
+
 pub struct Editor {
     pub open: bool,
+    /// 旧版扁平场景节点行号（仅 `entity_model=None` 的 legacy 层级/Inspector 使用）。
+    /// 新 EntityId 层级（`entity_model=Some`）的唯一选择真相是
+    /// `entity_selection_set` + `entity_selection`；model 模式下不得再用 runtime
+    /// world 位置或视口 node 下标回写本字段（node 序号与 EntityId 不同空间）。
     pub sel_hier: usize,
     pub sel_tab: usize,
     pub tool: usize,
+    /// 项目维度（`project.json` 的 template）：由项目决定，2D 项目不可切到 3D。
+    pub dimension: ProjectDimension,
     pub mode_3d: bool,
     pub snap: bool,
     pub show_grid: bool,
+    /// P0-6：2D Collider2D 线框叠加开关（默认开；环境变量
+    /// `BECF_EDITOR_COLLIDER_GIZMO=0` 可强制关闭，优先级高于此 UI 开关）。
+    pub show_collider_gizmo: bool,
     pub logs: Vec<LogLine>,
     pub sel_asset: usize,
     pub hover_scene: bool,
@@ -1113,6 +1636,19 @@ pub struct Editor {
     entity_history: CommandHistory,
     /// 当前实体选中项（实体 id，不是旧层级行下标）。
     entity_selection: Option<EntityId>,
+    /// 最近一次“单击选中的目标”（作用域 0=Hierarchy / 1=视口, 实体, 时刻），
+    /// 只用于判定双击（Unity `Frame Selected` 入口）。不参与选择语义。
+    last_click_target: Option<(u8, EntityId, std::time::Instant)>,
+    /// P0-E 场景图标：是否显示（`BECF_EDITOR_ICONS=0` 初始关，`I` 键切换）。
+    icon_visible: bool,
+    /// P0-E 图标名称标签（`BECF_EDITOR_ICON_LABELS=0` 初始关，`L` 键切换）。
+    icon_labels: bool,
+    /// 上一帧图标的屏幕位置回执 `(实体, x, y)`：拾取时图标优先级最高。
+    icon_screens: Vec<(u64, f32, f32)>,
+    /// 场景是否有未保存改动（Unity 语义：拖拽/编辑只标脏，`Ctrl+S` 才写 `.bscene`）。
+    scene_dirty: bool,
+    /// 检查器内容滚动偏移（像素）：粒子模块化后字段多，必须能翻到最后一个模块。
+    inspector_scroll: f32,
     /// 层级树展开集合。
     entity_expanded: HashSet<EntityId>,
     /// “添加组件”下拉是否展开。
@@ -1129,10 +1665,85 @@ pub struct Editor {
     entity_hierarchy_sig: String,
     entity_inspector_sig: String,
     entity_menu_sig: String,
+    /// 右键上下文菜单（Hierarchy / Project 共用；None=关闭）。
+    ctx_menu: Option<CtxMenu>,
+    /// 相机 3D 视锥本帧是否画出（证据 JSON：camera_frustum_drawn）。
+    camera_frustum_drawn: bool,
+    /// 视锥未画出的原因（证据 JSON：camera_frustum_skipped_reason）。
+    camera_frustum_reason: String,
+    /// Project 面板：当前项目根（`BECF_PROJECT_ROOT` > 场景路径上溯 `project.json`）。
+    project_root: Option<PathBuf>,
+    /// 项目资产库（`asset_db` 扫描结果的缓存；root 变化才重建）。
+    project_db: Option<crate::asset_db::AssetDb>,
+    /// 缓存对应的项目根，用于判断是否需要重新扫描。
+    project_db_root: Option<PathBuf>,
+    /// Project 面板展开的目录集合（项目相对路径）。
+    project_expanded: HashSet<String>,
+    /// Project 面板选中条目（项目相对路径）。
+    project_sel: Option<String>,
+    /// Project 面板滚动行数。
+    project_scroll: usize,
+    /// Project 面板模态对话框（新建文件夹/脚本、重命名、删除确认）。
+    project_dialog: Option<ProjectDialog>,
+    /// Project 面板双击判定（路径 + 时刻）。
+    project_last_click: Option<(String, std::time::Instant)>,
+    /// Project 面板最近一帧可见文件行矩形（供拖拽按下命中；虚拟滚动只含可见行）。
+    project_row_rects: Vec<(String, Rect)>,
+    /// 正在进行的 Project 资产拖拽（None=无）。
+    project_drag: Option<ProjectDragState>,
+    /// K：Hierarchy 拖拽改父会话（`None` = 没在拖）。
+    hier_drag: Option<HierDrag>,
+    /// Mesh 检查器“选择模型”弹窗（None=关闭）。
+    mesh_picker: Option<MeshPickerState>,
+    /// 最近一帧 Mesh `segment` 字段右侧“…”按钮：(实体, 按钮矩形)。
+    mesh_browse_rect: Option<(EntityId, Rect)>,
+    /// 双击脚本产生的打开请求（`draw_script_editor` 消费）。
+    script_open_request: Option<PathBuf>,
+    /// E（2026-12-14）取证钩子：`BECF_EDITOR_SCRIPT_WHEEL=<tick>` 打开脚本后
+    /// 每帧自动注入一格滚轮（正=向上，负=向下），用于窗口 dump 出「滚到底/到顶」两张图。
+    script_wheel_pending: f32,
+    /// B（2026-12-14）：本轮 Play 已记过的脚本错误原文（去重，避免两条通道刷重复行）。
+    script_error_dedup: std::collections::HashSet<String>,
+    /// 内置脚本编辑器会话（None=未打开）。
+    script_edit: Option<ScriptEditorState>,
     /// 当前运行态（Edit / Play）。Play 由宿主 `playing` 标志同步。
     pub mode: EditorMode,
+    /// 中心视口标签（Scene/Game）。Unity 语义：Edit / Play 都能切。
+    pub viewport_tab: ViewportTab,
+    /// 进入 Play 前的标签；Stop 后还原（Unity 语义：Play 强制切 Game，Stop 回 Scene）。
+    pre_play_viewport_tab: Option<ViewportTab>,
+    /// Play 期间用户是否手动点过 Scene/Game 标签；手动切过则 Stop 时尊重当前标签。
+    play_tab_manual_switch: bool,
+    /// P0（2026-12-14）：视口顶部标签条矩形（Scene/Game 底板），视口拾取前短路用。
+    viewport_tab_strip: Option<Rect>,
+    /// Game 视图本帧找不到主相机（Unity: "No cameras rendering"）。
+    game_view_no_camera: bool,
+    /// P0：本帧世界由谁画（`scene`=编辑器相机 / `game`=Play 场景主相机 /
+    /// `preview`=Edit 态 Game 预览（脚本不跑）/ `none`）。显式枚举取代
+    /// 旧代码用 `editor_view.is_some()` 猜"这一帧该谁负责"。
+    last_world_source: &'static str,
+    /// Play 中用户按过 Esc：只释放鼠标捕获，`playing` 不动；Game 视图内点击重新捕获。
+    play_cursor_released: bool,
+    /// 2D 收口（2026-12-14）：Project 面板双击 png 的贴图预览弹窗。
+    tex_preview: Option<TexPreview>,
+    /// 教程（2026-12-14）：帮助 → 教程 模态面板（正文来自 `crate::guides`）。
+    guide_panel: Option<GuidePanel>,
+    /// 菜单矩形诊断只打一次（`BECF_EDITOR_MENU_DEBUG=1`）。
+    menu_debug_logged: bool,
     /// 进 Play 前的整场景快照；Stop 时据此精确还原。
     play_snapshot: Option<crate::entity::WorldSnapshot>,
+    /// Play 的真实运行时（脚本/UI/精灵帧宿主）；Stop 时丢弃，不进快照。
+    play_rt: Option<crate::scene_runtime::SceneRuntime>,
+    /// Play 暂停（冻结模拟；Step 前进一帧）。
+    play_paused: bool,
+    /// 暂停态下的"前进一帧"请求（消费即清）。
+    play_step_pending: bool,
+    /// 已搬进编辑器日志面板的 `rt.log` 行数（增量搬运）。
+    play_log_cursor: usize,
+    /// 脚本错误日志文件路径（`logs/editor-script-errors.log`，懒计算）。
+    script_error_log: Option<PathBuf>,
+    /// Play 期间 2D 物理跨帧状态（触发边沿差分）。
+    phys_state2d: crate::physics2d::Physics2DState,
     /// B21 最小刚体积分器的运行期速度；不序列化，Stop 时清空。
     physics_velocities: HashMap<EntityId, [f32; 3]>,
     /// 本次 Play 已累计的模拟时间（秒），供验收 JSON 对齐 t≈0/t≈1s。
@@ -1141,8 +1752,31 @@ pub struct Editor {
     auto_play_after: Option<f32>,
     /// 自动化验收：进入 Play 后自动 Stop 的模拟时间（秒）；不设置则不自动触发。
     auto_stop_after_play: Option<f32>,
+    /// 自动化验收：Play 中自动按 Pause 的模拟时间（秒，`BECF_EDITOR_AUTO_PAUSE_AFTER_PLAY_MS`）。
+    auto_pause_after_play: Option<f32>,
+    /// 自动化验收：暂停后自动单步的帧数（`BECF_EDITOR_AUTO_STEP_FRAMES`）。
+    auto_step_frames: u32,
+    /// 尚未消费的自动单步帧数。
+    auto_step_remaining: u32,
+    /// 下一次自动单步的最早墙钟时刻（每步间隔 400ms，保证每步都被 dump 拍到）。
+    auto_step_next: Option<std::time::Instant>,
     auto_play_requested: bool,
     auto_stop_requested: bool,
+    auto_pause_requested: bool,
+    /// Play 期间实际消费的单步次数（证据 JSON 用）。
+    play_step_count: u64,
+    /// 本帧脚本输入来源（`game`/`scene`/`edit`），证据 JSON 用。
+    play_input_src: &'static str,
+    /// 本帧 Play 画面实际使用的机位来源与位姿（`app.rs` 兜底渲染处回执）。
+    ///
+    /// 用来硬证「3D Play 用的是场景主相机（游戏相机），不是编辑器自由相机」：
+    /// `src="game"` 来自 [`Editor::play_camera_descriptor`]（场景 Camera 组件 +
+    /// 脚本每帧写回的位姿），`src="editor"` 才是 `EditorCamController` 的自由机位。
+    last_play_render_cam: Option<(&'static str, EditorCamera)>,
+    /// 已上报/落盘的脚本错误条数（证据 JSON 用）。
+    script_error_count: usize,
+    /// C（2026-12-14）：渲染诊断复选框状态（`BECF_RENDER_LOG=1` 时初始为勾上）。
+    render_log_checkbox: bool,
     /// 播放期改动是否保留（Unity 的 "Keep changes"）；默认 false=丢弃。
     keep_play_changes: bool,
     /// Play 期间累计的实体改动次数（仅用于 Stop 日志）。
@@ -1178,6 +1812,9 @@ pub struct Editor {
     editor_alt_held: bool,
     /// 进 Play 前的 Editor 位姿快照（Stop 逐字段还原 + 验收 diff）。
     play_editor_pose: Option<EditorPose>,
+    /// Play + Scene 期间用户是否真正导航过 Scene。为 true 时 Stop 不再把
+    /// 编辑器相机拉回进入 Play 前的快照（Scene 是独立编辑器视角）。
+    play_scene_nav: bool,
     /// 导航证据 JSONL 输出（BECF_EDITOR_NAV_TRACE；None=不写）。
     nav_trace: Option<std::io::BufWriter<std::fs::File>>,
     /// 最近一次 Play 进入时的 Game 相机描述符（只读通道，证据用）。
@@ -1187,7 +1824,13 @@ pub struct Editor {
     /// GAP 3.4 功能组：gizmo 枢轴参考点（Unity Pivot/Center；默认 Pivot）。
     pivot_mode: PivotMode,
     // ── 功能组：多选 / Scene 框选（Unity Editor 语义；字段追加在结构体末尾，不重排既有字段）──
-    /// 多选集合（点击顺序；`entity_selection` 主选始终是集合首元素）。
+    /// 多选集合（点击顺序；层级高亮、gizmo 线框都读它）。
+    ///
+    /// `entity_selection` 是 Unity 语义的「活动对象」：单选时等于集合唯一元素；
+    /// Shift/Ctrl 加选后是最后点击的那个（`add_to_selection`/`toggle_selection`），
+    /// 而不是集合首元素。Inspector、碰撞手柄、F 聚焦读 `entity_selection`。
+    /// 两份字段必须同时更新（见 `set_selection`/`add_to_selection`/`toggle_selection`），
+    /// 且主选必须仍在集合内；`[select-sync]` 日志会在每次变更时校验这一点。
     ///
     /// GAP（未实现，不伪装）：gizmo 与 Inspector 仍只作用主选；多选整体移动/旋转/
     /// 缩放（Unity 多选包围盒 gizmo）未做，本次仅实现选择、框选、删除与复制。
@@ -1209,6 +1852,11 @@ pub struct Editor {
     inspector_choice: Option<(EntityId, CompRef, &'static str)>,
     /// Add Component 菜单搜索词。
     add_menu_query: String,
+    /// G（2026-12-14）：添加组件下拉的滚动偏移（px）；搜索词变化/重新打开时归零。
+    add_menu_scroll: f32,
+    /// H（2026-12-14）：层级树滚动偏移（px）。此前没有任何滚动字段：
+    /// 长场景超出面板的部分被静默裁掉，既看不到也点不到。
+    hierarchy_scroll: f32,
 }
 
 impl Default for Editor {
@@ -1226,9 +1874,11 @@ impl Default for Editor {
             sel_hier: 0,
             sel_tab: 1,
             tool: 1,
+            dimension: ProjectDimension::Empty,
             mode_3d: true,
             snap: true,
             show_grid: true,
+            show_collider_gizmo: true,
             logs: Vec::new(),
             sel_asset: 0,
             hover_scene: false,
@@ -1254,6 +1904,15 @@ impl Default for Editor {
             entity_model: None,
             entity_history: CommandHistory::new(),
             entity_selection: None,
+            last_click_target: None,
+            icon_visible: !matches!(std::env::var("BECF_EDITOR_ICONS"), Ok(v) if v == "0"),
+            icon_labels: !matches!(
+                std::env::var("BECF_EDITOR_ICON_LABELS"),
+                Ok(v) if v == "0"
+            ),
+            icon_screens: Vec::new(),
+            scene_dirty: false,
+            inspector_scroll: 0.0,
             entity_expanded: HashSet::new(),
             entity_add_open: false,
             entity_add_menu: None,
@@ -1263,14 +1922,73 @@ impl Default for Editor {
             entity_hierarchy_sig: String::new(),
             entity_inspector_sig: String::new(),
             entity_menu_sig: String::new(),
+            ctx_menu: None,
+            camera_frustum_drawn: false,
+            camera_frustum_reason: "no-selection".to_string(),
+            project_root: None,
+            project_db: None,
+            project_db_root: None,
+            project_expanded: HashSet::new(),
+            project_sel: None,
+            project_scroll: 0,
+            project_dialog: None,
+            project_last_click: None,
+            project_row_rects: Vec::new(),
+            project_drag: None,
+            hier_drag: None,
+            mesh_picker: None,
+            mesh_browse_rect: None,
+            script_open_request: std::env::var("BECF_EDITOR_OPEN_SCRIPT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from),
+            script_wheel_pending: std::env::var("BECF_EDITOR_SCRIPT_WHEEL")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .unwrap_or(0.0),
+            script_error_dedup: std::collections::HashSet::new(),
+            script_edit: None,
             mode: EditorMode::Edit,
+            viewport_tab: ViewportTab::Scene,
+            pre_play_viewport_tab: None,
+            play_tab_manual_switch: false,
+            viewport_tab_strip: None,
+            game_view_no_camera: false,
+            last_world_source: "none",
+            play_cursor_released: false,
+            tex_preview: None,
+            guide_panel: None,
+            menu_debug_logged: false,
             play_snapshot: None,
+            play_rt: None,
+            play_paused: false,
+            play_step_pending: false,
+            play_log_cursor: 0,
+            script_error_log: None,
+            phys_state2d: crate::physics2d::Physics2DState::default(),
             physics_velocities: HashMap::new(),
             play_elapsed: 0.0,
             auto_play_after: parse_ms("BECF_EDITOR_AUTO_PLAY_AFTER_MS"),
             auto_stop_after_play: parse_ms("BECF_EDITOR_AUTO_STOP_AFTER_MS"),
+            auto_pause_after_play: parse_ms("BECF_EDITOR_AUTO_PAUSE_AFTER_PLAY_MS"),
+            auto_step_frames: std::env::var("BECF_EDITOR_AUTO_STEP_FRAMES")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0),
+            auto_step_remaining: 0,
+            auto_step_next: None,
             auto_play_requested: false,
             auto_stop_requested: false,
+            auto_pause_requested: false,
+            play_step_count: 0,
+            play_input_src: "edit",
+            last_play_render_cam: None,
+            script_error_count: 0,
+            render_log_checkbox: std::env::var_os("BECF_RENDER_LOG")
+                .is_some_and(|v| {
+                    let s = v.to_string_lossy().to_ascii_lowercase();
+                    !(s == "0" || s == "off" || s == "false")
+                }),
             keep_play_changes: false,
             play_edit_count: 0,
             gizmo_drag: None,
@@ -1293,6 +2011,7 @@ impl Default for Editor {
             editor_text_focused: false,
             editor_alt_held: false,
             play_editor_pose: None,
+            play_scene_nav: false,
             nav_trace: std::env::var("BECF_EDITOR_NAV_TRACE")
                 .ok()
                 .and_then(|p| {
@@ -1312,6 +2031,8 @@ impl Default for Editor {
             inspector_focus_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
             inspector_choice: None,
             add_menu_query: String::new(),
+            add_menu_scroll: 0.0,
+            hierarchy_scroll: 0.0,
         }
     }
 }
@@ -1354,31 +2075,47 @@ impl Editor {
                         // BECF_EDITOR_AUTOSELECT_ID=<u64> 时改为选中指定 id（gizmo 验收用）。
                         if std::env::var_os("BECF_EDITOR_AUTOSELECT").is_some()
                             || std::env::var_os("BECF_EDITOR_AUTOSELECT_ID").is_some()
+                            || std::env::var_os("BECF_EDITOR_AUTOSELECT_NAME").is_some()
                         {
                             let want_id = std::env::var("BECF_EDITOR_AUTOSELECT_ID")
                                 .ok()
                                 .and_then(|s| s.trim().parse::<u64>().ok())
                                 .map(crate::entity::EntityId);
+                            // 按实体名自动选中（窗口 dump 脚本 -Select <名字> 用）。
+                            // 注意：场景 node 序号不等于运行时 EntityId（prefab/插入顺序
+                            // 会重排），因此不能在脚本侧用 node 下标反推 id。
+                            let want_name = std::env::var("BECF_EDITOR_AUTOSELECT_NAME")
+                                .ok()
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
                             let picked = editor.entity_model.as_ref().and_then(|m| {
-                                if let Some(want) = want_id {
-                                    m.world
-                                        .entities
-                                        .iter()
-                                        .find(|e| e.id == want && e.active && e.visible)
-                                        .map(|e| e.id)
-                                } else {
-                                    m.world
-                                        .entities
-                                        .iter()
-                                        .find(|e| e.active && e.visible)
-                                        .map(|e| e.id)
-                                }
+                                m.world
+                                    .entities
+                                    .iter()
+                                    .find(|e| {
+                                        if !e.active || !e.visible {
+                                            return false;
+                                        }
+                                        if let Some(want) = want_id {
+                                            e.id == want
+                                        } else if let Some(name) = &want_name {
+                                            e.name == *name
+                                        } else {
+                                            true
+                                        }
+                                    })
+                                    .map(|e| e.id)
                             });
                             if let Some(id) = picked {
                                 editor.select_entity_id(id);
-                                eprintln!("[gizmo-diag] autoselect id={id:?}");
-                            } else if want_id.is_some() {
-                                eprintln!("[gizmo-diag] autoselect 指定 id 未找到/不可见: {want_id:?}");
+                                eprintln!(
+                                    "[gizmo-diag] autoselect id={id:?} name={want_name:?}"
+                                );
+                            } else if want_id.is_some() || want_name.is_some() {
+                                eprintln!(
+                                    "[gizmo-diag] autoselect 指定 id/name 未找到或不可见: \
+                                     id={want_id:?} name={want_name:?}"
+                                );
                             }
                         }
                     }
@@ -1411,6 +2148,35 @@ impl Editor {
                 eprintln!("[editor-cam] INIT_POSE 格式错误（需 8 个逗号分隔数）: {s}");
             }
         }
+        // 项目维度：按 `project.json` 的 template 落定视图模式（2D 项目启动即 2D 正交，
+        // 且不受上次状态/环境变量影响）。
+        editor.reload_project_dimension();
+        // 自动化钩子（只改视图模式，不改项目维度）：BECF_EDITOR_VIEW=2d 让 3D/空项目
+        // 直接进 2D 平面正交视图；2D 项目仍然拒绝切 3D。
+        if let Ok(v) = std::env::var("BECF_EDITOR_VIEW") {
+            let want2d = matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "2d" | "2" | "mode2d" | "ortho"
+            );
+            if !want2d || editor.mode_3d {
+                let _ = editor.set_mode_3d(!want2d);
+            }
+        }
+        if let Some(cam) = editor.editor_camera_descriptor() {
+            eprintln!(
+                "[editor-view] dimension={} mode_3d={} projection={} ortho_half_h={:?} eye=({:.3},{:.3},{:.3}) target=({:.3},{:.3},{:.3})",
+                editor.dimension.template(),
+                editor.mode_3d,
+                if cam.is_ortho() { "ortho" } else { "persp" },
+                cam.ortho_half_h,
+                cam.eye.x,
+                cam.eye.y,
+                cam.eye.z,
+                cam.target.x,
+                cam.target.y,
+                cam.target.z
+            );
+        }
         editor
     }
 
@@ -1433,12 +2199,575 @@ impl Editor {
         self.project_backend = backend.into();
     }
 
+    /// 注入项目根目录（Project 面板据此扫描资产树；Unity 的 Project 窗口同义）。
+    ///
+    /// 由宿主在打开项目时调用（`App::open_hub_project`）。传入无效路径时清空缓存，
+    /// 不假装有项目。
+    pub fn set_project_root(&mut self, root: impl Into<PathBuf>) {
+        let root = root.into();
+        if root.join("project.json").is_file() {
+            self.project_root = Some(root.clone());
+            self.reload_project_dimension();
+            self.project_db_root = None; // 下一帧强制重扫
+            self.project_db = None;
+            self.project_sel = None;
+            self.project_scroll = 0;
+            // Unity 的 Project 窗口默认展开一级目录，这里同样展开 scripts/scenes/assets。
+            for dir in crate::asset_db::SCAN_DIRS {
+                self.project_expanded.insert(dir.to_string());
+            }
+        } else {
+            self.project_root = None;
+            self.project_db = None;
+            self.project_db_root = None;
+        }
+    }
+
     // ---- Edit / Play 两态（Unity 语义）----
 
     /// 当前是否处于播放态。**这是给主线的开关**：`app.rs` 用它在编辑器分支里
     /// 决定是否 tick（`is_playing()` 为 false 时必须完全不推进模拟）。
     pub fn is_playing(&self) -> bool {
         self.mode.is_playing()
+    }
+
+    // ---- 编辑器内 Play 的真实运行时（2026-12-14）----
+    //
+    // 之前编辑器 Play 只是个空壳：宿主是 `EmptyGame`，世界由编辑器自己画，
+    // 脚本/2D 物理/相机全都不动，于是「点 Play 什么也没发生」。现在 Play 会把
+    // **当前编辑世界**落一份临时 `.bscene`，交给与游戏/无头完全同一套
+    // `SceneRuntime`（脚本四语言宿主 + UI + 精灵帧推进）加载并 `play()`，
+    // 每帧再补 2D 物理与相机跟随（与 `LevelGame`/无头回放同一顺序）。
+    // Stop 仍然按编辑器快照还原，临时运行时直接丢弃 —— 未保存的编辑不会丢。
+
+    /// Play 是否处于暂停（暂停时冻结模拟；Step 只前进一帧）。
+    pub fn play_paused(&self) -> bool {
+        self.play_paused
+    }
+
+    /// 本轮 Play 已单步的帧数（验收：暂停帧 vs 单步后帧的像素差）。
+    pub fn play_step_count(&self) -> u64 {
+        self.play_step_count
+    }
+
+    /// 暂停/继续 Play。继续时清掉未消费的单步请求。
+    pub fn set_play_paused(&mut self, paused: bool) {
+        self.play_paused = paused;
+        if !paused {
+            self.play_step_pending = false;
+        }
+    }
+
+    /// 切换暂停态，返回新状态。
+    pub fn toggle_play_paused(&mut self) -> bool {
+        let p = !self.play_paused;
+        self.set_play_paused(p);
+        p
+    }
+
+    /// 请求在暂停态下前进恰好一帧（`1/60 s`）。Play 中进行态下无效。
+    pub fn request_play_step(&mut self) -> bool {
+        if !self.mode.is_playing() || !self.play_paused {
+            return false;
+        }
+        self.play_step_pending = true;
+        true
+    }
+
+    /// Play 期间给渲染用的世界（运行时世界；Edit 态返回 None）。
+    pub fn play_world(&self) -> Option<&crate::entity::EntityWorld> {
+        self.play_rt.as_ref().map(|rt| rt.world())
+    }
+
+    /// Play 期间的游戏相机（场景主相机，含 2D 跟随/边界已写回的位姿）。
+    ///
+    /// 没有主相机时返回 None（调用方退回编辑器机位），与 `LevelGame` 的
+    /// `default_camera` 语义一致，只是不做 3D 兜底机位。
+    pub fn play_camera_descriptor(&self) -> Option<EditorCamera> {
+        let rt = self.play_rt.as_ref()?;
+        let w = rt.world();
+        let v = crate::scene_meta::active_scene_camera(w)?;
+        let ortho = w
+            .get(v.entity)
+            .and_then(|e| e.cameras.get(v.index))
+            .filter(|c| c.projection == 1)
+            .map(|c| c.ortho_size.max(0.01));
+        let eye = Vec3::new(v.eye[0], v.eye[1], v.eye[2]);
+        let target = Vec3::new(v.target[0], v.target[1], v.target[2]);
+        match ortho {
+            Some(h) => Some(EditorCamera::orthographic(eye, target, Vec3::new(0.0, 1.0, 0.0), h)),
+            None => Some(EditorCamera::perspective(
+                eye,
+                target,
+                Vec3::new(0.0, 1.0, 0.0),
+                v.fov_y,
+            )),
+        }
+    }
+
+    /// 本次 Play 已累计的模拟时间（秒）；未 Play 时保持上次值。
+    pub fn play_elapsed_secs(&self) -> f32 {
+        self.play_elapsed
+    }
+
+    /// P0：Edit 态 Game 标签的画面机位（Unity「Editor 里也能看 Game 视图」）。
+    ///
+    /// 用**编辑态实体世界**的场景主相机出图：脚本不 tick、物理不步进，就是 Unity
+    /// Edit 态预览（不是"跑一遍再暂停"）。没有主相机返回 None → 视口画
+    /// "No cameras rendering"。
+    pub fn preview_camera_descriptor(&self) -> Option<EditorCamera> {
+        let w = self.editor_entity_world()?;
+        let v = crate::scene_meta::active_scene_camera(w)?;
+        Some(Self::camera_from_scene_view(w, &v))
+    }
+
+    /// 由场景主相机视图构造渲染机位（Play / Edit 预览共用同一口径）。
+    fn camera_from_scene_view(
+        w: &crate::entity::EntityWorld,
+        v: &crate::scene_meta::CameraView,
+    ) -> EditorCamera {
+        let ortho = w
+            .get(v.entity)
+            .and_then(|e| e.cameras.get(v.index))
+            .filter(|c| c.projection == 1)
+            .map(|c| c.ortho_size.max(0.01));
+        let eye = Vec3::new(v.eye[0], v.eye[1], v.eye[2]);
+        let target = Vec3::new(v.target[0], v.target[1], v.target[2]);
+        match ortho {
+            Some(h) => EditorCamera::orthographic(eye, target, Vec3::new(0.0, 1.0, 0.0), h),
+            None => EditorCamera::perspective(eye, target, Vec3::new(0.0, 1.0, 0.0), v.fov_y),
+        }
+    }
+
+    /// P0：本帧 Game 视图是否该显示 "No cameras rendering"。
+    pub fn game_view_no_camera(&self) -> bool {
+        self.game_view_no_camera
+    }
+
+    /// P0：`app.rs` 每帧回执 Game 视图有没有机位（供 state JSON 与提示文案）。
+    pub fn set_game_view_no_camera(&mut self, v: bool) {
+        self.game_view_no_camera = v;
+    }
+
+    /// P0：`app.rs` 每帧回执"这帧由谁画世界"，进 state JSON 的 `render_gate`。
+    pub fn set_world_source(&mut self, src: &'static str) {
+        self.last_world_source = src;
+    }
+
+    /// P0：视口顶部标签条矩形（拾取前短路用）。
+    pub fn viewport_tab_strip(&self) -> Option<Rect> {
+        self.viewport_tab_strip
+    }
+
+    /// P0：Play 中 Esc 只释放鼠标捕获 —— 光标记可见、`playing` 不动、不切视图。
+    ///
+    /// 返回本次是否真的改变了状态（已释放则返回 false，避免重复刷日志）。
+    pub fn release_play_cursor(&mut self, stamp: &str) -> bool {
+        if self.play_cursor_released {
+            return false;
+        }
+        self.play_cursor_released = true;
+        self.log(
+            stamp,
+            LogLevel::Info,
+            "esc released cursor (still playing)",
+        );
+        eprintln!("[editor-play] esc released cursor (still playing)");
+        true
+    }
+
+    /// P0：Game 视图内点击 → 重新捕获鼠标（Unity 同义）。
+    pub fn regrab_play_cursor(&mut self) -> bool {
+        if !self.play_cursor_released {
+            return false;
+        }
+        self.play_cursor_released = false;
+        eprintln!("[editor-play] cursor re-grabbed (click in game view)");
+        true
+    }
+
+    /// P0：鼠标当前是否处于"被用户 Esc 释放"的状态。
+    pub fn play_cursor_released(&self) -> bool {
+        self.play_cursor_released
+    }
+
+    /// 本帧 Play 画面实际机位回执（`src`：`game`=场景主相机 / `editor`=自由相机）。
+    pub fn note_play_render_cam(&mut self, src: &'static str, cam: EditorCamera) {
+        self.last_play_render_cam = Some((src, cam));
+    }
+
+    /// 运行时日志游标（已上屏行数），供证据 JSON 引用。
+    pub fn play_log_len(&self) -> usize {
+        self.play_rt.as_ref().map(|rt| rt.log.len()).unwrap_or(0)
+    }
+
+    /// C（2026-12-14）：渲染诊断复选框当前状态（`app.rs` 每帧读它决定采样）。
+    pub fn render_log_checkbox(&self) -> bool {
+        self.render_log_checkbox
+    }
+
+    /// C（2026-12-14）：渲染诊断每秒汇总行上屏（`app.rs` 的 `RenderDiag` 到点调用）。
+    ///
+    /// 只写编辑器日志面板（Info 级）+ stderr；真正落盘由 `render_diag` 自己做。
+    pub fn push_render_diag_line(&mut self, line: &str) {
+        let elapsed = self.started_at.elapsed().as_secs();
+        let stamp = format!("{:02}:{:02}", elapsed / 60, elapsed % 60);
+        self.log(&stamp, LogLevel::Info, line);
+    }
+
+    /// 日志/错误落盘基目录：项目根 > 场景目录 > 引擎临时目录（E 盘优先）。
+    fn play_logs_dir(&self) -> PathBuf {
+        if let Some(env) = std::env::var_os("BECF_PROJECT_ROOT") {
+            let p = PathBuf::from(env);
+            if p.is_dir() {
+                return p.join("logs");
+            }
+        }
+        if let Some(root) = &self.project_root {
+            return root.join("logs");
+        }
+        if let Some(sp) = self.entity_model.as_ref().and_then(|m| m.scene_path.clone()) {
+            if let Some(parent) = sp.parent().and_then(|p| p.parent()) {
+                return parent.join("logs");
+            }
+        }
+        PathBuf::from("E:\\becf\\tmp\\editor-logs")
+    }
+
+    /// 脚本错误落盘（追加）：`logs/editor-script-errors.log`。
+    ///
+    /// GUI 里看不到 stderr，所以编译期/运行期脚本错误必须同时进日志面板（红字）
+    /// 与这个文件，格式 `时间 级别 消息（含 文件:行号）`。
+    fn note_script_error(&mut self, stamp: &str, msg: &str) {
+        // B（2026-12-14）：同一条错误会经两条通道到达（`rt.log` drain 一次、
+        // `PlayReport.failed` 再一次，其中一路还带 `[scene-runtime] ` 前缀），
+        // 旧实现把它记两遍刷屏。这里去掉前缀后按原文去重，一轮 Play 内只记一次。
+        let norm = {
+            let t = msg.trim();
+            match t.strip_prefix('[').and_then(|r| r.split_once(']')) {
+                Some((_, rest)) => rest.trim().to_string(),
+                None => t.to_string(),
+            }
+        };
+        if !self.script_error_dedup.insert(norm) {
+            return;
+        }
+        self.log(stamp, LogLevel::Error, msg);
+        self.script_error_count += 1;
+        eprintln!("[script-error] {msg}");
+        let path = if let Some(p) = self.script_error_log.clone() {
+            p
+        } else {
+            let p = self.play_logs_dir().join("editor-script-errors.log");
+            self.script_error_log = Some(p.clone());
+            p
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let line = format!("[{stamp}] ERROR {msg}\n");
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    /// 是否是"脚本错误"行的判据（编译失败 / 运行期异常 / traceback / panic）。
+    fn is_script_error_line(line: &str) -> bool {
+        const NEEDLES: [&str; 12] = [
+            "编译失败",
+            "编译错误",
+            "Traceback",
+            "traceback",
+            "panic",
+            "运行期错误",
+            "脚本失败",
+            "script_error",
+            "update 失败",
+            "start 失败",
+            "装载失败",
+            "超过",
+        ];
+        NEEDLES.iter().any(|n| line.contains(n))
+    }
+
+    /// 启动 Play 的真实运行时（幂等；失败只记错误、不阻断进入 Play）。
+    fn start_play_runtime(&mut self, stamp: &str) {
+        self.stop_play_runtime();
+        // 新一轮 Play 的计数从零开始（证据 JSON 里 step_count/script_errors 即本轮）。
+        self.play_step_count = 0;
+        self.script_error_count = 0;
+        self.script_error_dedup.clear();
+        if let Ok(mut f) = auto_keys_fired().lock() {
+            f.clear();
+        }
+        let Some(model) = self.entity_model.as_ref() else {
+            self.note_script_error(stamp, "Play 启动失败：实体编辑器模型未启用");
+            return;
+        };
+        let tmp = self.play_logs_dir().join("editor-play").join("play.bscene");
+        if let Some(dir) = tmp.parent() {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                self.note_script_error(stamp, &format!("Play 临时场景目录创建失败：{e}"));
+                return;
+            }
+        }
+        if std::env::var_os("BECF_PLAY_TRACE").is_some() {
+            eprintln!("[play-bracket] start_rt before save_world -> {}", tmp.display());
+        }
+        if let Err(e) = crate::scene_io::save_world_to_path(&model.world, &tmp) {
+            self.note_script_error(stamp, &format!("Play 临时场景写入失败 {}：{e}", tmp.display()));
+            return;
+        }
+        if std::env::var_os("BECF_PLAY_TRACE").is_some() {
+            eprintln!("[play-bracket] start_rt after save_world");
+        }
+        let name = model.world.scene_name.clone();
+        let mut rt = crate::scene_runtime::SceneRuntime::new(name);
+        // 脚本相对路径按**项目根**解析：临时场景在 logs/editor-play 下，
+        // 拿它当根会让 `scripts/xxx.becf` 解析成 logs/editor-play/scripts/…。
+        let script_root = self
+            .project_root
+            .clone()
+            .or_else(|| model.scene_path.as_ref().and_then(|p| p.parent()).and_then(|p| p.parent()).map(|p| p.to_path_buf()));
+        if let Some(root) = script_root {
+            rt.set_script_base(root);
+        }
+        crate::stall::set_stage("level_load");
+        if std::env::var_os("BECF_PLAY_TRACE").is_some() {
+            eprintln!("[play-bracket] start_rt before load_scene");
+        }
+        if let Err(e) = rt.load_scene(&tmp) {
+            self.note_script_error(stamp, &format!("Play 场景装载失败 {}：{e}", tmp.display()));
+            return;
+        }
+        // Play 里程碑 2/6：临时 Play 场景装载完成。
+        crate::stall::milestone(
+            "level_load_done",
+            &[("scene", tmp.display().to_string())],
+        );
+        if std::env::var_os("BECF_PLAY_TRACE").is_some() {
+            eprintln!("[play-bracket] start_rt after load_scene, before rt.play()");
+        }
+        match rt.play() {
+            Ok(report) => {
+                if std::env::var_os("BECF_PLAY_TRACE").is_some() {
+                    eprintln!("[play-bracket] start_rt rt.play() OK scripts={} started={}", report.scripts, report.started);
+                }
+                self.play_log_cursor = 0;
+                self.log(
+                    stamp,
+                    LogLevel::Ok,
+                    &format!(
+                        "Play：运行时已启动（脚本 {} 个，started={} skipped_disabled={} skipped_inactive={} failed={}）",
+                        report.scripts,
+                        report.started,
+                        report.skipped_disabled,
+                        report.skipped_inactive,
+                        report.failed.len()
+                    ),
+                );
+                self.play_rt = Some(rt);
+                let failed = report.failed.clone();
+                self.drain_play_log(stamp);
+                for msg in failed {
+                    self.note_script_error(stamp, &msg);
+                }
+            }
+            Err(e) => {
+                if std::env::var_os("BECF_PLAY_TRACE").is_some() {
+                    eprintln!("[play-bracket] start_rt rt.play() ERR {e}");
+                }
+                self.note_script_error(stamp, &format!("Play 启动失败：{e}"));
+            }
+        }
+        if std::env::var_os("BECF_PLAY_TRACE").is_some() {
+            eprintln!("[play-bracket] start_play_runtime END");
+        }
+    }
+
+    /// 丢弃 Play 运行时（Stop / 重进 Play）。
+    fn stop_play_runtime(&mut self) {
+        self.play_rt = None;
+        self.play_log_cursor = 0;
+        self.play_paused = false;
+        self.play_step_pending = false;
+        self.auto_step_remaining = 0;
+        self.auto_step_next = None;
+    }
+
+    /// 把运行时新增日志搬到编辑器日志面板；错误行走红字并落盘。
+    fn drain_play_log(&mut self, stamp: &str) {
+        let Some(rt) = self.play_rt.as_ref() else {
+            self.play_log_cursor = 0;
+            return;
+        };
+        let lines: Vec<String> = rt.log.iter().skip(self.play_log_cursor).cloned().collect();
+        self.play_log_cursor = rt.log.len();
+        for line in lines {
+            if Self::is_script_error_line(&line) {
+                self.note_script_error(stamp, &line);
+            } else {
+                self.log(stamp, LogLevel::Info, &line);
+            }
+        }
+    }
+
+    /// Play 每帧推进：运行时脚本帧 → 2D 物理 → 2D 相机（顺序与 `LevelGame` 一致）。
+    ///
+    /// 返回本帧是否真的推进了模拟（暂停/单步语义由这里统一裁决）。
+    fn step_play_runtime(&mut self, dt: f32, stamp: &str) -> bool {
+        if !self.mode.is_playing() {
+            return false;
+        }
+        let stepped = if self.play_paused {
+            if self.play_step_pending {
+                self.play_step_pending = false;
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        if !stepped {
+            return false;
+        }
+        let dt_eff = if self.play_paused { 1.0 / 60.0 } else { dt };
+        if self.play_paused {
+            // 暂停态下的每个"前进"都是用户/自动化请求的单步。
+            self.play_step_count += 1;
+        }
+        let mut run_err: Option<String> = None;
+        if let Some(rt) = self.play_rt.as_mut() {
+            if let Err(e) = rt.update(dt_eff) {
+                run_err = Some(format!("脚本运行期错误：{e}"));
+            }
+            let (_stats, events) = crate::physics2d::step_world_logged_tracked(
+                &mut rt.model.world,
+                dt_eff,
+                &mut self.phys_state2d,
+            );
+            // 触发区进入/离开与碰撞边沿事件必须送进脚本收件箱；
+            // 与 level_game.rs 同序：脚本帧 → 物理 → 推送事件 → 相机。
+            rt.api.push_trigger_events(&rt.model.world, &events);
+            // 相机边界 clamp 的横向半宽 = ortho_size * aspect（camera2d.rs），
+            // 写死 1.0 会让 16:9 视口下相机可飘出边界；取真实视口宽高比。
+            let aspect = self
+                .last_viewport
+                .map(|r| if r.h > 0.0 && r.w > 0.0 { r.w / r.h } else { 1.0 })
+                .unwrap_or(1.0);
+            crate::camera2d::update_camera_2d_aspect(&mut rt.model.world, dt_eff, aspect);
+        }
+        if let Some(msg) = run_err {
+            self.note_script_error(stamp, &msg);
+        }
+        self.play_elapsed += dt_eff;
+        self.drain_play_log(stamp);
+        // I（3D 收口）诊断：`BECF_EDITOR_PLAY_TRACE=1` 时每次真正推进模拟（含暂停态
+        // 单步）打一行实体位姿指纹，用来硬证「Step 让鸟位置变一次」。
+        if std::env::var_os("BECF_EDITOR_PLAY_TRACE").is_some() {
+            let mut sig = String::new();
+            if let Some(rt) = self.play_rt.as_ref() {
+                let w = rt.world();
+                let mut rows: Vec<(u64, [f32; 3])> = w
+                    .iter()
+                    .map(|(_, e)| (e.id.as_u64(), e.transform.pos))
+                    .collect();
+                rows.sort_unstable_by_key(|r| r.0);
+                for (id, p) in rows.into_iter().take(8) {
+                    sig.push_str(&format!(
+                        "#{id}=[{:.3},{:.3},{:.3}] ",
+                        p[0], p[1], p[2]
+                    ));
+                }
+            }
+            eprintln!(
+                "[play-trace] paused={} step_count={} elapsed={:.4} {sig}",
+                self.play_paused, self.play_step_count, self.play_elapsed
+            );
+        }
+        true
+    }
+
+    /// 当前中心视口标签。
+    pub fn viewport_tab(&self) -> ViewportTab {
+        self.viewport_tab
+    }
+
+    /// 切换中心视口标签（Edit / Play 都可切；Unity 语义，不再强制 Edit=Scene）。
+    pub fn set_viewport_tab(&mut self, tab: ViewportTab) {
+        if tab == ViewportTab::Game && self.viewport_tab != ViewportTab::Game {
+            // 切回 Game 视图 = 重新把鼠标交给游戏（Esc 释放标记清掉）。
+            self.play_cursor_released = false;
+        }
+        self.viewport_tab = tab;
+    }
+
+    /// 是否处于 Game 标签（Unity 语义：Edit / Play 都能停在 Game 视图）。
+    ///
+    /// 2026-12-14（P0）：原先要求 `is_playing()`，于是 Edit 态点 Game 被 `tabs_named`
+    /// 的 enabled 参数吞掉，点击穿透到视口拾取 → 状态栏报「未命中场景实体」。
+    /// 现在标签只表达"当前视图是谁"，与是否在跑模拟无关。
+    pub fn is_game_tab(&self) -> bool {
+        self.viewport_tab == ViewportTab::Game
+    }
+
+    /// 是否处于 Scene 标签（= 非 Game 标签）。两种视图互斥，Unity 同义。
+    pub fn scene_view_active(&self) -> bool {
+        !self.is_game_tab()
+    }
+
+    /// 标签条返回的索引是否来自一次真实用户切换（鼠标点击 / 方向键）。
+    ///
+    /// `ui::tabs_named` 在没有输入时原样返回传入的 `sel`（ui.rs 中 `result = sel`，
+    /// 仅点击或聚焦时的左右键才改写）。因此**不能**把 `picked == 当前索引` 当成一次
+    /// 点击：否则 Play 中 Game 处于选中态时，每帧都会误判成“用户手动切到 Game”，
+    /// 把 `play_tab_manual_switch` 持续置位，Stop 时便不再还原 Play 前标签。
+    fn tab_pick_is_user_change(prev_sel: usize, picked: usize) -> bool {
+        prev_sel != picked
+    }
+
+    /// 视口内编辑叠加层（gizmo/选框/视锥/碰撞体）是否应被浮层/模态遮挡而整体跳过。
+    ///
+    /// 停靠面板（Hierarchy/Inspector/Project/Console）由 `set_clip(center)` 裁剪，
+    /// 不会进入中心矩形；这里处理的是会伸进中心视口的浮动弹窗/右键菜单/模态
+    /// （Mesh 选择器、能力面板、错误/关于、脚本编辑器、项目对话框、主菜单）。
+    /// CPU 软件 chrome 路径下这些浮层先于 overlay 绘制，跳过 gizmo 可避免箭头压在
+    /// 弹窗像素上；GPU chrome 路径则由“overlay 先画、chrome 后画”的 z-order 覆盖。
+    fn viewport_overlay_blocked(&self) -> bool {
+        self.viewport_overlay_block_reason().is_some()
+    }
+
+    /// 浮层阻断原因（`None` = 未被阻断）。供 `BECF_GIZMO_DEBUG` 日志定位
+    /// 「线框整体没画」是不是被某个模态/菜单挡住；布尔口径与
+    /// [`Self::viewport_overlay_blocked`] 完全一致。
+    fn viewport_overlay_block_reason(&self) -> Option<&'static str> {
+        if self.cap_panel.open {
+            Some("cap_panel")
+        } else if self.error_modal.is_some() {
+            Some("error_modal")
+        } else if self.about_open {
+            Some("about")
+        } else if self.guide_panel.is_some() {
+            Some("guide_panel")
+        } else if self.ctx_menu.is_some() {
+            Some("ctx_menu")
+        } else if self.project_dialog.is_some() {
+            Some("project_dialog")
+        } else if self.script_edit.is_some() {
+            Some("script_edit")
+        } else if self.mesh_picker.is_some() {
+            Some("mesh_picker")
+        } else if self.menu_open.is_some() {
+            Some("menu_open")
+        } else {
+            None
+        }
     }
 
     /// B21：当前是否正在拖视口 gizmo（供宿主相机输入互斥）。
@@ -1462,9 +2791,14 @@ impl Editor {
     /// 进 Play：先快照**整个实体世界**（所有实体 transform + 全部组件），再切态。
     /// 幂等：已在 Play 时直接返回。
     pub fn enter_play(&mut self, stamp: &str) {
+        if std::env::var_os("BECF_PLAY_TRACE").is_some() {
+            eprintln!("[play-bracket] editor.enter_play begin");
+        }
         if self.mode.is_playing() {
             return;
         }
+        // Play 里程碑 1/6：进入 Play（看门狗阶段切到 play_enter）。
+        crate::stall::play_enter();
         let snapshot = self.entity_model.as_ref().map(|m| m.world.snapshot_world());
         let count = snapshot.as_ref().map(|s| s.entities.len()).unwrap_or(0);
         self.play_snapshot = snapshot;
@@ -1473,10 +2807,52 @@ impl Editor {
         self.play_elapsed = 0.0;
         self.auto_stop_requested = false;
         self.mode = EditorMode::Play;
+        // 记住 Play 前的标签：enter_play 默认强制切 Game，Stop 时据此还原。
+        // 用户在 Play 中手动切标签会置 play_tab_manual_switch，Stop 时不强制跳回。
+        self.pre_play_viewport_tab = Some(self.viewport_tab);
+        self.play_tab_manual_switch = false;
+        // 自动化钩子（只影响进 Play 时停在哪个标签，不改语义）：
+        // `BECF_EDITOR_PLAY_TAB=game|scene` 让无头抓帧能直接拍到 Play+Game 画面，
+        // 不必靠点击坐标去点标签；真实用户点击标签的路径仍然照旧。
+        // 2026-12-14（P0）：默认仍是 Game（becf 的选择：点 Play 直接看到内嵌视口），
+        // 但 `scene` 不再被后面的强制赋值覆盖。
+        let mut play_tab: Option<ViewportTab> = Some(ViewportTab::Game);
+        if let Ok(v) = std::env::var("BECF_EDITOR_PLAY_TAB") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "game" => {
+                    play_tab = Some(ViewportTab::Game);
+                    eprintln!("[editor-mode] play_tab=game (BECF_EDITOR_PLAY_TAB)");
+                }
+                "scene" => {
+                    play_tab = Some(ViewportTab::Scene);
+                    eprintln!("[editor-mode] play_tab=scene (BECF_EDITOR_PLAY_TAB)");
+                }
+                _ => {}
+            }
+        }
         // Unity 语义：Play 期间 Editor 相机冻结并快照；Stop 时逐字段还原。
         self.editor_play_enter();
+        if std::env::var_os("BECF_PLAY_TRACE").is_some() {
+            eprintln!("[play-bracket] enter_play after editor_play_enter");
+        }
+        // 2026-12-14：拉起真实运行时（脚本/UI/2D 物理的世界壳），并默认切到
+        // Game 标签 —— 点 Play 就会看到"内嵌游戏视口"，不是停在 Scene 视图看静止世界。
+        if std::env::var_os("BECF_PLAY_TRACE").is_some() {
+            eprintln!("[play-bracket] enter_play before start_play_runtime");
+        }
+        self.start_play_runtime(stamp);
+        if std::env::var_os("BECF_PLAY_TRACE").is_some() {
+            eprintln!("[play-bracket] enter_play after start_play_runtime");
+        }
+        if let Some(t) = play_tab {
+            self.viewport_tab = t;
+        }
+        self.play_cursor_released = false;
         self.log(stamp, LogLevel::Ok, &format!("Play：已快照 {count} 个实体"));
         eprintln!("[editor-mode] enter_play snapshot_entities={count}");
+        if std::env::var_os("BECF_PLAY_TRACE").is_some() {
+            eprintln!("[play-bracket] editor.enter_play END");
+        }
     }
 
     /// Stop：按快照精确还原（除非 `set_keep_play_changes(true)`）。
@@ -1486,6 +2862,20 @@ impl Editor {
             return false;
         }
         self.mode = EditorMode::Edit;
+        // P0：退出 Play 后鼠标立刻恢复可见（Esc 释放过的标记一并清掉）。
+        self.play_cursor_released = false;
+        // Stop 后回到 Play 前的标签（默认 Scene）；若用户在 Play 中手动切过
+        // Scene/Game，则尊重其当前选择，不强制跳回。
+        if !self.play_tab_manual_switch {
+            if let Some(tab) = self.pre_play_viewport_tab.take() {
+                self.viewport_tab = tab;
+            }
+        } else {
+            self.pre_play_viewport_tab = None;
+        }
+        self.play_tab_manual_switch = false;
+        // 运行时整份丢弃：Play 期的脚本/物理状态不写回编辑世界（Unity 语义）。
+        self.stop_play_runtime();
         // 无论是否 Keep changes，Editor 相机都按 Play 前快照还原（冻结期间未变，双保险）。
         self.editor_play_stop();
         let Some(snapshot) = self.play_snapshot.take() else {
@@ -1537,8 +2927,124 @@ impl Editor {
     // ── Unity 语义 Editor 自由相机：场景 key / per-scene 位姿 / 帧更新 / 证据 ──
 
     /// 当前 Editor 相机描述符（Edit 态注入 FrameCtx；Play 态 app 不注入）。
+    ///
+    /// 由**视图模式**决定（`mode_3d`）：2D 视图恒为正交 2D 相机（固定正视、只允许
+    /// 平移/缩放），3D 视图走自由相机。项目维度只决定 `mode_3d` 是否被锁死：
+    /// 2D 项目锁 `false`，3D/空项目可在两种视图间切换。
     pub fn editor_camera_descriptor(&self) -> Option<EditorCamera> {
+        if !self.mode_3d {
+            return Some(self.editor_2d_camera());
+        }
         Some(self.editor_cam.descriptor())
+    }
+
+    /// 2D Scene 相机：正视 XY 平面、正交投影，由 `ViewportCam` 的平移/缩放驱动。
+    ///
+    /// 位姿固定：眼点在视图中心正前方 10 单位、朝 +Z 看、up=+Y —— 与精灵四边形
+    /// 的正面朝向一致，所以 2D 里永远不会有"转到侧面看不见"的情况。
+    fn editor_2d_camera(&self) -> EditorCamera {
+        let half_h = self.editor_2d_ortho_half_h();
+        // 屏幕像素 → 世界单位：整幅视口高 = 2·half_h。
+        let vp_h = self.last_viewport.map(|r| r.h).unwrap_or(600.0).max(1.0);
+        let upp = 2.0 * half_h / vp_h;
+        let cx = -self.viewport.pan_x * upp;
+        let cy = self.viewport.pan_y * upp;
+        EditorCamera::orthographic(
+            Vec3::new(cx, cy, EDIT_2D_CAM_DIST),
+            Vec3::new(cx, cy, 0.0),
+            Vec3::UP,
+            half_h,
+        )
+    }
+
+    /// 2D 正交半高（世界单位）：基准 [`EDIT_2D_ORTHO_H`] 按 `ViewportCam.zoom` 缩放。
+    pub fn editor_2d_ortho_half_h(&self) -> f32 {
+        let z = if self.viewport.zoom.is_finite() && self.viewport.zoom > 1e-3 {
+            self.viewport.zoom
+        } else {
+            1.0
+        };
+        (EDIT_2D_ORTHO_H / z).clamp(0.05, 500.0)
+    }
+
+    /// 正交半高（供 `EditorSceneRenderer` 之外的宿主/抓帧复用）；3D 视图返回 `None`。
+    pub fn editor_ortho_half_h(&self) -> Option<f32> {
+        if !self.mode_3d {
+            Some(self.editor_2d_ortho_half_h())
+        } else {
+            None
+        }
+    }
+
+    pub fn dimension(&self) -> ProjectDimension {
+        self.dimension
+    }
+
+    pub fn is_2d_project(&self) -> bool {
+        self.dimension.locks_to_2d()
+    }
+
+    /// 切换视图模式。2D 项目硬拒绝（返回 `false`，状态不变），3D/空项目放行。
+    pub fn set_mode_3d(&mut self, want_3d: bool) -> bool {
+        if self.dimension.locks_to_2d() {
+            if want_3d {
+                eprintln!(
+                    "[editor-dim] 拒绝切到 3D：项目维度={}（template={}），Scene 视图锁定 2D",
+                    self.dimension.label(),
+                    self.dimension.template()
+                );
+            }
+            self.mode_3d = false;
+            return false;
+        }
+        self.mode_3d = want_3d;
+        true
+    }
+
+    /// 按项目维度落定视图模式（切项目/打开项目时调用，**不读环境变量、不沿用上次状态**）。
+    pub fn apply_project_dimension(&mut self, dim: ProjectDimension, source: &str) {
+        let changed = self.dimension != dim;
+        self.dimension = dim;
+        self.mode_3d = dim.default_mode_3d();
+        if dim.locks_to_2d() {
+            // 2D：固定正视正交，清掉 3D 自由相机的残留状态与 gizmo 状态。
+            self.tool = 0;
+            self.gizmo_drag = None;
+            self.editor_cam.release_look();
+        }
+        if changed {
+            eprintln!(
+                "[editor-dim] project={} template={} mode_3d={} source={}",
+                dim.label(),
+                dim.template(),
+                self.mode_3d,
+                source
+            );
+            let elapsed = self.started_at.elapsed().as_secs_f32();
+            let stamp = format!("{:02}:{:02}", elapsed as u32 / 60, elapsed as u32 % 60);
+            self.log(
+                &stamp,
+                LogLevel::Info,
+                &format!(
+                    "项目维度：{}（template={}），Scene 视图={}{}",
+                    dim.label(),
+                    dim.template(),
+                    if self.mode_3d { "3D 自由" } else { "2D 正交（锁定）" },
+                    if dim.locks_to_2d() { "，不可切 3D" } else { "" }
+                ),
+            );
+        }
+    }
+
+    /// 从项目根重读 `project.json` 落定维度（打开/新建项目后调用）。
+    pub fn reload_project_dimension(&mut self) {
+        match self.project_root_path() {
+            Some(root) => {
+                let dim = ProjectDimension::load(&root);
+                self.apply_project_dimension(dim, &root.display().to_string());
+            }
+            None => self.apply_project_dimension(ProjectDimension::Empty, "no-project"),
+        }
     }
 
     pub fn editor_look_active(&self) -> bool {
@@ -1591,6 +3097,13 @@ impl Editor {
     /// （`Game::editor_sync_entity_world`）。无实体模型（未打开场景）时为 None。
     pub(crate) fn editor_entity_world(&self) -> Option<&crate::entity::EntityWorld> {
         self.entity_model.as_ref().map(|m| &m.world)
+    }
+
+    /// 编辑器权威实体世界的可变借用（供 `BECF_EDITOR_PHYS2D=1` 的可选物理步进使用）。
+    pub(crate) fn editor_entity_world_mut(
+        &mut self,
+    ) -> Option<&mut crate::entity::EntityWorld> {
+        self.entity_model.as_mut().map(|m| &mut m.world)
     }
 
     /// 切场景：旧 key 位姿存盘，新 key 恢复（无记录则保持当前机位，等首次移动后落盘）。
@@ -1686,7 +3199,8 @@ impl Editor {
 
     /// 每帧驱动 Editor 相机（app 在 game.update 前调用）。
     ///
-    /// 计算选中 AABB、视口中心/光标射线命中，交给控制器；Play 态控制器内部冻结。
+    /// 计算选中 AABB、视口中心/光标射线命中，交给控制器。
+    /// Play + Game 标签冻结编辑器相机；Play + Scene 仍可导航 Scene。
     pub fn update_editor_camera(
         &mut self,
         dt: f32,
@@ -1694,7 +3208,11 @@ impl Editor {
         vp: Rect,
         game: &dyn Game,
     ) {
-        let playing = self.mode.is_playing();
+        let pose_before = self.editor_cam.pose();
+        // Play 期间只在 **Game 标签**冻结 Editor 相机；Play + Scene 仍允许
+        // 右键/滚轮/Alt 轨道导航 Scene（Unity 同义）。Scene 导航只改编辑器相机，
+        // 不能把输入传给游戏脚本，也不能改实体 transform。
+        let playing = self.mode.is_playing() && self.viewport_tab == ViewportTab::Game;
 
         // Play 期间 Editor 相机冻结：只做每帧采样，不做拾取/射线/输入。
         if playing {
@@ -1712,6 +3230,15 @@ impl Editor {
             return;
         }
 
+        // 2D 视图（2D 项目恒在 2D；3D/空项目切到 2D 时也是）：Scene 只有正交相机，
+        // orbit/右键视角/WASD 一律不进入（控制器不 update → 位姿不会漂；平移/缩放由
+        // `ViewportCam` 在视口交互段处理）。
+        if !self.mode_3d {
+            self.editor_cam.release_look();
+            self.editor_pose_dirty = false;
+            return;
+        }
+
         // 首帧用宿主只读相机初始化（避免默认机位跳变）。
         if !self.editor_cam.initialized() {
             if let Some(cam) = game.editor_camera() {
@@ -1721,15 +3248,16 @@ impl Editor {
             }
         }
 
-        // 选中 AABB：实体模型优先；否则旧层级下标（engine node_world_aabb）。
-        let selected_aabb = if let Some(model) = self.entity_model.as_ref() {
-            self.entity_selection
-                .and_then(|id| model.world.entity_world_aabb(id))
+        // 选中 AABB（F 聚焦 / 滚轮命中口径）：实体优先用**模型真实包围盒**
+        // （`focus_bounds`：mesh 顶点 AABB → 实体尺寸 → Transform 原点）；
+        // 无实体模型时退回旧层级下标（engine node_world_aabb）。
+        let selected_aabb = if self.entity_model.is_some() {
+            self.entity_selection.and_then(|id| self.focus_bounds(id))
         } else {
             game.node_world_aabb(self.sel_hier)
         };
 
-        let cam = self.editor_cam.descriptor();
+        let cam = self.editor_camera_descriptor().unwrap_or_else(|| self.editor_cam.descriptor());
         let center = vp.center();
         let center_hit = match pick_node_aabb(game, vp, center) {
             AabbPick::Hit { t, .. } => Some(t),
@@ -1747,6 +3275,17 @@ impl Editor {
         };
 
         let was_look = self.editor_cam.is_look_active();
+        // F 键（Unity `Frame Selected`）：控制器内部先按 `selected_aabb` 聚焦，
+        // 这里记一份同格式证据（`trigger=f`），与双击共用 `[editor-focus]` 口径。
+        let f_before = if input.just_pressed(Key::F)
+            && !self.editor_text_focused
+            && self.entity_model.is_some()
+            && self.entity_selection.is_some()
+        {
+            Some(self.editor_cam.pose())
+        } else {
+            None
+        };
         self.editor_cam.update(
             dt,
             input,
@@ -1759,6 +3298,9 @@ impl Editor {
             playing,
         );
         let now_look = self.editor_cam.is_look_active();
+        if let (Some(before), Some(id)) = (f_before, self.entity_selection) {
+            self.log_focus(id, before, "f");
+        }
 
         // 松右键：落盘当前场景位姿（移动过程中不每帧写盘）。
         if was_look && !now_look {
@@ -1799,6 +3341,11 @@ impl Editor {
                 ),
             );
         }
+        if self.mode.is_playing()
+            && pose_before.max_abs_diff(&self.editor_cam.pose()) > 1e-6
+        {
+            self.play_scene_nav = true;
+        }
     }
 
     /// 写一条导航证据 JSONL（BECF_EDITOR_NAV_TRACE）。
@@ -1821,6 +3368,7 @@ impl Editor {
     pub fn editor_play_enter(&mut self) {
         let pose = self.editor_cam.pose();
         self.play_editor_pose = Some(pose);
+        self.play_scene_nav = false;
         self.editor_cam.release_look();
         if let Some(key) = self.editor_pose_key.clone() {
             self.editor_poses.insert(key, pose);
@@ -1835,12 +3383,23 @@ impl Editor {
         );
     }
 
-    /// Stop：按 Play 前快照逐字段还原（冻结期间本就不变，双保险），返回最大字段差。
+    /// Stop：Play + Scene 导航过则保留当前位姿；否则按 Play 前快照逐字段还原，
+    /// 返回最大字段差。Play + Game 冻结期间本就不变，还原是双保险。
     pub fn editor_play_stop(&mut self) -> f32 {
         let before = self.play_editor_pose.take();
         let after = self.editor_cam.pose();
         let diff = before.map(|b| b.max_abs_diff(&after)).unwrap_or(0.0);
-        if let Some(b) = before {
+        let keep_scene_nav = self.play_scene_nav;
+        self.play_scene_nav = false;
+        if keep_scene_nav {
+            // Play + Scene 期间用户导航过 Scene：Scene 是独立编辑器视角，
+            // Stop 不把相机拉回进入 Play 前的快照，而是把当前位姿写回场景位姿表。
+            if let Some(key) = self.editor_pose_key.clone() {
+                self.editor_poses.insert(key, after);
+            }
+            self.editor_pose_dirty = true;
+            self.save_editor_poses();
+        } else if let Some(b) = before {
             self.editor_cam.set_pose(b);
             if let Some(key) = self.editor_pose_key.clone() {
                 self.editor_poses.insert(key, b);
@@ -1851,13 +3410,14 @@ impl Editor {
         self.nav_trace_event(
             "play_stop",
             &format!(
-                r#""before":{},"after":{},"max_abs_diff":{:.8}"#,
+                r#""before":{},"after":{},"max_abs_diff":{:.8},"kept_scene_nav":{}"#,
                 before.map(|b| b.to_json()).unwrap_or_else(|| "null".into()),
                 after.to_json(),
-                diff
+                diff,
+                keep_scene_nav
             ),
         );
-        eprintln!("[editor-cam] Stop：Editor 相机还原，max_abs_diff={diff:.8}");
+        eprintln!("[editor-cam] Stop：Editor 相机{}，max_abs_diff={diff:.8}", if keep_scene_nav { "保留 Play+Scene 导航位姿" } else { "还原" });
         diff
     }
 
@@ -1887,17 +3447,127 @@ impl Editor {
     }
 }
 
+/// `BECF_EDITOR_AUTO_KEYS` 已注入过的条目（每条只按一次；每次 Play 清空）。
+static AUTO_KEYS_FIRED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+/// 访问上面那个表（`OnceLock` 初始化不是 const，`HashSet::new` 不能在 static 里直接调）。
+fn auto_keys_fired() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    AUTO_KEYS_FIRED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
 impl Editor {
+    /// Play + Game 标签：把本帧键鼠快照喂给脚本运行时（`script_input` 全局快照）。
+    ///
+    /// 2026-12-14（3D 收口批 I）：编辑器此前**从不**调用 `script_input::set`，
+    /// 于是 `key_pressed("space")` 恒为 false —— 3D「管道小鸟」Play 里小鸟永远停在
+    /// READY、分数永远 0。这里改成与 `LevelGame` / `headless_play` 完全同一入口：
+    /// 只在 Play + Game 标签喂输入，Scene 标签与 Edit 态一律 `clear()`，避免编辑器
+    /// 导航的鼠标/键盘带动玩家角色（Unity Scene/Game 分离语义）。
+    ///
+    /// `vp` 是 Game 视口矩形（窗口坐标）。指针在视口外时只传 `(-1,-1)`，
+    /// 防止点左侧层级/右侧检视器里的按钮误触 HUD。
+    pub fn feed_play_input(
+        &mut self,
+        input: &crate::input::Input,
+        vp: Rect,
+        game_view: bool,
+    ) {
+        if !self.mode.is_playing() {
+            self.play_input_src = "edit";
+            crate::script_input::clear();
+            return;
+        }
+        if !game_view {
+            self.play_input_src = "scene";
+            crate::script_input::clear();
+            if let Some(rt) = self.play_rt.as_mut() {
+                rt.ui_pointer_input([-1.0, -1.0], false, false);
+            }
+            return;
+        }
+        self.play_input_src = "game";
+        let inside = vp.w > 1.0
+            && vp.h > 1.0
+            && input.mouse.x >= vp.x
+            && input.mouse.x <= vp.x + vp.w
+            && input.mouse.y >= vp.y
+            && input.mouse.y <= vp.y + vp.h;
+        let mut local = input.clone();
+        let (ptr, down, pressed) = if inside {
+            (
+                [local.mouse.x, local.mouse.y],
+                local.mouse_down[0],
+                local.mouse_pressed[0],
+            )
+        } else {
+            local.mouse = Vec2::new(-1.0, -1.0);
+            local.mouse_down = [false; 3];
+            local.mouse_pressed = [false; 3];
+            ([-1.0, -1.0], false, false)
+        };
+        self.inject_auto_keys(&mut local);
+        crate::script_input::set(&local);
+        if let Some(rt) = self.play_rt.as_mut() {
+            rt.set_ui_viewport(vp);
+            rt.ui_pointer_input(ptr, down, pressed);
+        }
+    }
+
+    /// 自动化钩子：`BECF_EDITOR_AUTO_KEYS="space@1.2,space@1.6"`（键名@秒）。
+    ///
+    /// 语义 = 「真按下一次」：每个条目只在 `play_elapsed` **首次跨过** 该时刻的那
+    /// 一帧注入一次按下（`just_pressed` 只为真一帧），完成后条目作废（`PLAY_KEYS_FIRED`，
+    /// `start_play_runtime` 会清空）。早先按固定时间窗实现时，60fps 下同一窗口会
+    /// 命中两帧 → 一帧内连按两次「扇翅」（vy 被重置两次）→ 测试轨迹被带飞。
+    /// 暂停后 `play_elapsed` 冻结，所以自动化脚本里的按键点必须排在暂停之前。
+    fn inject_auto_keys(&self, input: &mut crate::input::Input) {
+        let Ok(spec) = std::env::var("BECF_EDITOR_AUTO_KEYS") else {
+            return;
+        };
+        let Ok(mut fired) = auto_keys_fired().lock() else {
+            return;
+        };
+        for item in spec.split(',') {
+            let item = item.trim();
+            if item.is_empty() || fired.contains(item) {
+                continue;
+            }
+            let (name, at) = match item.split_once('@') {
+                Some((n, t)) => (n.trim(), t.trim()),
+                None => (item, "0.5"),
+            };
+            let Ok(at) = at.parse::<f32>() else { continue };
+            if self.play_elapsed >= at {
+                if let Some(k) = crate::script_input::key_from_name(name) {
+                    input.press(k);
+                    eprintln!(
+                        "[auto-key] press={name} at={at:.2} elapsed={:.4}",
+                        self.play_elapsed
+                    );
+                    fired.insert(item.to_string());
+                }
+            }
+        }
+    }
+
     /// B21：仅在 Play 态推进最小刚体积分器。Edit/Stop 后不调用，世界由快照恢复。
     pub fn step_play_physics(&mut self, dt: f32) {
         if !self.mode.is_playing() {
+            return;
+        }
+        // 2026-12-14：先跑真实运行时（脚本帧 → 2D 物理 → 2D 相机，顺序同 LevelGame），
+        // 暂停/单步在这个函数内部裁决；再跑既有的 3D 刚体积分器（Edit 世界）。
+        let stamp = "00:00".to_string();
+        let stepped = self.step_play_runtime(dt, &stamp);
+        if !stepped {
             return;
         }
         let Some(model) = self.entity_model.as_mut() else {
             return;
         };
         let dt = dt.clamp(0.0, 1.0 / 30.0);
-        self.play_elapsed += dt;
+        // 模拟时间由 `step_play_runtime` 统一累计（暂停/单步口径一致），这里不再加。
         let steps = crate::physics_integrator::integrate_world(
             &mut model.world,
             dt,
@@ -1940,9 +3610,49 @@ impl Editor {
         self.entity_selection = Some(id);
         self.sync_hier_index();
         self.expand_ancestors(id);
+        self.log_selection_change("add");
     }
 
-    /// 切换选中（Ctrl 点选语义）：在集合中移除，否则加入；主选随之回退到集合首元素。
+    /// Unity 式 Shift 区间连选：在可见层级行序中取 anchor→target 的连续行。
+    /// 纯函数；anchor/target 任一不在可见行序（折叠/滚动/失效）时返回 None，
+    /// 调用方回退到逐个追加。
+    fn contiguous_range_ids(
+        order: &[EntityId],
+        anchor: EntityId,
+        target: EntityId,
+    ) -> Option<Vec<EntityId>> {
+        let a = order.iter().position(|x| *x == anchor)?;
+        let b = order.iter().position(|x| *x == target)?;
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        Some(order[lo..=hi].to_vec())
+    }
+
+    /// Hierarchy Shift 点击：以当前主选为锚点，选中两者之间的连续可见行；
+    /// 锚点不可见（折叠/滚动）时退化为追加单个，避免 Shift 点击无反应。
+    fn select_hierarchy_range(
+        &mut self,
+        target: EntityId,
+        rows: &[crate::entity_ui::HierRowView],
+    ) {
+        let order: Vec<EntityId> = rows.iter().map(|r| r.entity).collect();
+        let Some(anchor) = self.entity_selection else {
+            self.add_to_selection(target);
+            return;
+        };
+        match Self::contiguous_range_ids(&order, anchor, target) {
+            Some(ids) if !ids.is_empty() => {
+                self.entity_selection_set = ids;
+                self.entity_selection = Some(target);
+                self.sync_hier_index();
+                self.expand_ancestors(target);
+                self.log_selection_change("range");
+            }
+            _ => self.add_to_selection(target),
+        }
+    }
+
+    /// 切换选中（Ctrl 点选语义）：已在集合则移除，主选回退到剩余集合首元素；
+    /// 不在集合则加入并把主选提升为该实体（Unity 活动对象语义）。
     fn toggle_selection(&mut self, id: EntityId) {
         if let Some(pos) = self.entity_selection_set.iter().position(|x| *x == id) {
             self.entity_selection_set.remove(pos);
@@ -1953,12 +3663,14 @@ impl Editor {
             self.expand_ancestors(id);
         }
         self.sync_hier_index();
+        self.log_selection_change("toggle");
     }
 
     /// 清空选择（点击空白，无修饰键）。
     fn clear_selection(&mut self) {
         self.entity_selection = None;
         self.entity_selection_set = Vec::new();
+        self.log_selection_change("clear");
     }
 
     /// 按世界现状裁剪选择集：只保留仍存在的实体；主选失效时回退到集合首元素。
@@ -1979,9 +3691,10 @@ impl Editor {
             .or_else(|| retained.first().copied());
         self.entity_selection_set = retained;
         self.sync_hier_index();
+        self.log_selection_change("prune");
     }
 
-    /// 整体替换选择集（去重保序），主选 = 首元素。
+    /// 整体替换选择集（去重保序），主选 = 首元素（单选/框选/层级单击/自动选中都走这里）。
     fn set_selection(&mut self, ids: Vec<EntityId>) {
         let mut dedup: Vec<EntityId> = Vec::new();
         for id in ids {
@@ -1995,17 +3708,71 @@ impl Editor {
         if let Some(id) = self.entity_selection {
             self.expand_ancestors(id);
         }
+        self.log_selection_change("set");
     }
 
-    fn sync_hier_index(&mut self) {
-        let Some(model) = self.entity_model.as_ref() else {
-            return;
-        };
-        if let Some(id) = self.entity_selection {
-            if let Some(idx) = model.world.entities.iter().position(|e| e.id == id) {
-                self.sel_hier = idx;
-            }
+    /// 实体显示名（`name#id`）；model 缺失或无名时退化为 `#id`。
+    fn selection_name(&self, id: EntityId) -> String {
+        let name = self
+            .entity_model
+            .as_ref()
+            .and_then(|m| m.world.get(id))
+            .map(|e| e.name.clone());
+        let num = id.as_u64();
+        match name {
+            Some(n) if !n.is_empty() => format!("{n}#{num}"),
+            _ => format!("#{num}"),
         }
+    }
+
+    /// 选择状态变更时输出唯一真相快照（`BECF_GIZMO_DEBUG=1`）。
+    ///
+    /// 一行同时给出：`primary`（Inspector / 碰撞手柄 / F 聚焦读取）、
+    /// `set`（层级高亮 / gizmo 线框读取）、`set_first`、legacy `hier`，以及
+    /// `primary_in_set` 不变量。运行时可用它与同帧 `[gizmo-debug] selected=` 对照，
+    /// 确认「gizmo 选中 / Inspector 名 / 层级高亮名」三者一致。
+    fn log_selection_change(&self, reason: &str) {
+        if !crate::collider_gizmo::debug_enabled() {
+            return;
+        }
+        let set_names = self
+            .entity_selection_set
+            .iter()
+            .map(|id| self.selection_name(*id))
+            .collect::<Vec<_>>()
+            .join(",");
+        let primary = self
+            .entity_selection
+            .map(|id| self.selection_name(id))
+            .unwrap_or_else(|| "None".to_string());
+        let set_first = self
+            .entity_selection_set
+            .first()
+            .map(|id| self.selection_name(*id))
+            .unwrap_or_else(|| "None".to_string());
+        let primary_in_set = self
+            .entity_selection
+            .map(|p| self.entity_selection_set.contains(&p))
+            .unwrap_or(true);
+        eprintln!(
+            "[select-sync] reason={reason} primary={primary} set=[{set_names}] \
+             set_first={set_first} hier={} primary_in_set={primary_in_set}",
+            self.sel_hier
+        );
+    }
+
+    /// 旧层级行索引 `sel_hier` 的同步钩子（保留签名以兼容各选择写入口）。
+    ///
+    /// 历史实现曾在 `entity_model=Some` 时用 `model.world.entities.position(id)`
+    /// 回写 `sel_hier`，但该位置是 **runtime EntityWorld 数组下标**，与旧扁平场景
+    /// 节点行号（以及新树状层级的可见行号）不是同一空间：prefab 实例化、插入/删除、
+    /// 重排都会让二者错位。新 EntityId 层级/Inspector/gizmo 全部只读
+    /// `entity_selection_set`/`entity_selection`；model 模式下 `sel_hier` 没有任何
+    /// 活跃读取方（仅 `entity_model=None` 的 legacy 分支使用，且由行点击直接写）。
+    /// 因此这里在 model 模式下**不再回写**，避免错位的 node 下标经
+    /// `node_world_aabb(sel_hier)` 等回退路径污染聚焦/拾取。
+    fn sync_hier_index(&mut self) {
+        // no-op：legacy 模式的 sel_hier 由旧层级点击（draw_editor 的 else 分支）维护。
     }
 
     fn expand_ancestors(&mut self, id: EntityId) {
@@ -2062,23 +3829,61 @@ impl Editor {
         } else {
             let picked = self.pick_at_cursor(game, vp, input.mouse);
             self.apply_click_selection(picked, shift, ctrl);
+            // 双击已在按下时判定并聚焦（见视口按下分支），松手不再重复判定。
         }
         self.marquee_anchor = None;
     }
 
     /// 光标射线拾取（与旧单击路径同一 `pick_entity_world` 最近 AABB 命中）。
-    fn pick_at_cursor(&self, game: &dyn Game, vp: Rect, point: Vec2) -> Option<EntityId> {
+    ///
+    /// 相机口径：Edit 态一律用**编辑器自己的相机**（`editor_cam.descriptor()`）。
+    /// 拆库后 Edit 态宿主可能不提供相机（`EmptyGame::editor_camera()=None`），
+    /// 继续只问宿主会导致“视口里点不动模型”。
+    fn pick_at_cursor(&self, _game: &dyn Game, vp: Rect, point: Vec2) -> Option<EntityId> {
         let model = self.entity_model.as_ref()?;
-        let cam = game.editor_camera()?;
-        crate::editor_gizmo::pick_entity_world(
-            &model.world,
-            [cam.eye.x, cam.eye.y, cam.eye.z],
-            [cam.target.x, cam.target.y, cam.target.z],
-            [cam.up.x, cam.up.y, cam.up.z],
-            cam.fov_y,
-            [vp.x, vp.y, vp.w, vp.h],
-            [point.x, point.y],
-        )
+        let cam = self.editor_camera_descriptor().unwrap_or_else(|| self.editor_cam.descriptor());
+        // 真实射线拾取：逐实体取“模型顶点 AABB → 实体尺寸”的真实包围盒，
+        // 做 slab 求交取最近命中（先前的 `pick_entity_world` 只看 `entity.size`，
+        // OBJ 导入的网格 size 常为 0/占位，导致视口里点不到模型）。
+        let (origin, dir) = screen_ray(vp, point, cam);
+        // P0-E/F：图标命中优先（图标画在世界之上，点图标即选中该对象；
+        // 空对象/相机/灯光/地形没有可拾取几何，只能靠图标命中）。
+        if self.icon_visible {
+            let mut best: Option<(f32, EntityId)> = None;
+            for (id, x, y) in &self.icon_screens {
+                let d = ((point.x - x).powi(2) + (point.y - y).powi(2)).sqrt();
+                if d <= Self::ICON_HIT_PX && best.map_or(true, |(bd, _)| d < bd) {
+                    best = Some((d, EntityId(*id)));
+                }
+            }
+            if let Some((_, id)) = best {
+                return Some(id);
+            }
+        }
+        let mut best: Option<(f32, EntityId)> = None;
+        for e in &model.world.entities {
+            if !e.active || !e.visible || e.locked {
+                continue;
+            }
+            if matches!(
+                e.kind,
+                crate::entity::EntityKind::Camera | crate::entity::EntityKind::Light
+            ) {
+                continue;
+            }
+            let Some((mn, mx)) = self.focus_bounds(e.id) else {
+                continue;
+            };
+            if mn == mx {
+                continue; // 空对象/无几何：不给射线体积，避免“点到看不见的东西”
+            }
+            if let Some(t) = ray_aabb_t(origin, dir, mn, mx) {
+                if best.map_or(true, |(bt, _)| t < bt) {
+                    best = Some((t, e.id));
+                }
+            }
+        }
+        best.map(|(_, id)| id)
     }
 
     /// 矩形框选：实体世界 AABB 投影到屏幕后与框选矩形相交即命中（复用
@@ -2087,9 +3892,8 @@ impl Editor {
         let Some(model) = self.entity_model.as_ref() else {
             return Vec::new();
         };
-        let Some(cam) = game.editor_camera() else {
-            return Vec::new();
-        };
+        // 与单击同口径：Edit 态用编辑器自己的相机，不依赖宿主是否提供相机。
+        let cam = self.editor_camera_descriptor().unwrap_or_else(|| self.editor_cam.descriptor());
         let mut out = Vec::new();
         for e in &model.world.entities {
             if !e.active || !e.visible {
@@ -2160,6 +3964,206 @@ impl Editor {
                 self.pick_hint = Some("未命中场景实体".to_string());
             }
         }
+    }
+
+    /// P0-E/P0-ICON：本帧要画的场景图标（按实体组件推导，非 Mesh 对象也有图标）。
+    ///
+    /// 口径：主图标由 [`crate::icon_registry::main_icon`] 统一给出（`Cloud > Terrain >
+    /// Camera > Light > Mesh > Sprite > Ui > Collider > Rigidbody > Audio > Particle >
+    /// Animator > Listener > Dialogue > Trigger > Empty`），**任何实体都必然进列表**，
+    /// 不再出现「有组件但视口没有图标」的空节点。
+    ///
+    /// 有真实几何的 Mesh 由渲染器自己判断后跳过（几何即标识）；有 Mesh 组件但资产
+    /// 缺失的实体由渲染器画告警色 Mesh 图标；带 Script 的打角标。
+    pub fn icon_instances(&self) -> Vec<crate::editor_render::IconInstance> {
+        let Some(model) = self.entity_model.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for e in &model.world.entities {
+            if !e.active || !e.visible {
+                continue;
+            }
+            let kind = crate::icon_registry::main_icon(e);
+            out.push(crate::editor_render::IconInstance {
+                id: e.id.0,
+                pos: e.transform.pos,
+                kind,
+                selected: self.entity_selection_set.contains(&e.id),
+                script: !e.scripts.is_empty(),
+            });
+        }
+        out
+    }
+
+    /// 渲染器回执的图标屏幕位置（拾取/标签用）。
+    pub fn set_icon_screens(&mut self, v: Vec<(u64, f32, f32)>) {
+        self.icon_screens = v;
+    }
+
+    pub fn icon_visible(&self) -> bool {
+        self.icon_visible
+    }
+
+    /// 双击判定（Unity `Frame Selected` 入口）：同一作用域、同一实体、间隔 ≤
+    ///
+    /// 作用域取值：0=Hierarchy 行，1=视口。分开记，避免“先点行再点视口”误判双击。
+    fn is_double_click(&mut self, scope: u8, id: EntityId) -> bool {
+        let now = std::time::Instant::now();
+        let hit = matches!(
+            self.last_click_target,
+            Some((s, prev, at))
+                if s == scope
+                    && prev == id
+                    && now.duration_since(at).as_millis() as u64 <= Self::DOUBLE_CLICK_MS
+        );
+        self.last_click_target = if hit { None } else { Some((scope, id, now)) };
+        hit
+    }
+
+    /// 双击间隔阈值（毫秒）。取 Windows 默认双击速度上限附近，避免“慢点点两下”也聚焦。
+    const DOUBLE_CLICK_MS: u64 = 350;
+
+    /// 图标命中半径（像素）。图标屏幕尺寸恒定，命中区略大于图形本身。
+    const ICON_HIT_PX: f32 = 11.0;
+
+    /// 聚焦用的世界 AABB。
+    ///
+    /// 口径（Unity `Frame Selected`）：优先**模型真实包围盒**（OBJ/.bf 顶点 AABB
+    /// 经世界变换），其次实体声明尺寸（`entity_world_aabb`），最后退回 Transform
+    /// 原点（空对象没有 renderer）。**不使用 OBB 调试盒**。
+    fn focus_bounds(&self, id: EntityId) -> Option<([f32; 3], [f32; 3])> {
+        let model = self.entity_model.as_ref()?;
+        let e = model.entity(id)?;
+        let (pos, yaw, scale) = model.world.world_transform(id)?;
+        if let Some(mesh) = e.mesh.as_ref() {
+            if let Some((mn, mx)) = crate::editor_render::mesh_bounds(&mesh.volume, &mesh.segment)
+            {
+                return Some(world_aabb_of_local_bounds(mn, mx, pos, yaw, scale));
+            }
+        }
+        if let Some(aabb) = model.world.entity_world_aabb(id) {
+            return Some(aabb);
+        }
+        // 非 Mesh 对象（P0-F）：Camera 用图标/机身包围盒，Light 用图标包围盒，
+        // 其余空对象退回 Transform 原点（零尺寸，`focus` 用最小半径兜底）。
+        let bounds = {
+            let e = self.entity_model.as_ref().and_then(|m| m.entity(id));
+            let has_cam = e.map(|e| !e.cameras.is_empty()).unwrap_or(false);
+            let has_light = e.map(|e| !e.lights.is_empty()).unwrap_or(false);
+            if has_cam {
+                let h = 0.45f32;
+                let mut mn = [pos[0] - h, pos[1] - h * 0.6, pos[2] - h * 1.6];
+                let mut mx = [pos[0] + h, pos[1] + h * 0.6, pos[2] + h * 1.6];
+                // Unity Frame Selected：相机把可视视锥并入包围盒。far=4000 时整段并入
+                // 会把视图拉到天上，故聚焦口径按 8m 截断；视锥绘制本身仍用真实 far。
+                if let Some(cam) = e.and_then(|e| e.cameras.iter().find(|c| c.enabled).or(e.cameras.first()))
+                {
+                    let pts = camera_frustum_corners(
+                        cam.fov_y,
+                        cam.near,
+                        cam.far.min(8.0),
+                        16.0 / 9.0,
+                        pos,
+                        yaw,
+                    );
+                    for p in pts {
+                        for k in 0..3 {
+                            mn[k] = mn[k].min(p[k]);
+                            mx[k] = mx[k].max(p[k]);
+                        }
+                    }
+                }
+                Some((mn, mx))
+            } else if has_light {
+                let h = 0.35f32;
+                Some((
+                    [pos[0] - h, pos[1] - h, pos[2] - h],
+                    [pos[0] + h, pos[1] + h, pos[2] + h],
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some(b) = bounds {
+            return Some(b);
+        }
+        // 空对象 / 无几何：Transform 原点（零尺寸，`focus` 会用最小半径兜底）。
+        Some((pos, pos))
+    }
+
+    /// 聚焦 AABB 的来源口径（写进证据：`mesh` 顶点 AABB / `size` 实体尺寸 / `origin` 原点）。
+    fn focus_bounds_src(&self, id: EntityId) -> &'static str {
+        let mesh_hit = self
+            .entity_model
+            .as_ref()
+            .and_then(|m| m.entity(id))
+            .and_then(|e| e.mesh.as_ref())
+            .and_then(|mesh| crate::editor_render::mesh_bounds(&mesh.volume, &mesh.segment))
+            .is_some();
+        if mesh_hit {
+            "mesh"
+        } else if self
+            .entity_model
+            .as_ref()
+            .and_then(|m| m.world.entity_world_aabb(id))
+            .is_some()
+        {
+            "size"
+        } else {
+            "origin"
+        }
+    }
+
+    /// 聚焦证据（双击 / F 共用）：`[editor-focus]` 行 + 日志面板一行。
+    fn log_focus(&mut self, id: EntityId, before: EditorPose, trigger: &str) {
+        let after = self.editor_cam.pose();
+        let after_dist = (self.editor_cam.pos - self.editor_cam.pivot).len();
+        let d = [
+            before.pos[0] - before.pivot[0],
+            before.pos[1] - before.pivot[1],
+            before.pos[2] - before.pivot[2],
+        ];
+        let before_dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let src = self.focus_bounds_src(id);
+        let name = self
+            .entity_model
+            .as_ref()
+            .and_then(|m| m.entity(id))
+            .map(|e| e.name.clone())
+            .unwrap_or_default();
+        eprintln!(
+            "[editor-focus] entity={} name={name} src={src} trigger={trigger} \
+             target_before=[{:.4},{:.4},{:.4}] dist_before={before_dist:.4} \
+             target_after=[{:.4},{:.4},{:.4}] dist_after={after_dist:.4}",
+            id.as_u64(),
+            before.pivot[0],
+            before.pivot[1],
+            before.pivot[2],
+            after.pivot[0],
+            after.pivot[1],
+            after.pivot[2]
+        );
+        self.log(
+            "00:00",
+            LogLevel::Info,
+            &format!("聚焦 {name}（dist {after_dist:.2}m，src={src}）"),
+        );
+        self.editor_pose_dirty = true;
+    }
+
+    /// 聚焦到实体（双击 / F）：只改 Editor 相机 `pivot/target` 与 `dist`，
+    /// 不写场景、不动 Game 相机；Play 态禁用。
+    fn frame_entity(&mut self, id: EntityId) {
+        if self.mode.is_playing() {
+            return;
+        }
+        let Some(aabb) = self.focus_bounds(id) else {
+            return;
+        };
+        let before = self.editor_cam.pose();
+        self.editor_cam.focus(Some(aabb), None);
+        self.log_focus(id, before, "dblclick");
     }
 
     /// 框选结果按修饰键落选择：Ctrl 与现有集合对称差、Shift 并集、无修饰替换。
@@ -2252,7 +4256,10 @@ impl Editor {
     }
 
     fn gizmo_camera_parts(&self, game: &dyn Game, vp: Rect) -> Option<(EditorCamera, [f32; 4])> {
-        let cam = game.editor_camera()?;
+        // 命中/深度计算优先用宿主相机（与渲染同源）；宿主不提供时回退编辑器内部相机。
+        let cam = game
+            .editor_camera()
+            .unwrap_or_else(|| self.editor_cam.descriptor());
         Some((
             cam,
             [vp.x, vp.y, vp.w, vp.h],
@@ -2262,7 +4269,9 @@ impl Editor {
     fn gizmo_geometry(&self, game: &dyn Game, vp: Rect) -> Option<GizmoGeometry> {
         let model = self.entity_model.as_ref()?;
         let id = self.entity_selection?;
-        let cam = game.editor_camera()?;
+        let cam = game
+            .editor_camera()
+            .unwrap_or_else(|| self.editor_cam.descriptor());
         Self::gizmo_geometry_build(model, id, &cam, vp, self.coord_mode, self.pivot_mode)
             .ok()
     }
@@ -2340,6 +4349,10 @@ impl Editor {
         if self.is_playing() {
             return false;
         }
+        // 2D 视图没有 gizmo：左键只做选择/框选。
+        if !self.mode_3d {
+            return false;
+        }
         if self.gizmo_drag.is_some() {
             return false;
         }
@@ -2352,7 +4365,7 @@ impl Editor {
                 let reason = match (
                     self.entity_model.as_ref(),
                     self.entity_selection,
-                    game.editor_camera(),
+                    Some(self.editor_cam.descriptor()),
                 ) {
                     (Some(m), Some(id), Some(cam)) => {
                         Self::gizmo_geometry_build(
@@ -2440,6 +4453,7 @@ impl Editor {
             axis_screen,
             world_per_px,
             committed: false,
+            collider: None,
         });
         if std::env::var_os("BECF_GIZMO_DIAG").is_some() {
             eprintln!(
@@ -2459,6 +4473,12 @@ impl Editor {
         mouse: Vec2,
         snap: Option<f32>,
     ) {
+        // P0-6：Collider2D 手柄拖拽复用同一 gizmo_drag 状态机，写回组件字段。
+        let collider_payload = self.gizmo_drag.as_ref().and_then(|d| d.collider);
+        if let Some(payload) = collider_payload {
+            self.update_collider_drag(payload, mouse, snap);
+            return;
+        }
         let Some(drag) = self.gizmo_drag else {
             return;
         };
@@ -2579,85 +4599,267 @@ impl Editor {
         let Some(drag) = self.gizmo_drag.take() else {
             return;
         };
+        // P0-6：碰撞体手柄松手收尾（撤销步在首次移动时已压入）。
+        if let Some(payload) = drag.collider {
+            self.end_collider_drag(payload, drag.committed, stamp);
+            return;
+        }
         if !drag.committed {
             // 按下但未发生实际移动：清掉 begin 时的“正在拖拽”提示。
             self.pick_hint = None;
             return;
         }
-        let Some(model) = self.entity_model.as_mut() else {
-            return;
+        // Unity 语义：拖拽只改内存并标脏，**不落盘**；`Ctrl+S`/保存命令才写 `.bscene`。
+        // 旧实现每次松手都 `save_scene()` 全量重写，既与 Unity 不一致，又会在
+        // 序列化口径不稳时把组件写丢（历史事故：第二个 Script 被抹掉）。
+        let (pos, yaw, scale, scene_id) = {
+            let Some(model) = self.entity_model.as_mut() else {
+                return;
+            };
+            model
+                .world
+                .get(drag.entity)
+                .map(|e| {
+                    (
+                        e.transform.pos,
+                        e.transform.yaw,
+                        e.transform.scale,
+                        e.scene_id.clone(),
+                    )
+                })
+                .unwrap_or_default()
         };
-        match model.save_scene() {
-            Ok(path) => {
-                let (pos, yaw, scale, scene_id) = model
-                    .world
-                    .get(drag.entity)
-                    .map(|e| {
-                        (
-                            e.transform.pos,
-                            e.transform.yaw,
-                            e.transform.scale,
-                            e.scene_id.clone(),
-                        )
-                    })
-                    .unwrap_or_default();
-                let msg = format!(
-                    "gizmo 拖拽已写回 {}：pos=({:.3},{:.3},{:.3}) yaw={:.3} scale=({:.3},{:.3},{:.3})",
-                    path.display(),
-                    pos[0],
-                    pos[1],
-                    pos[2],
-                    yaw,
-                    scale[0],
-                    scale[1],
-                    scale[2]
-                );
-                self.pick_hint = Some(format!(
-                    "已完成拖拽并写回：pos=({:.2},{:.2},{:.2}) yaw={:.1}° scale=({:.2},{:.2},{:.2})",
-                    pos[0], pos[1], pos[2], yaw, scale[0], scale[1], scale[2]
-                ));
-                self.log(stamp, LogLevel::Ok, &msg);
-                eprintln!(
-                    "[editor-gizmo] saved path={} scene_id={scene_id:?} pos={pos:?} yaw={yaw:.4} scale={scale:?}",
-                    path.display()
-                );
-
-                // 松手宿主回读校验：读渲染真源 EngineGame.scene 对应节点（engine 实现
-                // editor_scene_node_transform；engine trait 默认 None）。容差 pos 1e-3m /
-                // yaw 1e-3rad；数值不一致打 `[editor-sync][error]` 并打印两边值。
-                let host_node = game.editor_scene_node_transform(&scene_id);
-                match validate_drag_against_scene_node(&scene_id, (pos, yaw), host_node) {
-                    Ok(()) => {
-                        eprintln!(
-                            "[editor-sync][readback-ok] scene_id={scene_id:?} \
-                             pos={pos:?} yaw={yaw:.5} 与宿主场景节点一致"
-                        );
-                    }
-                    Err(e) => {
-                        if host_node.is_none() {
-                            // None = 节点缺失（scene_id 未命中，engine 另有 [WARN]）或宿主未实现回读；
-                            // 不是“数值分裂”，记 Warn，不伪造一致。
-                            eprintln!("[editor-sync][warn] {e}");
-                            self.log(stamp, LogLevel::Warn, &e);
-                        } else {
-                            eprintln!("[editor-sync][error] {e}");
-                            self.log(stamp, LogLevel::Error, &e);
-                        }
-                    }
-                }
-                // 缩放 GAP：SceneNode 无 scale 字段，文件/实体有 scale，运行时模型不跟随。
-                if scale != [1.0, 1.0, 1.0] {
+        self.scene_dirty = true;
+        self.pick_hint = Some(format!(
+            "已修改（未保存）：pos=({:.2},{:.2},{:.2}) yaw={:.1}° scale=({:.2},{:.2},{:.2}) — Ctrl+S 保存",
+            pos[0], pos[1], pos[2], yaw, scale[0], scale[1], scale[2]
+        ));
+        self.log(
+            stamp,
+            LogLevel::Info,
+            &format!(
+                "gizmo 拖拽已改内存（未写盘，Ctrl+S 保存）：pos=({:.3},{:.3},{:.3}) yaw={:.3} scale=({:.3},{:.3},{:.3})",
+                pos[0], pos[1], pos[2], yaw, scale[0], scale[1], scale[2]
+            ),
+        );
+        eprintln!(
+            "[editor-gizmo] dirty scene_id={scene_id:?} pos={pos:?} yaw={yaw:.4} scale={scale:?} saved=false"
+        );
+        {
+            // 松手宿主回读校验：读渲染真源 EngineGame.scene 对应节点（engine 实现
+            // editor_scene_node_transform；engine trait 默认 None）。容差 pos 1e-3m /
+            // yaw 1e-3rad；数值不一致打 `[editor-sync][error]` 并打印两边值。
+            let host_node = game.editor_scene_node_transform(&scene_id);
+            match validate_drag_against_scene_node(&scene_id, (pos, yaw), host_node) {
+                Ok(()) => {
                     eprintln!(
-                        "[editor-sync] GAP: SceneNode 缺 scale 字段；scene_id={scene_id:?} \
-                         scale={scale:?} 仅落实体与文件，EngineGame.scene 运行时渲染不跟随。"
+                        "[editor-sync][readback-ok] scene_id={scene_id:?} \
+                         pos={pos:?} yaw={yaw:.5} 与宿主场景节点一致"
                     );
                 }
+                Err(e) => {
+                    if host_node.is_none() {
+                        // None = 节点缺失（scene_id 未命中，engine 另有 [WARN]）或宿主未实现回读；
+                        // 不是“数值分裂”，记 Warn，不伪造一致。
+                        eprintln!("[editor-sync][warn] {e}");
+                        self.log(stamp, LogLevel::Warn, &e);
+                    } else {
+                        eprintln!("[editor-sync][error] {e}");
+                        self.log(stamp, LogLevel::Error, &e);
+                    }
+                }
             }
-            Err(err) => {
-                self.log(stamp, LogLevel::Error, &format!("gizmo 写盘失败: {err}"));
-                eprintln!("[editor-gizmo] save failed: {err}");
+            // 缩放 GAP：SceneNode 无 scale 字段，文件/实体有 scale，运行时模型不跟随。
+            if scale != [1.0, 1.0, 1.0] {
+                eprintln!(
+                    "[editor-sync] GAP: SceneNode 缺 scale 字段；scene_id={scene_id:?} \
+                     scale={scale:?} 仅落实体与文件，EngineGame.scene 运行时渲染不跟随。"
+                );
             }
         }
+    }
+
+    // ── P0-6：Collider2D 手柄拖拽（复用 gizmo_drag 状态机 / projection / 撤销）──
+
+    /// 2D 视图左键按下时命中 Collider2D 手柄并开始拖拽。
+    ///
+    /// 命中判定：把每个碰撞体的世界手柄用 `projection::current()` 投影到屏幕，
+    /// 取 8px 内最近者（与 transform gizmo 端点容差同量级）。不另写像素反投影。
+    /// 命中则占用本次按下（返回 true），调用方不再走框选/拾取。
+    fn begin_collider_drag(&mut self, mouse: Vec2) -> bool {
+        // 与 transform gizmo 同一套门控：Play 态不拖、仅 2D 视图、无进行中的拖拽。
+        if self.is_playing() || self.mode_3d || self.gizmo_drag.is_some() {
+            return false;
+        }
+        let Some(model) = self.entity_model.as_ref() else {
+            return false;
+        };
+        let Some(id) = self.entity_selection else {
+            return false;
+        };
+        let Some(e) = model.world.get(id) else {
+            return false;
+        };
+        if e.colliders2d.is_empty() {
+            return false;
+        }
+        let Some(snap) = crate::projection::current() else {
+            return false;
+        };
+
+        let pos = [e.transform.pos[0], e.transform.pos[1]];
+        let mut best: Option<(usize, crate::collider_gizmo::ColliderHandleKind, f32)> = None;
+        for (ci, c) in e.colliders2d.iter().enumerate() {
+            let geom = crate::collider_gizmo::ColliderGeom::from_comp(e, c);
+            for h in crate::collider_gizmo::handles_from_geom(&geom) {
+                let s = crate::projection::world_to_screen(&snap, [h.world[0], h.world[1], 0.0]);
+                let sp = [s[0] as f32, s[1] as f32];
+                let d = ((sp[0] - mouse.x).powi(2) + (sp[1] - mouse.y).powi(2)).sqrt();
+                if d <= crate::collider_gizmo::HANDLE_HIT_PX
+                    && best.map_or(true, |(_, _, bd)| d < bd)
+                {
+                    best = Some((ci, h.kind, d));
+                }
+            }
+        }
+        let Some((comp_index, kind, _)) = best else {
+            return false;
+        };
+        let c = &e.colliders2d[comp_index];
+
+        // 按下点反投影到世界（2D 正交 z 不敏感，depth=None）。
+        let w = crate::projection::screen_to_world(&snap, mouse.x, mouse.y, None);
+        let start_mouse_world = [w[0] as f32, w[1] as f32];
+        let start =
+            crate::collider_gizmo::ColliderDragStart::from_comp(pos, c, start_mouse_world);
+        let payload = crate::collider_gizmo::ColliderDragPayload {
+            entity: id,
+            comp_index,
+            kind,
+            start,
+        };
+
+        // 复用 GizmoDragState 的按下/移动/松手分发与 committed 撤销门控；
+        // transform 相关字段在 collider 分支不会被读取，填默认值即可。
+        self.gizmo_drag = Some(GizmoDragState {
+            entity: id,
+            mode: GizmoMode::Translate,
+            axis: GizmoAxis::Center,
+            start_world_pos: [0.0; 3],
+            start_world_yaw: 0.0,
+            start_world_scale: [1.0; 3],
+            start_scale: [1.0; 3],
+            pivot_world: [0.0; 3],
+            parent: None,
+            coord: self.coord_mode,
+            start_mouse: [mouse.x, mouse.y],
+            axis_screen: [0.0, 0.0],
+            world_per_px: 1.0,
+            committed: false,
+            collider: Some(payload),
+        });
+        true
+    }
+
+    /// 拖拽移动：屏幕鼠标 → 世界，跑纯函数求新 size/offset，首次实际变化压撤销点。
+    fn update_collider_drag(
+        &mut self,
+        payload: crate::collider_gizmo::ColliderDragPayload,
+        mouse: Vec2,
+        snap: Option<f32>,
+    ) {
+        let Some(snap_proj) = crate::projection::current() else {
+            return;
+        };
+        let w = crate::projection::screen_to_world(&snap_proj, mouse.x, mouse.y, None);
+        let current_world = [w[0] as f32, w[1] as f32];
+        let result = crate::collider_gizmo::apply_handle_drag(
+            payload.kind,
+            &payload.start,
+            current_world,
+            snap,
+        );
+
+        // 先只读比较，避免可变借用跨过 history 写。
+        let changed = {
+            let Some(model) = self.entity_model.as_ref() else {
+                return;
+            };
+            model
+                .world
+                .get(payload.entity)
+                .and_then(|e| e.colliders2d.get(payload.comp_index))
+                .map(|c| result.differs_from(c))
+                .unwrap_or(false)
+        };
+        if !changed {
+            return;
+        }
+
+        // 首次实际移动：把拖动前模型压入撤销栈（与 transform gizmo 同一门控）。
+        if let Some(drag) = self.gizmo_drag.as_mut() {
+            if !drag.committed {
+                if let Some(model) = self.entity_model.as_ref() {
+                    self.entity_history.checkpoint(model.clone());
+                }
+                drag.committed = true;
+            }
+        }
+
+        // 直接写编辑器权威世界；Inspector 每帧从同一 world 读值，松手即刷新，
+        // 不维护第二份字段草稿。
+        if let Some(model) = self.entity_model.as_mut() {
+            if let Some(e) = model.world.get_mut(payload.entity) {
+                if let Some(c) = e.colliders2d.get_mut(payload.comp_index) {
+                    c.size_x = result.size_x;
+                    c.size_y = result.size_y;
+                    c.offset_x = result.offset_x;
+                    c.offset_y = result.offset_y;
+                }
+            }
+        }
+        self.scene_dirty = true;
+    }
+
+    /// 松手：一次拖拽只占一步撤销（checkpoint 已在首次移动时压入，这里清 redo）。
+    fn end_collider_drag(
+        &mut self,
+        payload: crate::collider_gizmo::ColliderDragPayload,
+        committed: bool,
+        stamp: &str,
+    ) {
+        if !committed {
+            // 按下未移动：不压撤销点，清提示。
+            self.pick_hint = None;
+            return;
+        }
+        self.entity_history.commit();
+        self.scene_dirty = true;
+
+        let (size_x, size_y, offset_x, offset_y) = {
+            let Some(model) = self.entity_model.as_ref() else {
+                return;
+            };
+            model
+                .world
+                .get(payload.entity)
+                .and_then(|e| e.colliders2d.get(payload.comp_index))
+                .map(|c| (c.size_x, c.size_y, c.offset_x, c.offset_y))
+                .unwrap_or_default()
+        };
+        self.pick_hint = Some(format!(
+            "已修改 Collider2D（未保存，Ctrl+S 保存）：size=({size_x:.2},{size_y:.2}) \
+             offset=({offset_x:.2},{offset_y:.2})"
+        ));
+        self.log(
+            stamp,
+            LogLevel::Info,
+            &format!(
+                "[collider-drag] entity={:?} comp={} kind={:?} size=({size_x:.3},{size_y:.3}) \
+                 offset=({offset_x:.3},{offset_y:.3})",
+                payload.entity, payload.comp_index, payload.kind
+            ),
+        );
     }
 
     /// 视口叠加层：三轴 gizmo（线+端点方块/旋转圆环/中心平面手柄）与选中 OBB。
@@ -2673,6 +4875,11 @@ impl Editor {
     ) {
         // 双相机语义：Play 态不显示任何编辑器 gizmo / 选中框 / 剪影（in_edit 为假即不画）。
         if self.is_playing() {
+            return;
+        }
+        // 2D 视图：gizmo 是 3D 位移/旋转/缩放语义，2D 视图不画（只保留选择与拾取）。
+        if !self.mode_3d {
+            self.selection_rects.clear();
             return;
         }
         let Some(model) = self.entity_model.as_ref() else {
@@ -2942,7 +5149,8 @@ impl Editor {
     }
 
     /// 写 B21 验收状态 JSON：帧号、实体数、选中 transform、场景路径与 gizmo 屏幕坐标。
-    fn write_evidence_state(&mut self, vp: Rect) {
+    fn write_evidence_state(&mut self, l: &Layout) {
+        let vp = l.center;
         let Some(path) = self.evidence_path.clone() else {
             return;
         };
@@ -3007,13 +5215,33 @@ impl Editor {
                     })
                     .unwrap_or_else(|| "null".to_string());
                 let mut list = String::from("[");
+                let ev_cam = self.editor_cam.descriptor();
                 for (i, e) in m.world.entities.iter().enumerate() {
                     if i > 0 {
                         list.push(',');
                     }
                     let tags = object_type_tags(e);
+                    // 证据补 bbox：世界 AABB（与聚焦同口径：模型顶点 AABB → 尺寸 → 原点）
+                    // + 该 AABB 在本帧视口里的屏幕矩形，便于验收“聚焦前后对象屏幕 bbox”。
+                    let bbox = self
+                        .focus_bounds(e.id)
+                        .map(|(mn, mx)| {
+                            let screen = project_aabb_screen(vp, ev_cam, mn, mx)
+                                .map(|r| {
+                                    format!(
+                                        r#"[{:.1},{:.1},{:.1},{:.1}]"#,
+                                        r.x, r.y, r.w, r.h
+                                    )
+                                })
+                                .unwrap_or_else(|| "null".to_string());
+                            format!(
+                                r#","bbox":{{"min":[{:.4},{:.4},{:.4}],"max":[{:.4},{:.4},{:.4}],"screen":{}}}"#,
+                                mn[0], mn[1], mn[2], mx[0], mx[1], mx[2], screen
+                            )
+                        })
+                        .unwrap_or_default();
                     list.push_str(&format!(
-                        r#"{{"id":{},"scene_id":"{}","name":"{}","kind":"{}","tags":{:?},"visible":{},"active":{},"pos":[{:.3},{:.3},{:.3}]}}"#,
+                        r#"{{"id":{},"scene_id":"{}","name":"{}","kind":"{}","tags":{:?},"visible":{},"active":{},"pos":[{:.3},{:.3},{:.3}],"yaw":{:.6},"scale":[{:.3},{:.3},{:.3}]{}}}"#,
                         e.id.0,
                         json_escape(&e.scene_id),
                         json_escape(&e.name),
@@ -3024,6 +5252,11 @@ impl Editor {
                         e.transform.pos[0],
                         e.transform.pos[1],
                         e.transform.pos[2],
+                        e.transform.yaw,
+                        e.transform.scale[0],
+                        e.transform.scale[1],
+                        e.transform.scale[2],
+                        bbox
                     ));
                 }
                 list.push(']');
@@ -3040,6 +5273,30 @@ impl Editor {
                     g.axis_y[1], g.axis_z[0], g.axis_z[1]
                 )
             })
+            .unwrap_or_else(|| "null".to_string());
+        // 渲染门控/裁剪/越界证据：与 draw_overlay 顶部真实判定保持一致。
+        // world_overlay_on = Scene 标签且无浮层遮挡；实体 gizmo 还要求非 Play
+        // （draw_gizmo_overlay 在 playing 时直接 return）。
+        let gate_playing = self.is_playing();
+        let gate_scene = self.scene_view_active();
+        let gate_game = self.is_game_tab();
+        let gate_blocked = self.viewport_overlay_blocked();
+        let gate_world_on = gate_scene && !gate_blocked;
+        let gate_gizmo_drawn = !gate_playing && gate_world_on;
+        let (gx_end, gy_end, x_beyond_right, y_beyond_bottom) = match &gizmo {
+            Some(g) => (
+                Some(g.axis_x[0]),
+                Some(g.axis_y[1]),
+                g.axis_x[0] > l.right.x,
+                g.axis_y[1] > l.bottom.y,
+            ),
+            None => (None, None, false, false),
+        };
+        let gx_end_json = gx_end
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "null".to_string());
+        let gy_end_json = gy_end
+            .map(|v| format!("{v:.2}"))
             .unwrap_or_else(|| "null".to_string());
         let camera_json = match &self.last_camera {
             Some(c) => format!(
@@ -3109,8 +5366,97 @@ impl Editor {
             }
             _ => "[]".to_string(),
         };
+        // Project 面板可见文件行（拖放/双击自动化坐标 + 审计）。
+        let project_rows_json = {
+            let mut s = String::from("[");
+            for (i, (rel, r)) in self.project_row_rects.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                s.push_str(&format!(
+                    r#"{{"rel":"{}","x":{:.2},"y":{:.2},"w":{:.2},"h":{:.2}}}"#,
+                    json_escape(rel),
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h
+                ));
+            }
+            s.push(']');
+            s
+        };
+        let mesh_browse_json = match self.mesh_browse_rect {
+            Some((e, r)) => format!(
+                r#"{{"entity":{},"x":{:.2},"y":{:.2},"w":{:.2},"h":{:.2}}}"#,
+                e.0, r.x, r.y, r.w, r.h
+            ),
+            None => "null".to_string(),
+        };
+        let mesh_picker_json = match &self.mesh_picker {
+            Some(st) => {
+                let mut rows = String::from("[");
+                for (i, (rel, r)) in st.rows.iter().enumerate() {
+                    if i > 0 {
+                        rows.push(',');
+                    }
+                    rows.push_str(&format!(
+                        r#"{{"rel":"{}","x":{:.2},"y":{:.2},"w":{:.2},"h":{:.2}}}"#,
+                        json_escape(rel),
+                        r.x,
+                        r.y,
+                        r.w,
+                        r.h
+                    ));
+                }
+                rows.push(']');
+                format!(
+                    r#"{{"entity":{},"panel":{{"x":{:.2},"y":{:.2},"w":{:.2},"h":{:.2}}},"rows":{}}}"#,
+                    st.entity.0, st.panel.x, st.panel.y, st.panel.w, st.panel.h, rows
+                )
+            }
+            None => "null".to_string(),
+        };
+        // 教程面板证据（2026-12-14）：是否打开 / 当前条目 / 正文滚动 / 搜索词。
+        // 用于自动验收断言"切了 3 个条目""滚动了""Esc 关掉了"。
+        let guide_json = match &self.guide_panel {
+            Some(p) => {
+                let gid = crate::guides::GUIDES.get(p.sel).map(|g| g.id).unwrap_or("");
+                let filtered = Self::guide_filtered(&p.query);
+                format!(
+                    r#"{{"open":true,"sel":{},"id":"{}","scroll":{:.2},"query":"{}","lines":{},"filtered":{}}}"#,
+                    p.sel,
+                    gid,
+                    p.scroll,
+                    json_escape(&p.query),
+                    p.lines.len(),
+                    filtered.len()
+                )
+            }
+            None => r#"{"open":false}"#.to_string(),
+        };
+        let panels_json = format!(
+            r#"{{"top":[{:.1},{:.1},{:.1},{:.1}],"left":[{:.1},{:.1},{:.1},{:.1}],"right":[{:.1},{:.1},{:.1},{:.1}],"bottom":[{:.1},{:.1},{:.1},{:.1}],"center":[{:.1},{:.1},{:.1},{:.1}]}}"#,
+            l.top.x, l.top.y, l.top.w, l.top.h,
+            l.left.x, l.left.y, l.left.w, l.left.h,
+            l.right.x, l.right.y, l.right.w, l.right.h,
+            l.bottom.x, l.bottom.y, l.bottom.w, l.bottom.h,
+            l.center.x, l.center.y, l.center.w, l.center.h,
+        );
+        let camera_icon_visible = self.icon_visible
+            && self
+                .entity_model
+                .as_ref()
+                .and_then(|m| self.entity_selection.and_then(|id| m.world.get(id)))
+                .map(|e| !e.cameras.is_empty() && e.visible && e.active)
+                .unwrap_or(false);
+        // I（3D 收口）：Play 机位证据 —— 本帧真实用于出图的相机来源与位姿，
+        // 与编辑器自由相机（`editor_eye`）并列输出，便于断言"用的是游戏相机"。
+        let (pc_src, pc_eye, pc_tgt, pc_fov) = match self.last_play_render_cam {
+            Some((src, c)) => (src, c.eye, c.target, c.fov_y),
+            None => ("none", Vec3::ZERO, Vec3::ZERO, 0.0),
+        };
         let json = format!(
-            r#"{{"schema":"becf-b21-editor-state/1","frame":{},"mode":"{}","play_elapsed":{:.4},"entity_count":{},"scene_path":"{}","viewport":{{"x":{:.2},"y":{:.2},"w":{:.2},"h":{:.2}}},"selected":{},"gizmo":{},"gizmo_reason":"{}","tool":{},"viewport_camera":"{}","editor_pose":{},"camera":{},"hierarchy":{},"add_component_button":{},"add_menu":{},"entities":{}}}"#,
+            r#"{{"schema":"becf-b21-editor-state/1","frame":{},"mode":"{}","play_elapsed":{:.4},"entity_count":{},"scene_path":"{}","viewport":{{"x":{:.2},"y":{:.2},"w":{:.2},"h":{:.2}}},"panels":{},"selected":{},"gizmo":{},"gizmo_reason":"{}","tool":{},"viewport_camera":"{}","editor_pose":{},"editor_dist":{:.4},"dirty":{},"camera":{},"hierarchy":{},"add_component_button":{},"add_menu":{},"project_rows":{},"mesh_browse":{},"mesh_picker":{},"entities":{},"camera_icon_visible":{},"camera_frustum_drawn":{},"camera_frustum_reason":"{}","play":{{"paused":{},"runtime":{},"step_count":{},"script_errors":{},"log_len":{},"input_src":"{}","cam_src":"{}","cam_eye":[{:.3},{:.3},{:.3}],"cam_target":[{:.3},{:.3},{:.3}],"cam_fov":{:.4},"editor_eye":[{:.3},{:.3},{:.3}]}},"render_gate":{{"tab":"{}","playing":{},"scene_view_active":{},"game_view_active":{},"viewport_overlay_blocked":{},"world_overlay_on":{},"gizmo_drawn":{},"world_clip":[{:.1},{:.1},{:.1},{:.1}],"gizmo_x_end":{},"gizmo_y_end":{},"x_end_beyond_right_panel":{},"y_end_beyond_bottom_panel":{},"world_source":"{}","world_ui_visible":{},"no_camera":{},"cursor_released":{}}},"guide":{}}}"#,
             self.frame_count,
             self.mode_label(),
             self.play_elapsed,
@@ -3120,17 +5466,63 @@ impl Editor {
             vp.y,
             vp.w,
             vp.h,
+            panels_json,
             selected_json,
             gizmo_json,
             gizmo_reason,
             self.tool,
             viewport_camera,
             editor_pose_json,
+            (self.editor_cam.pos - self.editor_cam.pivot).len(),
+            self.scene_dirty,
             camera_json,
             hierarchy_json,
             add_button_json,
             add_menu_json,
+            project_rows_json,
+            mesh_browse_json,
+            mesh_picker_json,
             entities_json,
+            camera_icon_visible,
+            self.camera_frustum_drawn,
+            json_escape(&self.camera_frustum_reason),
+            self.play_paused,
+            self.play_rt.is_some(),
+            self.play_step_count,
+            self.script_error_count,
+            self.play_log_len(),
+            self.play_input_src,
+            pc_src,
+            pc_eye.x,
+            pc_eye.y,
+            pc_eye.z,
+            pc_tgt.x,
+            pc_tgt.y,
+            pc_tgt.z,
+            pc_fov,
+            self.editor_cam.pos.x,
+            self.editor_cam.pos.y,
+            self.editor_cam.pos.z,
+            if gate_game { "game" } else { "scene" },
+            gate_playing,
+            gate_scene,
+            gate_game,
+            gate_blocked,
+            gate_world_on,
+            gate_gizmo_drawn,
+            vp.x,
+            vp.y,
+            vp.w,
+            vp.h,
+            gx_end_json,
+            gy_end_json,
+            x_beyond_right,
+            y_beyond_bottom,
+            self.last_world_source,
+            !gate_scene,
+            self.game_view_no_camera,
+            self.play_cursor_released,
+            guide_json,
         );
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -3203,80 +5595,127 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+/// `render.stats_overlay` 覆盖层开关的纯判定（便于单测，避免进程级 env 竞争）。
+///
+/// - `BECF_RENDER_STATS=1` 强制开启（与 `app.rs:946` 的 `RenderRuntimeStatus.stats_overlay`
+///   口径一致：该 env 原本只驱动 `App::report_render_stats` 的 eprintln 日志）；
+/// - 否则读能力面板写入的 `render.stats_overlay.enabled`。
+fn stats_overlay_enabled_for(env_on: bool, config_on: Option<bool>) -> bool {
+    env_on || config_on == Some(true)
+}
+
+/// 编辑器视口左上角统计覆盖层的文本行（纯函数，便于单测）。
+/// `tris/gpu_us` 为 None 时（CPU 后端或本帧无 GPU 统计）省略对应行。
+fn stats_overlay_lines(
+    fps: f32,
+    backend: &str,
+    draw_calls: u64,
+    tris: Option<u64>,
+    gpu_us: Option<u64>,
+) -> Vec<String> {
+    let mut lines = vec![format!("{fps:.0} fps · {backend}")];
+    lines.push(format!("draw calls {draw_calls}"));
+    if let Some(t) = tris {
+        lines.push(format!("triangles {t}"));
+    }
+    if let Some(us) = gpu_us {
+        lines.push(format!("gpu {:.2} ms", us as f32 / 1000.0));
+    }
+    lines
+}
+
+/// 2D 收口（2026-12-14；2026-12-16 扩格式）：这个资产能不能直接做 Sprite 贴图。
+///
+/// 白名单：png/jpg/jpeg/bmp/tga（小写比较，扩展名大小写不敏感）。
+/// 解码失败不在此静默吞掉：`sprite2d` 解码侧照旧计入 `[sprite] missing=` 计数。
+fn sprite_texture_ok(rel: &str) -> bool {
+    std::path::Path::new(&rel.replace('\\', "/"))
+        .extension()
+        .map(|e| {
+            matches!(
+                e.to_string_lossy().to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "bmp" | "tga"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// 2D 收口（2026-12-14）：把新建场景写进 `project.json` 的 `scenes` 列表。
+///
+/// **只 append `scenes` 数组**（去重、保持既有顺序），不动 `main_scene` 与其它键 ——
+/// `main_scene` 是打包/启动入口，新建一个空场景不该悄悄改掉出包口径。
+/// 手写文本级插入而不是全量反序列化：项目清单可能被用户手改过（含未知键），
+/// 反序列化再序列化会把未知字段丢掉。
+fn register_scene_in_manifest(root: &std::path::Path, rel: &str) -> std::io::Result<()> {
+    let path = root.join("project.json");
+    let text = std::fs::read_to_string(&path)?;
+    let rel_norm = rel.replace('\\', "/");
+    let quoted = format!("\"{}\"", json_escape(&rel_norm));
+    if let Some(start) = text.find("\"scenes\"") {
+        let after = &text[start..];
+        let Some(open) = after.find('[') else {
+            return Ok(());
+        };
+        let Some(close_rel) = after[open..].find(']') else {
+            return Ok(());
+        };
+        let arr = &after[open..open + close_rel];
+        if arr.contains(&quoted) {
+            return Ok(());
+        }
+        let insert_at = if arr.trim() == "[" {
+            format!("{}\n    {quoted}", &arr[..1])
+        } else {
+            format!("{},{quoted}", arr.trim_end())
+        };
+        let mut out = String::with_capacity(text.len() + 32);
+        out.push_str(&text[..start + open]);
+        out.push_str(&insert_at);
+        out.push_str(&after[open + close_rel..]);
+        std::fs::write(&path, out)?;
+        return Ok(());
+    }
+    let Some(close) = text.rfind('}') else {
+        return Ok(());
+    };
+    let mut head = text[..close].trim_end().to_string();
+    if !head.ends_with('{') && !head.ends_with(',') {
+        head.push(',');
+    }
+    let out = format!("{head}\n  \"scenes\": [{quoted}]\n}}\n");
+    std::fs::write(&path, out)?;
+    Ok(())
+}
+
 /// 实体实际拥有的组件名（与 `editor_assets::BADGE_ORDER` 同名），供 Outliner 徽标使用。
 ///
-/// 只做“有没有这个组件”的判断，不看组件内部字段；顺序无关（`badges` 会重排）。
+/// 返回值仍是组件名字符串（`Mesh`/`Camera`/`Light`/`Ui`/`Collider`/`Rigidbody`/
+/// `Script`/`Audio`/`Terrain`/`Particle`/`Sprite`/`VolumeCloud`/`Animator`/
+/// `AudioListener`/`Dialogue`/`Trigger`），供 `editor_assets::badges` 排定顺序。
 fn entity_component_badges(e: &crate::entity::Entity) -> Vec<String> {
-    let mut out = Vec::new();
-    if e.mesh.is_some() {
-        out.push("Mesh".to_string());
-    }
-    if !e.cameras.is_empty() {
-        out.push("Camera".to_string());
-    }
-    if !e.lights.is_empty() {
-        out.push("Light".to_string());
-    }
-    if !e.uis.is_empty() {
-        out.push("Ui".to_string());
-    }
-    if !e.colliders.is_empty() {
-        out.push("Collider".to_string());
-    }
-    if !e.rigidbodies.is_empty() || e.physics.is_some() {
-        out.push("Rigidbody".to_string());
-    }
-    if !e.scripts.is_empty() {
-        out.push("Script".to_string());
-    }
-    if !e.audios.is_empty() {
-        out.push("Audio".to_string());
-    }
-    if !e.terrains.is_empty() {
-        out.push("Terrain".to_string());
-    }
-    if !e.particles.is_empty() {
-        out.push("Particle".to_string());
-    }
-    // 旧式 `.scene` 节点用 `kind` 声明类型（`kind Mesh` 但不带 mesh 段），
-    // 这类实体没有组件数据，徽标要跟着 kind 走，否则 Outliner 里只剩名字。
-    let k = e.kind.as_str();
-    if matches!(k, "Mesh" | "Camera" | "Light" | "Ui" | "Collider" | "Script")
-        && !out.iter().any(|s| s == k)
-    {
-        out.push(k.to_string());
-    }
-    out
+    crate::icon_registry::component_icons(e)
+        .into_iter()
+        .map(|k| k.as_str().to_string())
+        .collect()
 }
 
 /// 组件徽标的紧凑字面（`Mesh→M`、`Collider→Col`、`Rigidbody→Rb`…），9px 下最多放 3 个。
 fn badge_letter(name: &str) -> &'static str {
-    match name {
-        "Mesh" => "M",
-        "Camera" => "C",
-        "Light" => "L",
-        "Ui" => "UI",
-        "Collider" => "Col",
-        "Rigidbody" => "Rb",
-        "Script" => "S",
-        "Audio" => "A",
-        "Terrain" => "T",
-        "Particle" => "P",
-        _ => "?",
+    for k in crate::icon_registry::IconKind::ALL {
+        if k.as_str() == name {
+            return k.badge();
+        }
     }
+    "?"
 }
 
 fn badge_color(name: &str) -> u32 {
-    match name {
-        "Mesh" => WARN,
-        "Camera" => INFO,
-        "Light" => WARN,
-        "Ui" => OK,
-        "Collider" => TEXT_DIM,
-        "Rigidbody" => INFO,
-        "Script" => ACCENT,
-        _ => TEXT_FAINT,
+    for k in crate::icon_registry::IconKind::ALL {
+        if k.as_str() == name {
+            return k.color();
+        }
     }
+    TEXT_FAINT
 }
 
 /// D22：Edit 态的 `Rigidbody` collider 线框 + 质量读数。
@@ -3516,17 +5955,37 @@ fn disabled_menu_reason(action: &str) -> Option<&'static str> {
         "exit" => "请使用窗口右上角关闭按钮退出，避免误触",
         "undo" => "撤销尚未接入",
         "redo" => "重做尚未接入",
-        "new_scene" => "新建场景尚未接入",
+        "new_scene" => "新建场景需要先打开项目（项目中心选「2D 游戏」/「3D 游戏」模板）",
         "save_scene" | "open_scene" => {
             "实体编辑器未启用：启动前设置 BECF_EDITOR_ENTITY_MODEL=1"
         }
-        "stop" => "停止运行请在运行中按 Esc 或 P",
+        "stop" => "当前不在运行中（F5 进入运行后此项才可用）",
         _ => return None,
     })
 }
 
 impl Editor {
     pub fn log(&mut self, stamp: &str, level: LogLevel, text: &str) {
+        // 验收取证（2026-12-14）：`BECF_EDITOR_CONSOLE_LOG=<path>` 把控制台每一行
+        // 追加落盘。脚本 `log()`（如 BIRD_SCORE）只进内存控制台，没有这条钩子就
+        // 只能靠肉眼读像素，无法断言"分数在涨"。
+        if let Ok(path) = std::env::var("BECF_EDITOR_CONSOLE_LOG") {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                let tag = match level {
+                    LogLevel::Debug => "debug",
+                    LogLevel::Info => "info",
+                    LogLevel::Ok => "ok",
+                    LogLevel::Warn => "warn",
+                    LogLevel::Error => "error",
+                };
+                let _ = writeln!(f, "[{stamp}] {tag} {text}");
+            }
+        }
         self.logs.push(LogLine {
             stamp: stamp.to_string(),
             level,
@@ -3565,6 +6024,14 @@ impl Editor {
     /// 执行一条实体命令；失败时命令层保证世界不变，错误同时进控制台和 pick_hint。
     fn entity_execute(&mut self, stamp: &str, cmd: EntityCommand) {
         let desc = cmd.description();
+        // Play 期一律拒绝编辑命令（Unity：Play 中编辑被限制在运行期对象上，
+        // 且不写回场景）。这里直接拒绝，避免 Play 里改实体与 Stop 快照还原打架。
+        if self.mode.is_playing() {
+            let msg = format!("Play 进行中，已忽略编辑操作：{desc}（停止后可编辑）");
+            eprintln!("[entity-ui] {msg}");
+            self.log(stamp, LogLevel::Info, &msg);
+            return;
+        }
         let deleted = match &cmd {
             EntityCommand::DeleteEntity { entity } => Some(*entity),
             _ => None,
@@ -3661,6 +6128,36 @@ impl Editor {
         self.select_entity_id(id);
     }
 
+    /// 新建空对象（Unity `GameObject > Create Empty`）：只有 Transform，不挂任何组件。
+    ///
+    /// 与“新建立方体”分开：空对象没有 renderer，选中后视口没有黄剪影、聚焦退回
+    /// Transform 原点（`focus_bounds` 的 `origin` 分支）。
+    fn create_empty(&mut self) {
+        let create = EntityCommand::CreateEntity {
+            name: "空对象".to_string(),
+            parent: None,
+        };
+        let desc = create.description();
+        let res = self
+            .entity_model
+            .as_mut()
+            .map(|model| self.entity_history.execute(model, create));
+        match res {
+            Some(Ok(())) => {
+                eprintln!("[entity-ui] command ok: {desc}");
+                if let Some(id) = self.entity_model.as_ref().and_then(|m| m.last_created) {
+                    self.select_entity_id(id);
+                }
+            }
+            Some(Err(e)) => {
+                let message = format!("[entity-ui] command failed: {desc}: {e}");
+                eprintln!("{message}");
+                self.pick_hint = Some(e);
+            }
+            None => {}
+        }
+    }
+
     /// 绑定确定性示例脚本。注意：当前无任意路径键盘输入通道。
     fn bind_example_script(&mut self, stamp: &str) {
         let Some(id) = self.entity_selection else {
@@ -3705,7 +6202,9 @@ impl Editor {
             Ok(p) => {
                 let msg = format!("[entity-ui] 场景已保存: {}", p.display());
                 eprintln!("{msg}");
+                eprintln!("[editor-save] saved path={} dirty_cleared=true", p.display());
                 self.log(stamp, LogLevel::Ok, &msg);
+                self.scene_dirty = false;
             }
             Err(e) => {
                 let msg = format!("[entity-ui] 场景保存失败: {e}");
@@ -3718,6 +6217,13 @@ impl Editor {
 
     /// D21 撤销一步实体命令（编辑菜单“撤销”）。
     ///
+    /// Play 期按下编辑类快捷键（撤销/重做等）时的统一提示：每次按键一条，不刷屏。
+    fn log_once_play_edit_blocked(&mut self, stamp: &str, what: &str) {
+        let msg = format!("Play 进行中，{what}已禁用（Unity 语义：Play 期编辑栈不可用；先 Stop）");
+        eprintln!("[editor-play] {msg}");
+        self.log(stamp, LogLevel::Info, &msg);
+    }
+
     /// 键盘 Ctrl+Z 需要 `Input` 暴露修饰键状态，`input.rs` 目前没有，故先给菜单
     /// 入口；撤销/重做只回放 `EntityCommand`，不碰相机/面板等 UI 状态。
     pub(crate) fn undo_entity(&mut self, stamp: &str) {
@@ -3829,6 +6335,11 @@ impl Editor {
         stamp: &str,
         blocked: bool,
     ) {
+        // H：层级树先吃滚轮（用上一帧的 content_h 算上限），再按偏移生成行。
+        if !blocked && self.entity_model.is_some() {
+            let content_h = self.last_hierarchy.as_ref().map_or(0.0, |l| l.content_h);
+            list_wheel(ui, body, content_h, &mut self.hierarchy_scroll);
+        }
         let Some(model) = self.entity_model.as_ref() else {
             return;
         };
@@ -3837,6 +6348,7 @@ impl Editor {
             body,
             &self.entity_selection_set,
             &self.entity_expanded,
+            self.hierarchy_scroll,
             |s| ui.text_w(s, 13.0),
         );
         self.last_hierarchy = Some(layout.clone());
@@ -3844,6 +6356,8 @@ impl Editor {
         let mut hit_rects = Vec::new();
         // 每行的 可见/锁定 开关矩形（供本帧点击处理；行内容来自 EntityWorld）。
         let mut toggle_targets: Vec<(EntityId, Rect, Rect)> = Vec::new();
+        // H：滚动后行会越出面板，绘制统一裁到内容区（否则会糊到检查器/视口上）。
+        ui.fb.set_clip(body);
         for row in &layout.rows {
             let hover = !blocked && row.row.contains(ui.input.mouse);
             if row.selected {
@@ -3880,14 +6394,9 @@ impl Editor {
                 }
             }
 
-            let icon = match row.icon {
-                HierIcon::Root => TEXT_FAINT,
-                HierIcon::Group => TEXT_MUTED,
-                HierIcon::Mesh => WARN,
-                HierIcon::Camera => INFO,
-                HierIcon::Script => ACCENT,
-                HierIcon::Other => TEXT_MUTED,
-            };
+            // P0-ICON：行图标按组件注册表着色（灯光=黄、相机=蓝、网格=橙、UI=青…），
+            // 不再让 Light 与纯 Group 共用灰点。
+            let icon = crate::icon_registry::color_of(row.icon);
             let dot_x = row.row.x + 26.0 + row.depth.max(0) as f32 * 14.0;
             ui.fb.circle(Vec2::new(dot_x, row.row.center().y), 3.0, icon);
             let text_color = if row.selected {
@@ -3897,14 +6406,39 @@ impl Editor {
             } else {
                 TEXT_MUTED
             };
-            ui.text_ellipsis(
-                row.text_x,
-                row.row.y + (row.row.h - 13.0) * 0.5 - 1.0,
-                row.row.right() - row.text_x - 84.0,
-                &row.name,
-                13.0,
-                text_color,
-            );
+            // 右键 Rename 后的就地编辑草稿（复用 `RenameDraft`：Enter 提交 RenameEntity）。
+            let renaming = self
+                .inspector_rename
+                .as_ref()
+                .filter(|d| d.entity == row.entity)
+                .map(|d| d.draft.clone());
+            if let Some(draft) = renaming {
+                let er = Rect::new(
+                    row.text_x - 2.0,
+                    row.row.y + 1.0,
+                    (row.row.right() - 84.0 - row.text_x).max(60.0),
+                    row.row.h - 2.0,
+                );
+                ui.fb.rounded_rect(er, RADIUS_SM, BG_INPUT);
+                ui.fb.round_outline(er, RADIUS_SM, 1.0, ACCENT);
+                ui.text_ellipsis(
+                    er.x + 4.0,
+                    row.row.y + (row.row.h - 13.0) * 0.5 - 1.0,
+                    er.w - 8.0,
+                    &format!("{draft}|"),
+                    13.0,
+                    TEXT,
+                );
+            } else {
+                ui.text_ellipsis(
+                    row.text_x,
+                    row.row.y + (row.row.h - 13.0) * 0.5 - 1.0,
+                    row.row.right() - row.text_x - 84.0,
+                    &row.name,
+                    13.0,
+                    text_color,
+                );
+            }
 
             // ---- 类型徽标：Mesh/Camera/Light/Ui/Collider/Rigidbody/Script…（右对齐最多 3 个 + “+”）----
             if let Some(e) = model.world.get(row.entity) {
@@ -3953,6 +6487,45 @@ impl Editor {
             hit_rects.push((format!("hier_{}", row.entity.0), row.row));
         }
 
+        // ---- K（3D 收口）：拖拽改父的落点高亮 ----
+        // 拖动中把鼠标下的行画成高亮目标行，并给出落点提示（合法=绿、成环=红）。
+        if let Some(drag) = self.hier_drag.as_mut() {
+            if drag.active {
+                let m = ui.input.mouse;
+                let hover_row = layout.rows.iter().find(|r| r.row.contains(m));
+                let target = hover_row.map(|r| r.entity);
+                drag.target = target;
+                drag.hint = match target {
+                    Some(t) => {
+                        let name = model
+                            .world
+                            .get(t)
+                            .map(|e| e.name.clone())
+                            .unwrap_or_else(|| format!("#{}", t.0));
+                        if t == drag.entity {
+                            format!("禁止：不能挂到自己（{name}）")
+                        } else if model.would_cycle(drag.entity, Some(t)) {
+                            format!("禁止：{name} 是自己的后代")
+                        } else {
+                            format!("松开挂到 {name} 下")
+                        }
+                    }
+                    None if body.contains(m) => "松开移到根级".to_string(),
+                    None => "松开取消".to_string(),
+                };
+                drag.valid = match target {
+                    Some(t) => t != drag.entity && !model.would_cycle(drag.entity, Some(t)),
+                    None => body.contains(m),
+                };
+                if let Some(r) = hover_row {
+                    let col = if drag.valid { ACCENT } else { ERR };
+                    ui.fb.round_outline(r.row, RADIUS_SM, 1.5, col);
+                    ui.fb.rect_a(r.row, col, 26);
+                }
+            }
+        }
+        ui.fb.reset_clip();
+
         // 先算出本帧要执行的开关命令（此时只读 `model`，不碰 `&mut self`）。
         let mut pending_flags: Option<EntityCommand> = None;
         let mut toggle_consumed = false;
@@ -3986,16 +6559,41 @@ impl Editor {
             self.entity_execute(stamp, cmd);
         }
 
+        // 右键（Unity 语义）：实体行 → 实体菜单（Create Empty Child/Rename/Duplicate/Delete）；
+        // 空白 → Create 子菜单。菜单打开期间不再重复打开。
+        // 必须限定在 Hierarchy 面板矩形内：`hit_hierarchy` 对面板外的点也返回 Blank，
+        // 不判区域时会把 Project 面板/视口里的右键也当成 Hierarchy 空白键，
+        // 抢在 Project 面板之前开菜单（表现为「Project 右键没反应、反而新建了实体」）。
+        let hierarchy_hit = crate::entity_ui::hit_hierarchy(&layout, ui.input.mouse);
+        let in_hierarchy = layout.panel.contains(ui.input.mouse);
+        if !blocked && in_hierarchy && ui.input.mouse_pressed[1] && self.ctx_menu.is_none() {
+            match hierarchy_hit {
+                crate::entity_ui::HierHit::Select(id) => {
+                    if !self.entity_selection_set.contains(&id) {
+                        self.select_entity_id(id);
+                    }
+                    self.open_hierarchy_ctx(ui.input.mouse, Some(id));
+                }
+                _ => self.open_hierarchy_ctx(ui.input.mouse, None),
+            }
+        }
+
         if !blocked && ui.input.mouse_pressed[0] && !toggle_consumed {
             match hit_hierarchy(&layout, ui.input.mouse) {
                 crate::entity_ui::HierHit::Select(id) => {
-                    // Unity 语义：Shift 加选、Ctrl 切换（加/减）、无修饰替换选择。
+                    // Unity 语义：Ctrl 切换（加/减）、Shift 区间连选、无修饰替换选择。
                     if ui.input.is_down(Key::Ctrl) {
                         self.toggle_selection(id);
                     } else if ui.input.is_down(Key::Shift) {
-                        self.add_to_selection(id);
+                        self.select_hierarchy_range(id, &layout.rows);
                     } else {
                         self.select_entity_id(id);
+                    }
+                    // 行上双击 = 选中 + 聚焦（与视口双击同一条 `frame_entity`）。
+                    if !ui.input.is_down(Key::Ctrl) && !ui.input.is_down(Key::Shift) {
+                        if self.is_double_click(0, id) {
+                            self.frame_entity(id);
+                        }
                     }
                 }
                 crate::entity_ui::HierHit::ToggleExpand(id) => {
@@ -4007,17 +6605,86 @@ impl Editor {
             }
         }
 
-        let new_r = Rect::new(body.x + 8.0, body.bottom() - 32.0, body.w - 16.0, 24.0);
-        if ui.button_named(
-            new_r,
-            "新建立方体",
-            Btn::Ghost,
-            "editor.entity.new_cube",
-            !blocked,
-        ) {
-            self.create_cube(stamp);
+        // ---- K（3D 收口）：拖拽改父生命周期 ----
+        // 行体按下 → 越过阈值才算拖拽（单击/双击不受影响）→ 松开执行 Reparent。
+        // 目标为自己/后代时 `valid=false`，松开只提示不落命令（绝不半改）。
+        if !blocked {
+            let m = ui.input.mouse;
+            if ui.input.mouse_pressed[0] && self.hier_drag.is_none() && !toggle_consumed {
+                if let crate::entity_ui::HierHit::Select(id) = hit_hierarchy(&layout, m) {
+                    self.hier_drag = Some(HierDrag {
+                        entity: id,
+                        start: m,
+                        active: false,
+                        target: None,
+                        valid: false,
+                        hint: String::new(),
+                    });
+                }
+            }
+            if ui.input.mouse_down[0] {
+                if let Some(d) = self.hier_drag.as_mut() {
+                    if !d.active && (m - d.start).length_sq() > 25.0 {
+                        d.active = true;
+                        eprintln!("[hier-drag] begin entity={}", d.entity.0);
+                    }
+                }
+            } else if let Some(d) = self.hier_drag.take() {
+                if d.active {
+                    let parent_name = d.target.and_then(|t| {
+                        self.entity_model
+                            .as_ref()
+                            .and_then(|mdl| mdl.world.get(t).map(|e| e.name.clone()))
+                    });
+                    eprintln!(
+                        "[hier-drag] drop entity={} parent={:?} valid={} hint={}",
+                        d.entity.0,
+                        d.target.map(|t| t.0),
+                        d.valid,
+                        d.hint
+                    );
+                    if d.valid {
+                        let cmd = EntityCommand::Reparent {
+                            entity: d.entity,
+                            new_parent: d.target,
+                        };
+                        let desc = cmd.description();
+                        match self
+                            .entity_model
+                            .as_mut()
+                            .map(|mdl| self.entity_history.execute(mdl, cmd))
+                        {
+                            Some(Ok(())) => {
+                                self.scene_dirty = true;
+                                let to = parent_name
+                                    .clone()
+                                    .unwrap_or_else(|| "根级".to_string());
+                                self.log(
+                                    stamp,
+                                    LogLevel::Ok,
+                                    &format!("改父：{} → {to}（世界变换保持不变）", desc),
+                                );
+                            }
+                            Some(Err(e)) => self.log(
+                                stamp,
+                                LogLevel::Error,
+                                &format!("改父失败：{e}"),
+                            ),
+                            None => {}
+                        }
+                    } else if !d.hint.is_empty() {
+                        self.log(stamp, LogLevel::Warn, &format!("改父被拒绝：{}", d.hint));
+                    }
+                }
+            }
         }
-        hit_rects.push(("new_cube".to_string(), new_r));
+
+        // 底部不再放「新建空对象 / 新建立方体」两枚按钮（Unity 语义：右键 Create 菜单）。
+        // 保留整块命中区签名输出，自动化改走 hierarchy 右键 + Create 子菜单。
+        hit_rects.push((
+            "hierarchy_body".to_string(),
+            Rect::new(body.x, body.y, body.w, body.h),
+        ));
         self.emit_entity_hits(
             "hierarchy",
             &format!("selected={:?}", self.entity_selection),
@@ -4115,9 +6782,21 @@ impl Editor {
                 }
 
         // schema 驱动的组件卡片 + 字段行布局。
+        // 检查器内容可滚动（Unity Inspector 口径）：粒子模块化后一张卡片就有 9 个模块，
+        // 不滚动就看不到 Emission/Shape/…；滚轮走共用 `list_wheel`（H：面板体检统一口径）。
+        let content_top = y;
+        let content_bottom = (ib.bottom() - 34.0).max(content_top + 40.0);
+        let content_r = Rect::new(ib.x, content_top, ib.w, content_bottom - content_top);
         let layout = {
             let model = self.entity_model.as_ref().expect("entity model");
-            layout_inspector(model, id, x, y, width, |s| ui.text_w(s, 12.0))
+            layout_inspector(
+                model,
+                id,
+                x,
+                content_top - self.inspector_scroll,
+                width,
+                |s| ui.text_w(s, 12.0),
+            )
         };
         let layout = match layout {
             Some(l) => l,
@@ -4127,6 +6806,18 @@ impl Editor {
                 return;
             }
         };
+        // 内容高度 → 滚动上限（内容未溢出时归零，避免留白）。
+        let content_h = (layout.next_y - (content_top - self.inspector_scroll)).max(0.0);
+        let max_scroll = (content_h - content_r.h).max(0.0);
+        if self.inspector_scroll > max_scroll {
+            self.inspector_scroll = max_scroll;
+        }
+        // H：检查器滚轮也走共用 `list_wheel`（吃增量 + 夹紧 + 已到边界也消费，
+        // 避免滚轮穿透给视口相机缩放）。放在布局之后：用本帧真实 content_h 做上限，
+        // 比旧实现"先滚、布局后再夹"更准（旧版滚到一半会先画到面板外再被拉回）。
+        if !blocked {
+            list_wheel(ui, content_r, content_h, &mut self.inspector_scroll);
+        }
         y = layout.next_y + 6.0;
 
         // 鼠标按下：草稿失焦先提交，再命中卡片/字段控件。
@@ -4143,8 +6834,23 @@ impl Editor {
             if self.inspector_field.is_some() && !field_focus {
                 self.commit_inspector_field(stamp);
             }
-            if let Some(hit) = hit_inspector(&layout, ui.input.mouse) {
-                self.apply_inspector_hit(stamp, &layout, hit);
+            // Mesh 模型选择弹窗 / “…”按钮优先于通用字段命中，避免点按钮时进入文本编辑。
+            let mut mesh_ui_consumed = false;
+            if self.mesh_picker.is_some() {
+                mesh_ui_consumed = self.mesh_picker_click(stamp, ui.input.mouse);
+            }
+            if !mesh_ui_consumed {
+                if let Some((e, br)) = self.mesh_browse_rect {
+                    if e == id && br.contains(ui.input.mouse) {
+                        self.toggle_mesh_picker(e, br, ib.right(), ib.bottom());
+                        mesh_ui_consumed = true;
+                    }
+                }
+            }
+            if !mesh_ui_consumed && content_r.contains(ui.input.mouse) {
+                if let Some(hit) = hit_inspector(&layout, ui.input.mouse) {
+                    self.apply_inspector_hit(stamp, &layout, hit);
+                }
             }
         }
 
@@ -4182,14 +6888,47 @@ impl Editor {
             }
         }
 
-        // 绘制卡片标题行与字段行。
+        // 绘制卡片标题行与字段行（裁剪在检查器内容区内，滚动时行不会画到面板外）。
         let mut action_rects: Vec<(String, Rect)> = Vec::new();
+        self.mesh_browse_rect = None;
+        ui.fb.set_clip(content_r);
         for card in &layout.cards {
             self.draw_inspector_card(ui, card, blocked, &mut action_rects);
+            for m in &card.modules {
+                ui.text(
+                    m.rect.x,
+                    m.rect.y + (m.rect.h - 11.0) * 0.5 - 1.0,
+                    &m.label,
+                    11.0,
+                    ACCENT,
+                );
+            }
             for row in &card.fields {
                 self.draw_inspector_field(ui, row, &self.inspector_field);
+                // Mesh 段名（模型路径）右侧叠加“…”选择按钮：从项目资产里选真实文件。
+                if row.comp == CompRef::Mesh && row.field == "segment" {
+                    if let Some(box0) = row.boxes.first() {
+                        let btn = Rect::new(
+                            box0.right() - 22.0,
+                            box0.y + 1.0,
+                            20.0,
+                            box0.h - 2.0,
+                        );
+                        self.mesh_browse_rect = Some((id, btn));
+                        ui.fb.rounded_rect(btn, 3.0, BG_INPUT);
+                        ui.fb.round_outline(btn, 3.0, 1.0, BORDER);
+                        ui.text_center(
+                            btn.center().x,
+                            btn.y + 5.0,
+                            "…",
+                            12.0,
+                            TEXT_DIM,
+                        );
+                    }
+                }
             }
         }
+        ui.fb.reset_clip();
         self.draw_choice_popup(ui, &popup);
 
         // B21：Physics 组件字段直接在检查器编辑。滑条拖动期间只改内存并在首次
@@ -4330,8 +7069,35 @@ impl Editor {
         action_rects.push(("add_component".to_string(), add_r));
 
         let menu = {
+            // G（2026-12-14）：先吃滚轮（面板内、按增量、向下为正），再布局。
+            // 布局要用上一帧的 content_h 算上限，所以顺序必须是「先调 scroll，再 layout」。
+            if self.entity_add_open {
+                if let Some(prev) = self.entity_add_menu.as_ref() {
+                    if prev.open
+                        && prev.panel.contains(ui.input.mouse)
+                        && ui.input.wheel.abs() > 0.0
+                    {
+                        let max_scroll = (prev.content_h - prev.panel.h).max(0.0);
+                        let next =
+                            (self.add_menu_scroll - ui.input.wheel * ADD_MENU_WHEEL_PX)
+                                .clamp(0.0, max_scroll);
+                        if (next - self.add_menu_scroll).abs() > 0.01 {
+                            self.add_menu_scroll = next;
+                        }
+                    }
+                }
+            }
+            let screen_bottom = ui.fb.height as f32;
             let model = self.entity_model.as_ref().expect("entity model");
-            layout_add_menu(model, add_r, self.entity_add_open, Some(id), &self.add_menu_query)
+            layout_add_menu(
+                model,
+                add_r,
+                self.entity_add_open,
+                Some(id),
+                &self.add_menu_query,
+                self.add_menu_scroll,
+                screen_bottom,
+            )
         };
         self.entity_add_menu = Some(menu);
 
@@ -4622,6 +7388,24 @@ impl Editor {
         let title_x = card.row.x + if card.enabled.is_some() { 30.0 } else { 8.0 };
         ui.text(title_x, text_y, &card.title, 12.0, TEXT_DIM);
 
+        // 只有数据、运行时未实现的组件：标题行右侧明确标注，不冒充已支持。
+        if card.data_only {
+            let badge = "数据组件（未运行）";
+            let bw = ui.text_w(badge, 10.0);
+            let right = if card.remove.w > 0.0 {
+                card.remove.x - 8.0
+            } else {
+                card.row.right() - 8.0
+            };
+            ui.text(
+                (right - bw).max(card.row.x + 8.0),
+                card.row.y + (card.row.h - 10.0) * 0.5 - 1.0,
+                badge,
+                10.0,
+                WARN,
+            );
+        }
+
         if let (Some(r), Some(on)) = (card.enabled_rect, card.enabled) {
             let hover = !blocked && r.contains(ui.input.mouse);
             ui.fb.rounded_rect(
@@ -4632,6 +7416,7 @@ impl Editor {
             if on {
                 ui.fb.circle(Vec2::new(r.center().x, r.center().y), 4.0, BG_DEEP);
             }
+            rects.push((format!("enable_{:?}", card.comp), r));
         }
 
         if let Some(mt) = card.main_toggle {
@@ -4828,6 +7613,7 @@ impl Editor {
         ui.fb.round_outline(menu.panel, RADIUS, 1.0, BORDER);
 
         // 顶部搜索框：草稿未占用输入时，Input.text 写入搜索词（Backspace 退格）。
+        let query_before = self.add_menu_query.clone();
         ui.fb.rounded_rect(menu.search, RADIUS_SM, BG_INPUT);
         ui.fb.round_outline(menu.search, RADIUS_SM, 1.0, BORDER);
         if self.add_menu_query.is_empty() {
@@ -4858,9 +7644,18 @@ impl Editor {
                 }
             }
         }
+        // G：搜索词变化 → 滚动归零。否则过滤后只剩两项却停在旧偏移上，
+        // 面板里看着像"空列表"（用户会以为组件丢了）。
+        if self.add_menu_query != query_before {
+            self.add_menu_scroll = 0.0;
+        }
 
         // 分组标题（非交互，仅展示分类）。
+        ui.fb.set_clip(menu.panel);
         for h in &menu.headers {
+            if h.rect.bottom() < menu.panel.y || h.rect.y > menu.panel.bottom() {
+                continue;
+            }
             ui.text(
                 h.rect.x + 8.0,
                 h.rect.y + (h.rect.h - 11.0) * 0.5 - 1.0,
@@ -4871,8 +7666,17 @@ impl Editor {
         }
 
         let mut rects = Vec::new();
+        // G（2026-12-14）：滚动后行会超出面板 —— 必须裁到面板内，
+        // 否则会画到面板外面糊在检查器/视口上（旧实现完全没有裁剪）。
+        ui.fb.set_clip(menu.panel);
         for item in &menu.items {
-            let hover = !blocked && item.rect.contains(ui.input.mouse);
+            // 完全在面板外的行直接跳过（滚动到看不见的部分）。
+            if item.rect.bottom() < menu.panel.y || item.rect.y > menu.panel.bottom() {
+                continue;
+            }
+            let hover = !blocked
+                && item.rect.contains(ui.input.mouse)
+                && menu.panel.contains(ui.input.mouse);
             ui.fb.rounded_rect(
                 item.rect,
                 RADIUS_SM,
@@ -4904,6 +7708,7 @@ impl Editor {
             }
             rects.push((item.label.clone(), item.rect));
         }
+        ui.fb.reset_clip();
 
         if !blocked && ui.input.mouse_pressed[0] {
             if let Some(kind) = hit_add_menu(&menu, ui.input.mouse) {
@@ -4937,6 +7742,543 @@ impl Editor {
         );
     }
 
+    // ── 相机 3D 视锥（Unity Scene 视图口径） ─────────────────────────────────
+
+    /// 选中相机时画 3D 视锥线框：近/远平面矩形 + 四角连线（12 条边）。
+    ///
+    /// 相机组件参数（fov/near/far）取实体上的 `CameraComp`；位姿取
+    /// [`EntityWorld::world_transform`]（**含父链**位置/yaw），因此相机挂在父节点上
+    /// 也能画对。投影用当前 Editor 视口相机（与 gizmo 同一套 `project_point`）。
+    /// 每帧把结果写进 `camera_frustum_drawn / camera_frustum_reason`，
+    /// 由证据 JSON 输出，便于诊断「图标层关 / 实体 invisible / 无相机组件」。
+    fn draw_camera_frustum(&mut self, ui: &mut Ui, vp: Rect) {
+        self.camera_frustum_drawn = false;
+        self.camera_frustum_reason = "no-selection".to_string();
+        let Some(view) = self.last_camera.clone() else {
+            self.camera_frustum_reason = "no-view-camera".to_string();
+            return;
+        };
+        let corners = {
+            let Some(model) = self.entity_model.as_ref() else {
+                self.camera_frustum_reason = "no-entity-model".to_string();
+                return;
+            };
+            let Some(id) = self.entity_selection else {
+                return;
+            };
+            let Some(e) = model.world.get(id) else {
+                self.camera_frustum_reason = "entity-missing".to_string();
+                return;
+            };
+            if !e.visible || !e.active {
+                self.camera_frustum_reason = "entity-invisible".to_string();
+                return;
+            }
+            let Some(cam) = e.cameras.iter().find(|c| c.enabled).or_else(|| e.cameras.first())
+            else {
+                self.camera_frustum_reason = "no-camera-component".to_string();
+                return;
+            };
+            let Some((pos, yaw, _scale)) = model.world.world_transform(id) else {
+                self.camera_frustum_reason = "no-world-transform".to_string();
+                return;
+            };
+            let aspect = if vp.h > 1.0 { vp.w / vp.h } else { 16.0 / 9.0 };
+            (
+                camera_frustum_corners(cam.fov_y, cam.near, cam.far, aspect, pos, yaw),
+                cam.far,
+            )
+        };
+        let (corners, far) = corners;
+        let eye = [view.eye.x, view.eye.y, view.eye.z];
+        let target = [view.target.x, view.target.y, view.target.z];
+        let up = [0.0f32, 1.0, 0.0];
+        let vp4 = [vp.x, vp.y, vp.w, vp.h];
+        let mut projected: [Option<[f32; 2]>; 8] = [None; 8];
+        for (i, p) in corners.iter().enumerate() {
+            projected[i] = gizmo_project_point(eye, target, up, view.fov_y, vp4, *p);
+        }
+        // 近平面 4 边 / 远平面 4 边 / 四角连线 4 条。
+        let edges = [
+            (0usize, 1usize),
+            (1, 2),
+            (2, 3),
+            (3, 0),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 4),
+            (0, 4),
+            (1, 5),
+            (2, 6),
+            (3, 7),
+        ];
+        let mut drawn = 0usize;
+        for (i, (a, b)) in edges.iter().enumerate() {
+            if let (Some(pa), Some(pb)) = (projected[*a], projected[*b]) {
+                let col = if i < 4 { ACCENT } else { INFO };
+                ui.fb.line(
+                    Vec2::new(pa[0], pa[1]),
+                    Vec2::new(pb[0], pb[1]),
+                    col,
+                );
+                drawn += 1;
+            }
+        }
+        for p in projected.iter().flatten() {
+            ui.fb.circle(Vec2::new(p[0], p[1]), 1.6, ACCENT);
+        }
+        if drawn == 0 {
+            self.camera_frustum_reason = "projection-failed".to_string();
+        } else {
+            self.camera_frustum_drawn = true;
+            self.camera_frustum_reason = format!("ok edges={drawn} far={far:.1}");
+        }
+    }
+
+    // ── 右键上下文菜单（Unity 语义：Hierarchy / Project 共用） ────────────────
+
+    /// 打开 Hierarchy 右键菜单：空白处 = `Create` 子菜单；实体行 = 实体操作。
+    ///
+    /// 口径与 Unity 一致：右键实体行会先选中它（不在选中集合里时替换选择），
+    /// 所有可执行项都落到 [`EntityCommand`]（可撤销），菜单里不放假按钮。
+    fn open_hierarchy_ctx(&mut self, at: Vec2, target: Option<EntityId>) {
+        let (scope, items) = match target {
+            None => (
+                CtxScope::HierarchyBlank,
+                vec![
+                    CtxItem::new("新建空对象", "create_empty"),
+                    CtxItem::sub("3D 对象", "", vec![CtxItem::new("立方体", "create_cube")]),
+                    CtxItem::new("相机", "create_camera"),
+                    CtxItem::sub(
+                        "灯光",
+                        "",
+                        vec![CtxItem::new("平行光", "create_light")],
+                    ),
+                    CtxItem::new("地形", "create_terrain"),
+                    CtxItem::new("体积云", "create_cloud"),
+                    CtxItem::sub("UI", "", vec![CtxItem::new("画布", "create_canvas")]),
+                ],
+            ),
+            Some(id) => (
+                CtxScope::HierarchyEntity(id),
+                vec![
+                    CtxItem::new("新建子对象", "create_empty_child"),
+                    CtxItem::new("另存为预制体…", "save_prefab"),
+                    CtxItem::sep(),
+                    CtxItem::new("重命名", "rename"),
+                    CtxItem::new("复制", "duplicate"),
+                    CtxItem::sep(),
+                    CtxItem::new("删除", "delete"),
+                ],
+            ),
+        };
+        self.ctx_menu = Some(CtxMenu {
+            scope,
+            anchor: at,
+            items,
+            panel: Rect::new(at.x, at.y, 0.0, 0.0),
+            open_sub: None,
+            sub_panel: Rect::new(at.x, at.y, 0.0, 0.0),
+            opened_frame: self.frame_count,
+        });
+    }
+
+    /// 执行一条右键菜单动作。`scope` 决定“对谁做”。
+    fn ctx_exec(&mut self, stamp: &str, action: &'static str, scope: CtxScope) {
+        match action {
+            "create_empty" => self.create_object(stamp, "GameObject", None, &[]),
+            "create_cube" => {
+                self.create_object(stamp, "Cube", None, &[crate::component::ComponentKind::Mesh])
+            }
+            "create_camera" => self.create_object(
+                stamp,
+                "Camera",
+                None,
+                &[crate::component::ComponentKind::Camera],
+            ),
+            "create_light" => self.create_object(
+                stamp,
+                "Directional Light",
+                None,
+                &[crate::component::ComponentKind::Light],
+            ),
+            "create_terrain" => self.create_object(
+                stamp,
+                "Terrain",
+                None,
+                &[crate::component::ComponentKind::Terrain],
+            ),
+            "create_cloud" => self.create_object(
+                stamp,
+                "Volume Cloud",
+                None,
+                &[crate::component::ComponentKind::VolumeCloud],
+            ),
+            "create_canvas" => self.create_object(
+                stamp,
+                "Canvas",
+                None,
+                &[crate::component::ComponentKind::Ui],
+            ),
+            "create_empty_child" => {
+                if let CtxScope::HierarchyEntity(parent) = scope {
+                    self.create_object(stamp, "GameObject", Some(parent), &[]);
+                }
+            }
+            // J（3D 收口）：实体右键「另存为预制体…」→ 命名框 → prefabs/<name>.bscene。
+            "save_prefab" => {
+                if let CtxScope::HierarchyEntity(id) = scope {
+                    self.project_dialog_open(ProjectDialogKind::NewPrefab(id));
+                }
+            }
+            "rename" => {
+                if let CtxScope::HierarchyEntity(id) = scope {
+                    let name = self
+                        .entity_model
+                        .as_ref()
+                        .and_then(|m| m.world.get(id))
+                        .map(|e| e.name.clone())
+                        .unwrap_or_default();
+                    // 复用检查器的就地重命名草稿：Enter 提交 → RenameEntity（可撤销）。
+                    self.inspector_rename = Some(RenameDraft::begin(id, &name));
+                    self.select_entity_id(id);
+                }
+            }
+            "duplicate" => {
+                if let CtxScope::HierarchyEntity(id) = scope {
+                    let cmd = EntityCommand::DuplicateEntities {
+                        entities: vec![id],
+                    };
+                    self.entity_execute(stamp, cmd);
+                }
+            }
+            "delete" => {
+                if let CtxScope::HierarchyEntity(id) = scope {
+                    self.entity_execute(stamp, EntityCommand::DeleteEntity { entity: id });
+                }
+            }
+            "proj_new_folder" => self.project_dialog_open(ProjectDialogKind::NewFolder),
+            "proj_new_cs" => {
+                self.project_dialog_open(ProjectDialogKind::NewScript(ScriptKind::CSharp))
+            }
+            "proj_new_becf" => {
+                self.project_dialog_open(ProjectDialogKind::NewScript(ScriptKind::Becf))
+            }
+            "proj_new_lua" => {
+                self.project_dialog_open(ProjectDialogKind::NewScript(ScriptKind::Lua))
+            }
+            "proj_new_py" => {
+                self.project_dialog_open(ProjectDialogKind::NewScript(ScriptKind::Python))
+            }
+            "proj_rename" => {
+                if self.project_sel.is_some() {
+                    self.project_dialog_open(ProjectDialogKind::Rename);
+                }
+            }
+            "proj_delete" => {
+                if self.project_sel.is_some() {
+                    self.project_dialog_open(ProjectDialogKind::Delete);
+                }
+            }
+            // J：Project 面板里对预制体资产右键 → 实例化到场景（根级）。
+            "proj_instantiate_prefab" => {
+                if let Some(rel) = self.project_sel.clone() {
+                    let pos = self.camera_ground_point(8.0);
+                    self.instantiate_prefab_asset(stamp, &rel, None, Some(pos));
+                }
+            }
+            "proj_reimport" => {
+                // 脚本没有导入清单（Unity 里 .cs 也是直接吃源码），这里对应资产的“重新扫描”。
+                self.refresh_project_db();
+                let rel = self.project_sel.clone().unwrap_or_default();
+                self.log(stamp, LogLevel::Ok, &format!("[project] Reimport（重扫资产库）{rel}"));
+            }
+            "proj_reveal" | "proj_reveal_root" => {
+                if let Some(root) = self.project_root.clone() {
+                    let target = if action == "proj_reveal" {
+                        self.project_sel
+                            .as_deref()
+                            .map(|rel| root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)))
+                            .unwrap_or_else(|| root.clone())
+                    } else {
+                        root.clone()
+                    };
+                    self.project_reveal(&target);
+                }
+            }
+            "proj_import" => self.project_import_from_folder(stamp),
+            // 2D 收口（2026-12-14）：单/多文件导入（原生对话框）与拖拽共用落盘路径。
+            "proj_import_files" => self.project_import_files_dialog(stamp),
+            // 2D 收口：右键 png → 一步变 Sprite 实体（实体 + Sprite 组件 + texture/PPU）。
+            "proj_new_sprite" => {
+                if let Some(rel) = self.project_sel.clone() {
+                    self.create_sprite_from_texture(stamp, &rel);
+                }
+            }
+            // 2D 收口：场景菜单「新建场景…」。
+            "new_scene" => self.project_dialog_open(ProjectDialogKind::NewScene),
+            _ => {}
+        }
+        self.ctx_menu = None;
+    }
+
+    /// 统一的对象创建入口（Unity `GameObject > Create`）：一条 CreateEntity，
+    /// 随后按顺序挂组件；每步都是一条可撤销命令，与底部旧按钮的行为一致。
+    fn create_object(
+        &mut self,
+        stamp: &str,
+        name: &str,
+        parent: Option<EntityId>,
+        kinds: &[crate::component::ComponentKind],
+    ) {
+        let create = EntityCommand::CreateEntity {
+            name: name.to_string(),
+            parent,
+        };
+        let desc = create.description();
+        let res = self
+            .entity_model
+            .as_mut()
+            .map(|model| self.entity_history.execute(model, create));
+        let Some(Ok(())) = res else {
+            if let Some(Err(e)) = res {
+                let message = format!("[entity-ui] command failed: {desc}: {e}");
+                eprintln!("{message}");
+                self.log(stamp, LogLevel::Error, &message);
+                self.pick_hint = Some(e);
+            }
+            return;
+        };
+        let Some(id) = self.entity_model.as_ref().and_then(|m| m.last_created) else {
+            self.log(
+                stamp,
+                LogLevel::Error,
+                "[entity-ui] 创建成功但未回传实体 id",
+            );
+            return;
+        };
+        self.log(stamp, LogLevel::Ok, &format!("[entity-ui] command ok: {desc}"));
+        for kind in kinds {
+            let cmd = EntityCommand::AddComponent {
+                entity: id,
+                kind: *kind,
+            };
+            let d = cmd.description();
+            let r = self
+                .entity_model
+                .as_mut()
+                .map(|model| self.entity_history.execute(model, cmd));
+            match r {
+                Some(Ok(())) => self.log(stamp, LogLevel::Ok, &format!("[entity-ui] command ok: {d}")),
+                Some(Err(e)) => {
+                    let message = format!("[entity-ui] command failed: {d}: {e}");
+                    eprintln!("{message}");
+                    self.log(stamp, LogLevel::Error, &message);
+                    self.pick_hint = Some(e);
+                }
+                None => {}
+            }
+        }
+        self.select_entity_id(id);
+    }
+
+    /// 绘制并处理右键菜单（与 Unity 一致：左键点条目执行、点子菜单展开、点外部关闭）。
+    ///
+    /// 绘制在 `draw_chrome` 的最上层（在顶部菜单下拉之后、悬停说明之前），
+    /// 因此不会被面板裁掉，也不会被底部内容覆盖。
+    fn draw_ctx_menu(&mut self, ui: &mut Ui, stamp: &str, screen: Rect) {
+        let Some(menu) = self.ctx_menu.clone() else {
+            return;
+        };
+        const ROW_H: f32 = 22.0;
+        const SEP_H: f32 = 9.0;
+
+        // 主菜单尺寸：宽度按最长标签（子菜单留箭头位），高度按项数。
+        let mut w = 132.0_f32;
+        for it in &menu.items {
+            let extra = if it.children.is_empty() { 28.0 } else { 48.0 };
+            w = w.max(ui.text_w(&it.label, 12.0) + extra);
+        }
+        let w = w.min(320.0);
+        let mut h = 8.0_f32;
+        for it in &menu.items {
+            h += if it.is_sep() { SEP_H } else { ROW_H };
+        }
+        let x = menu
+            .anchor
+            .x
+            .min(screen.right() - w - 6.0)
+            .max(screen.x + 6.0);
+        let y = menu
+            .anchor
+            .y
+            .min(screen.bottom() - h - 6.0)
+            .max(screen.y + 6.0);
+        let panel = Rect::new(x, y, w, h);
+
+        // 行矩形与悬停项。
+        let mut rows: Vec<Rect> = Vec::with_capacity(menu.items.len());
+        let mut ry = y + 4.0;
+        for it in &menu.items {
+            let rh = if it.is_sep() { SEP_H } else { ROW_H };
+            rows.push(Rect::new(x, ry, w, rh));
+            ry += rh;
+        }
+        let mut hover: Option<usize> = None;
+        for (i, it) in menu.items.iter().enumerate() {
+            if !it.is_sep() && rows[i].contains(ui.input.mouse) {
+                hover = Some(i);
+            }
+        }
+
+        // 子菜单：鼠标悬停父项即展开；移到子面板内保持展开（避免每帧闪）。
+        let mut open_sub = menu.open_sub;
+        if let Some(i) = hover {
+            open_sub = if menu.items[i].children.is_empty() {
+                None
+            } else {
+                Some(i)
+            };
+        } else if open_sub.is_some() && menu.sub_panel.contains(ui.input.mouse) {
+            // 保持
+        }
+        let sub_layout = open_sub.and_then(|i| {
+            let it = menu.items.get(i)?;
+            if it.children.is_empty() {
+                return None;
+            }
+            let mut sw = 120.0_f32;
+            for c in &it.children {
+                sw = sw.max(ui.text_w(&c.label, 12.0) + 30.0);
+            }
+            let sw = sw.min(300.0);
+            let mut sh = 8.0_f32;
+            for c in &it.children {
+                sh += if c.is_sep() { SEP_H } else { ROW_H };
+            }
+            let mut sx = panel.right() - 2.0;
+            if sx + sw > screen.right() - 4.0 {
+                sx = (panel.x - sw + 2.0).max(screen.x + 4.0);
+            }
+            let sy = rows[i].y.min(screen.bottom() - sh - 6.0).max(screen.y + 6.0);
+            let sp = Rect::new(sx, sy, sw, sh);
+            let mut srows = Vec::with_capacity(it.children.len());
+            let mut cy = sy + 4.0;
+            for c in &it.children {
+                let ch = if c.is_sep() { SEP_H } else { ROW_H };
+                srows.push(Rect::new(sx, cy, sw, ch));
+                cy += ch;
+            }
+            Some((i, sp, srows))
+        });
+
+        // ---- 命中处理 ----
+        let mut exec: Option<&'static str> = None;
+        let mut close = false;
+        let pressed = ui.input.mouse_pressed[0] || ui.input.mouse_pressed[1];
+        if pressed {
+            let mut handled = false;
+            if let Some((si, sp, srows)) = &sub_layout {
+                if sp.contains(ui.input.mouse) {
+                    handled = true;
+                    for (ci, c) in menu.items[*si].children.iter().enumerate() {
+                        if srows[ci].contains(ui.input.mouse) && c.enabled && !c.is_sep() {
+                            exec = Some(c.action);
+                        }
+                    }
+                }
+            }
+            if !handled {
+                if panel.contains(ui.input.mouse) {
+                    if let Some(i) = hover {
+                        let it = &menu.items[i];
+                        if it.enabled && !it.children.is_empty() {
+                            open_sub = Some(i);
+                        } else if it.enabled {
+                            exec = Some(it.action);
+                        }
+                    }
+                } else {
+                    close = true;
+                }
+            }
+        }
+
+        // ---- 绘制 ----
+        ui.begin_overlay();
+        ui.fb.rect_a(panel, BG_PANEL, 250);
+        ui.fb.round_outline(panel, RADIUS_SM, 1.0, BORDER_STRONG);
+        for (i, it) in menu.items.iter().enumerate() {
+            let r = rows[i];
+            if it.is_sep() {
+                ui.fb.rect_xywh(r.x + 8.0, r.center().y, r.w - 16.0, 1.0, BORDER);
+                continue;
+            }
+            let on = hover == Some(i);
+            if on {
+                ui.fb.rect_a(Rect::new(r.x + 2.0, r.y, r.w - 4.0, r.h), ACCENT, 40);
+            }
+            let col = if it.enabled {
+                if on {
+                    TEXT
+                } else {
+                    TEXT_DIM
+                }
+            } else {
+                TEXT_FAINT
+            };
+            ui.text(r.x + 10.0, r.y + (r.h - 12.0) * 0.5 - 1.0, &it.label, 12.0, col);
+            if !it.children.is_empty() {
+                ui.text_right(r.right() - 10.0, r.y + (r.h - 12.0) * 0.5 - 1.0, "›", 12.0, col);
+            }
+        }
+        if let Some((si, sp, srows)) = &sub_layout {
+            ui.fb.rect_a(*sp, BG_PANEL, 250);
+            ui.fb.round_outline(*sp, RADIUS_SM, 1.0, BORDER_STRONG);
+            for (ci, c) in menu.items[*si].children.iter().enumerate() {
+                let r = srows[ci];
+                if c.is_sep() {
+                    ui.fb.rect_xywh(r.x + 8.0, r.center().y, r.w - 16.0, 1.0, BORDER);
+                    continue;
+                }
+                let on = r.contains(ui.input.mouse);
+                if on {
+                    ui.fb.rect_a(Rect::new(r.x + 2.0, r.y, r.w - 4.0, r.h), ACCENT, 40);
+                }
+                let col = if c.enabled {
+                    if on {
+                        TEXT
+                    } else {
+                        TEXT_DIM
+                    }
+                } else {
+                    TEXT_FAINT
+                };
+                ui.text(r.x + 10.0, r.y + (r.h - 12.0) * 0.5 - 1.0, &c.label, 12.0, col);
+            }
+        }
+        ui.end_overlay();
+
+        // ---- 状态收尾 ----
+        if let Some(action) = exec {
+            let scope = menu.scope;
+            self.ctx_exec(stamp, action, scope);
+            return;
+        }
+        if close && self.frame_count != menu.opened_frame {
+            self.ctx_menu = None;
+            return;
+        }
+        if let Some(m) = self.ctx_menu.as_mut() {
+            m.panel = panel;
+            m.open_sub = open_sub;
+            if let Some((_, sp, _)) = &sub_layout {
+                m.sub_panel = *sp;
+            }
+        }
+    }
+
     /// 前半：背景、顶栏、工具栏、面板、状态栏
     pub fn draw_chrome(
         &mut self,
@@ -4947,6 +8289,7 @@ impl Editor {
         paused: bool,
         fps: f32,
         _scene_3d: bool,
+        phase: ChromePhase,
     ) -> Actions {
         let mut act = Actions::default();
         // 本帧需要在最上层绘制的悬停说明（锚点矩形 + 文案）。
@@ -4954,14 +8297,23 @@ impl Editor {
         let w = l.top.w;
         let h = l.status.bottom();
         let gpu_chrome = editor_gpu_chrome_enabled(ui);
-        if gpu_chrome {
+        // CPU 软渲染路径分两阶段：世界渲染前只清屏/画背景（BackgroundOnly），
+        // 视口叠加层之后再画输入+面板（PanelsOnly），保证 chrome 最后绘制、
+        // 面板能盖住任何越界 gizmo。PanelsOnly 跳过清屏，避免擦掉已渲染的世界。
+        if phase != ChromePhase::PanelsOnly {
             // 新帧序中 game.update 会把 clip 留在中心视口；chrome 必须先恢复全屏
             // 裁剪，否则顶栏/侧栏/底部会被中心矩形裁掉。
             ui.fb.reset_clip();
-            // 中心视口必须保持透明；只补中心外的顶栏/侧栏/底部/间隙底色。
-            draw_chrome_background(ui, l, w, h);
-        } else {
-            ui.fb.clear(BG_DEEP);
+            if gpu_chrome {
+                // 中心视口必须保持透明；只补中心外的顶栏/侧栏/底部/间隙底色。
+                draw_chrome_background(ui, l, w, h);
+            } else {
+                ui.fb.clear(BG_DEEP);
+            }
+        }
+        if phase == ChromePhase::BackgroundOnly {
+            // 仅清屏/背景；输入处理与面板绘制延后到视口叠加层之后。
+            return act;
         }
 
         // 面板（如渲染后端切换）产生的日志在这里进编辑器控制台。
@@ -4982,6 +8334,34 @@ impl Editor {
                     self.auto_stop_requested = true;
                     self.stop_play(&stamp);
                     act.stop_play = true;
+                }
+            }
+            // 验收钩子：Play 中按"暂停"（`BECF_EDITOR_AUTO_PAUSE_AFTER_PLAY_MS`），
+            // 之后按 `BECF_EDITOR_AUTO_STEP_FRAMES` 逐帧单步（每步间隔 400ms，方便抓帧）。
+            if let Some(delay) = self.auto_pause_after_play {
+                if !self.auto_pause_requested && self.play_elapsed >= delay {
+                    self.auto_pause_requested = true;
+                    self.set_play_paused(true);
+                    self.auto_step_remaining = self.auto_step_frames;
+                    self.auto_step_next = Some(std::time::Instant::now());
+                    self.log(
+                        &stamp,
+                        LogLevel::Info,
+                        &format!(
+                            "验收钩子：已在 t={:.2}s 自动暂停（自动单步 {} 帧）",
+                            self.play_elapsed, self.auto_step_frames
+                        ),
+                    );
+                }
+            }
+            if self.play_paused && self.auto_step_remaining > 0 {
+                let now = std::time::Instant::now();
+                if self.auto_step_next.map(|t| now >= t).unwrap_or(true) {
+                    if self.request_play_step() {
+                        self.auto_step_remaining -= 1;
+                        self.auto_step_next =
+                            Some(now + std::time::Duration::from_millis(400));
+                    }
                 }
             }
         }
@@ -5012,9 +8392,16 @@ impl Editor {
             // 用户已确认但错误仍在：本帧不再拦截，下帧错误集合变化时重新弹出。
         }
 
-        // Esc：依次关闭 关于 / 错误 / 菜单 / 能力面板（G-UI 键盘返回）。
+        // Esc：依次关闭 教程 / 关于 / 错误 / 菜单 / 能力面板（G-UI 键盘返回）。
         if ui.input.just_pressed(Key::Escape) {
-            if self.about_open {
+            if self.guide_panel.is_some() {
+                // 教程面板是最上层模态：关掉它并把键盘焦点还给编辑器（否则
+                // `editor_text_focused` 一直为真，视口 WASD 会被吞掉）。
+                self.guide_panel = None;
+                self.set_editor_text_focused(false);
+            } else if self.ctx_menu.is_some() {
+                self.ctx_menu = None;
+            } else if self.about_open {
                 self.about_open = false;
             } else if self.error_modal.is_some() {
                 self.error_modal = None;
@@ -5024,11 +8411,19 @@ impl Editor {
                 self.menu_open = None;
             } else if self.cap_panel.open {
                 self.cap_panel.open = false;
+            } else if self.mode.is_playing() {
+                // P0（2026-12-14）：Play 中 Esc **只释放鼠标捕获**（Unity 同义）。
+                // 不 stop_play、不 reset、不切标签；浮层/菜单优先于它（上面的分支）。
+                self.release_play_cursor(&stamp);
             }
         }
 
         // 错误/关于模态打开时，把模态阻断标志置上，使其余 ui.hit 控件也不响应。
-        if self.error_modal.is_some() || self.about_open {
+        if self.error_modal.is_some()
+            || self.about_open
+            || self.tex_preview.is_some()
+            || self.guide_panel.is_some()
+        {
             ui.st.modal_blocking = true;
         }
 
@@ -5037,10 +8432,20 @@ impl Editor {
         let right_handle = Rect::new(l.right.x - GAP, l.right.y, GAP, l.right.h);
         let bottom_handle = Rect::new(l.bottom.x, l.bottom.y - GAP, l.bottom.w, GAP);
 
-        // 模态（能力面板/错误/关于）打开时，编辑器鼠标控件不响应。
+        // 模态（能力面板/错误/关于/教程）打开时，编辑器鼠标控件不响应。
+        // 顶部菜单展开也算"模态"：否则点菜单项那一下会**穿透**到下面的工具条/面板
+        // （实测：帮助→教程 的点击同时按到了工具条「能力」按钮，教程面板被盖住）。
         let mut mouse_blocked = ui.st.modal_blocking
             || self.error_modal.is_some()
-            || self.about_open;
+            || self.about_open
+            || self.guide_panel.is_some()
+            || self.ctx_menu.is_some()
+            || self.project_dialog.is_some()
+            || self.script_edit.is_some()
+            || self.menu_open.is_some();
+
+        // Project 资产拖放生命周期（按下候选/移动阈值/松开投放），在各面板绘制前推进。
+        self.update_project_drag(ui, &stamp, mouse_blocked);
 
         if std::env::var_os("BECF_DEBUG_INPUT").is_some() && ui.input.mouse_pressed[0] {
             eprintln!(
@@ -5102,16 +8507,31 @@ impl Editor {
         // ---- 视口交互：滚轮缩放 / 中右键拖拽 / 左键拾取 ----
         let vp = l.center;
         self.last_viewport = Some(vp);
-        self.last_camera = game.editor_camera();
+        // Edit 态相机证据一律取编辑器相机（宿主 empty 时 `editor_camera()` 为 None，
+        // 用宿主会把 gizmo 证据写成 no_camera）。
+        self.last_camera = self.editor_camera_descriptor();
         if self.gizmo_drag.is_some() {
             if ui.input.mouse_down[0] {
-                // Ctrl 按住时按模式吸附：平移 0.25 / 旋转 15° / 缩放 0.05。
-                let snap_step = self.gizmo_drag.as_ref().map(|d| match d.mode {
-                    GizmoMode::Translate => 0.25,
-                    GizmoMode::Rotate => 15.0,
-                    GizmoMode::Scale => 0.05,
-                });
-                let snap = if ui.input.is_down(Key::Ctrl) {
+                // P0-6：碰撞体手柄默认吸附（工具栏“吸附”开启时），Ctrl 按住临时脱离；
+                // 与 transform gizmo「Ctrl 按住才吸附」的方向相反，这是按碰撞体拖拽
+                // 的明确口径实现的（默认网格吸附，Ctrl 自由拖）。
+                let is_collider = self
+                    .gizmo_drag
+                    .as_ref()
+                    .map_or(false, |d| d.collider.is_some());
+                let snap = if is_collider {
+                    if ui.input.is_down(Key::Ctrl) || !self.snap {
+                        None
+                    } else {
+                        Some(crate::collider_gizmo::HANDLE_SNAP_STEP)
+                    }
+                } else if ui.input.is_down(Key::Ctrl) {
+                    // Ctrl 按住时按模式吸附：平移 0.25 / 旋转 15° / 缩放 0.05。
+                    let snap_step = self.gizmo_drag.as_ref().map(|d| match d.mode {
+                        GizmoMode::Translate => 0.25,
+                        GizmoMode::Rotate => 15.0,
+                        GizmoMode::Scale => 0.05,
+                    });
                     snap_step
                 } else {
                     None
@@ -5122,7 +8542,25 @@ impl Editor {
             }
         }
         let vp_blocked = mouse_blocked || self.menu_open.is_some();
-        if !vp_blocked && vp.contains(ui.input.mouse) {
+        // P0（2026-12-14）：标签条**先吃点击**。Scene/Game 标签在上面的 chrome 里已经
+        // 处理过，这里必须短路，否则同一次按下会继续走进视口拾取 → 状态栏报
+        // 「未命中场景实体」（现象 2 的另一半）。
+        let on_tab_strip = self
+            .viewport_tab_strip
+            .map(|r| r.contains(ui.input.mouse))
+            .unwrap_or(false);
+        // Game 视图 = 游戏的画面，不是编辑器画布：不做 gizmo/拾取/框选（Unity 同义）。
+        let game_tab = self.is_game_tab();
+        // P0：Esc 释放过鼠标之后，在 Game 视图里点一下重新捕获（Unity 同义）。
+        if game_tab
+            && self.is_playing()
+            && ui.input.mouse_pressed[0]
+            && !on_tab_strip
+            && vp.contains(ui.input.mouse)
+        {
+            self.regrab_play_cursor();
+        }
+        if !vp_blocked && !on_tab_strip && !game_tab && vp.contains(ui.input.mouse) {
             // 3D 自由相机：滚轮 dolly、右键视角、Alt+中键平移都由
             // EditorCamController（app 帧首 update_editor_camera）处理；
             // 旧 ViewportCam 拖拽只服务 2D 网格与叠加层读数。
@@ -5148,8 +8586,34 @@ impl Editor {
             // Alt+左键是绕 pivot 轨道，不能同时触发 gizmo/拾取。
             if ui.input.mouse_pressed[0] && !self.editor_alt_held {
                 // B21：实体场景模式下，gizmo 轴优先；否则直接从场景文件世界拾取。
-                if self.begin_gizmo_drag(game, vp, ui.input.mouse) {
+                // P0-D：双击 = 选中 + 聚焦，判定放在**按下**这一刻——
+                // 第二下若压在 gizmo 轴上会被当成拖拽起点，放在松手判定就会漏（Unity 同义：
+                // 双击不拖拽）。命中双击则整段按下降级为“选中并聚焦”，不进拖拽/框选。
+                let mut dbl_handled = false;
+                if self.entity_model.is_some() && !self.is_playing() {
+                    if let Some(id) = self.pick_at_cursor(game, vp, ui.input.mouse) {
+                        if self.is_double_click(1, id) {
+                            self.apply_click_selection(
+                                Some(id),
+                                ui.input.is_down(Key::Shift),
+                                ui.input.is_down(Key::Ctrl),
+                            );
+                            self.frame_entity(id);
+                            self.pick_hint = Some("双击聚焦当前对象（Frame Selected）".to_string());
+                            dbl_handled = true;
+                        }
+                    }
+                }
+                if dbl_handled {
+                    self.marquee_anchor = None;
+                    self.marquee_rect = None;
+                } else if self.begin_gizmo_drag(game, vp, ui.input.mouse) {
                     self.pick_hint = Some("正在沿选中轴拖拽；松手写回场景".to_string());
+                } else if self.begin_collider_drag(ui.input.mouse) {
+                    self.pick_hint = Some(
+                        "正在拖拽 Collider2D 手柄：边改尺寸（对边固定）、中心改偏移；Ctrl 临时脱离吸附"
+                            .to_string(),
+                    );
                 } else if self.entity_model.is_some() && !self.is_playing() {
                     // Unity 语义：左键按下先记框选起点；命中判定延迟到松手——
                     // 阈值（3px）内视为点击射线拾取，超过阈值为矩形框选。
@@ -5177,10 +8641,15 @@ impl Editor {
                         }
                     }
                     if let Some(idx) = picked {
-                        self.sel_hier = idx;
+                        // model 模式下 idx 是宿主 node 下标，与 EntityId 不同空间；
+                        // 真正的选择由点击释放时的 apply_click_selection 落 EntityId，
+                        // 这里只保留本地拾取高亮矩形，不污染 legacy sel_hier。
+                        if self.entity_model.is_none() {
+                            self.sel_hier = idx;
+                        }
                         // 高亮框：宿主屏幕矩形优先；否则用相机 + 世界 AABB 八角投影兜底。
                         let rect = game.selection_screen_rect(idx, vp).or_else(|| {
-                            let cam = game.editor_camera()?;
+                            let cam = self.editor_camera_descriptor().unwrap_or_else(|| self.editor_cam.descriptor());
                             let (mn, mx) = game.node_world_aabb(idx)?;
                             project_aabb_screen(vp, cam, mn, mx)
                         });
@@ -5209,29 +8678,44 @@ impl Editor {
         ui.fb.rounded_rect(Rect::new(10.0, 9.0, 15.0, 15.0), 4.0, ACCENT);
         ui.font.draw(ui.fb, 14.5, 8.0, "b", 13.0, ACCENT_TEXT);
         ui.text(32.0, 9.0, "becf", 14.0, TEXT);
+        // F（2026-12-14）：顶栏按**实测文字宽度**排布，不再写死起点。
+        // 旧实现：标题从 x=66 无裁剪地画、菜单固定 x=150 —— 项目名一长（
+        // 「飞机大战 · gl」）就压到「文件/编辑」上，出现 `g文件Edit编辑` 叠字。
+        // 现在：标题可用宽度 = 菜单起点 − 66 − 徽标宽 − 间距，超宽走 ellipsis；
+        // 菜单起点 = max(150, 66 + 标题实测宽 + 徽标宽 + 24)，并给右侧帧率区
+        // 留 right_reserve 的最小间距（窗口太窄时宁可让标题提前截断）。
         let title_sub = format!("{} · {}", self.project_name, self.project_backend);
-        ui.text(66.0, 10.0, &title_sub, 12.0, TEXT_FAINT);
+        let title_w = ui.text_w(&title_sub, 12.0);
+        let mode_label = self.mode.as_str();
+        let chip_w = ui.text_w(mode_label, 11.0) + 14.0;
+        let menus = ["文件", "编辑", "场景", "运行", "窗口", "帮助"];
+        let menu_widths: Vec<f32> = menus.iter().map(|m| ui.text_w(m, 13.0)).collect();
+        let layout = topbar_layout(w, title_w, chip_w, &menu_widths, 220.0);
+        ui.text_ellipsis(
+            layout.title_x,
+            10.0,
+            layout.title_avail,
+            &title_sub,
+            12.0,
+            TEXT_FAINT,
+        );
 
-        // ---- 运行态徽标（Edit / Play）----
+        // ---- 运行态徽标（Edit / Play，跟随标题实测宽度）----
         {
-            let label = self.mode.as_str();
-            let tw = ui.text_w(label, 11.0);
-            let chip = Rect::new(66.0 + ui.text_w(&title_sub, 12.0) + 12.0, 6.0, tw + 14.0, 16.0);
+            let chip = Rect::new(layout.chip_x, 6.0, chip_w, 16.0);
             let (bg, fg) = if self.mode.is_playing() {
                 (ACCENT, ACCENT_TEXT)
             } else {
                 (BG_HOVER, TEXT_MUTED)
             };
             ui.fb.rounded_rect(chip, 4.0, bg);
-            ui.text(chip.x + 7.0, chip.y + 2.0, label, 11.0, fg);
+            ui.text(chip.x + 7.0, chip.y + 2.0, mode_label, 11.0, fg);
         }
 
-        let menus = ["文件", "编辑", "场景", "运行", "窗口", "帮助"];
-        let mut mx = 150.0;
         let mut menu_rects: Vec<(usize, Rect)> = Vec::new();
         for (mi, m) in menus.iter().enumerate() {
-            let mw = ui.text_w(m, 13.0);
-            let mr = Rect::new(mx - 8.0, 4.0, mw + 16.0, TOPBAR_H - 8.0);
+            let (left, right) = layout.menu_rects[mi];
+            let mr = Rect::new(left, 4.0, right - left, TOPBAR_H - 8.0);
             menu_rects.push((mi, mr));
             let hover = !mouse_blocked && mr.contains(ui.input.mouse);
             let open = self.menu_open == Some(mi);
@@ -5239,7 +8723,7 @@ impl Editor {
                 ui.fb.rounded_rect(Rect::new(mr.x, mr.y, mr.w, mr.h), RADIUS_SM, BG_HOVER);
             }
             ui.text(
-                mx,
+                left + 8.0,
                 10.0,
                 m,
                 13.0,
@@ -5248,14 +8732,70 @@ impl Editor {
             if hover && ui.input.mouse_pressed[0] {
                 self.menu_open = if open { None } else { Some(mi) };
             }
-            mx += mw + 18.0;
+        }
+        // 取证钩子：`BECF_EDITOR_MENU_DEBUG=1` 时打一次菜单矩形，供 AUTO_UI 精确点击
+        // （顶栏菜单位置随窗口宽/项目名长度浮动，不能硬编码坐标）。
+        if std::env::var_os("BECF_EDITOR_MENU_DEBUG").is_some() && !self.menu_debug_logged {
+            self.menu_debug_logged = true;
+            for (mi, m) in menus.iter().enumerate() {
+                let (l, r) = layout.menu_rects[mi];
+                eprintln!(
+                    "[editor-menu] i={mi} label={m} x={:.1} w={:.1} cx={:.1} cy=16.0",
+                    l,
+                    r - l,
+                    (l + r) * 0.5
+                );
+            }
         }
 
         // 右侧：帧率 / 版本
         ui.text_right(w - 16.0, 10.0, "v0.1.0", 12.0, TEXT_FAINT);
-        let fps_txt = format!("{:.0} fps", fps);
+        // 呈现模式自曝：`83 fps (swap)` / `45 fps (softbuffer)`。
+        // 诊断实例（BECF_DIRECT_PRESENT=0）一眼可辨，避免把 CPU 回退的低帧率误当成产品状态。
+        // 未知（无头/单测）时不追加后缀，保持旧文本。
+        let present_label = crate::stall::present_label();
+        let fps_txt = if present_label.is_empty() {
+            format!("{:.0} fps", fps)
+        } else {
+            format!("{:.0} fps ({present_label})", fps)
+        };
         ui.text_right(w - 68.0, 10.0, &fps_txt, 12.0, TEXT_MUTED);
         ui.fb.circle(Vec2::new(w - 76.0, 16.0), 3.0, OK);
+
+        // render.stats_overlay：中心视口左上角实时统计覆盖层。
+        // env BECF_RENDER_STATS=1 强制开；否则读能力面板写入的配置值。
+        // 注意：能力注册表 caps.rs 仍把该能力标为 available=false，面板勾选被
+        // panel.rs 禁用；在 caps 线放行前，用户只能用 env 打开（见报告入口核实表）。
+        let stats_on = {
+            let env_on = std::env::var_os("BECF_RENDER_STATS").is_some();
+            let cfg_on = self
+                .cap_state
+                .get("render.stats_overlay", "enabled")
+                .and_then(|v| v.as_bool());
+            stats_overlay_enabled_for(env_on, cfg_on)
+        };
+        if stats_on {
+            let backend = ui.fb.gpu_kind().unwrap_or("cpu");
+            let (tris, gpu_us) = match ui.fb.gpu_last_stats() {
+                Some(s) => (Some(s.tris), Some(s.us)),
+                None => (None, None),
+            };
+            let lines = stats_overlay_lines(
+                fps,
+                backend,
+                ui.fb.gpu_draw_calls(),
+                tris,
+                gpu_us,
+            );
+            let ox = l.center.x + 8.0;
+            let oy = l.center.y + 8.0;
+            let pw = 176.0;
+            let ph = lines.len() as f32 * 15.0 + 10.0;
+            ui.fb.rect_a(Rect::new(ox - 5.0, oy - 4.0, pw, ph), 0x000000, 150);
+            for (i, line) in lines.iter().enumerate() {
+                ui.text(ox, oy + i as f32 * 15.0, line, 11.0, TEXT_MUTED);
+            }
+        }
 
         ui.fb.rect_xywh(0.0, TOPBAR_H, w, 1.0, BORDER);
 
@@ -5266,12 +8806,15 @@ impl Editor {
 
         // 播放组：胶囊（G-UI：焦点/禁用/键盘激活；错误面板打开时阻止进入运行）。
         let play_r = Rect::new(12.0, ty, 34.0, bh);
+        // P0（2026-12-14）：顶栏 Play 是**开关**（Unity 同义：再点一次退出 Play）。
+        // 之前 Play 态把它禁用，于是"退出 Play"只剩 Esc 一条路，正好和
+        // "Esc 只释放鼠标"打架。现在唯一合法的退出入口 = 顶栏 Play 再点一次 / Ctrl+P。
         let play_clicked = ui.icon_button_named(
             play_r,
             Icon::Play,
             self.mode.is_playing(),
             "editor.play",
-            !mouse_blocked && self.error_modal.is_none() && !self.mode.is_playing(),
+            !mouse_blocked && self.error_modal.is_none(),
         );
         if play_clicked {
             if self.error_modal.is_some() {
@@ -5280,7 +8823,10 @@ impl Editor {
                     LogLevel::Error,
                     "存在阻塞错误，已阻止进入运行模式（见错误面板）",
                 );
-            } else if !self.mode.is_playing() {
+            } else if self.mode.is_playing() {
+                self.stop_play(&stamp);
+                act.stop_play = true;
+            } else {
                 // Unity 语义：先进本编辑器的 Play 态（快照 + 留在编辑器布局），
                 // 由宿主把 `is_playing()` 接到 `FrameCtx.playing`。
                 self.enter_play(&stamp);
@@ -5289,6 +8835,8 @@ impl Editor {
         }
         if !self.mode.is_playing() {
             hover_tips.push((play_r, "Play（Ctrl+P）：快照整个场景后进入运行，Stop 精确还原"));
+        } else {
+            hover_tips.push((play_r, "Stop / 退出 Play（Ctrl+P）：按 Play 前快照精确还原场景"));
         }
 
         // Stop：只在 Play 态可用；点击立即按快照还原（Unity 默认丢弃播放期改动）。
@@ -5321,11 +8869,22 @@ impl Editor {
                     act.reset = true;
                 }
             }
+            // Undo/Redo 在 Play 期禁用（Unity 语义：Play 中编辑栈不可用）。
+            // 否则 Play 时按 Ctrl+Z 会就地改写编辑器世界，和"停止后还原快照"
+            // 互相打脸：停止时又被快照覆盖，用户看到的是"撤销无效/物体跳变"。
             if ui.input.just_pressed(Key::Z) {
-                self.undo_entity(&stamp);
+                if self.mode.is_playing() {
+                    self.log_once_play_edit_blocked(&stamp, "撤销");
+                } else {
+                    self.undo_entity(&stamp);
+                }
             }
             if ui.input.just_pressed(Key::Y) {
-                self.redo_entity(&stamp);
+                if self.mode.is_playing() {
+                    self.log_once_play_edit_blocked(&stamp, "重做");
+                } else {
+                    self.redo_entity(&stamp);
+                }
             }
             if ui.input.just_pressed(Key::S) {
                 self.save_entity_scene(&stamp);
@@ -5345,8 +8904,11 @@ impl Editor {
 
         // W/E/R 切换移动/旋转/缩放 gizmo（Ctrl 组合键优先，避免与保存等冲突）。
         // 右键视角模式中 W/E/R 让给相机移动/升降，不切工具（Unity 语义）。
+        // 2D 项目没有 gizmo：W/E/R 全部忽略（避免"切了工具但没有 gizmo"的死状态）。
+        let dim2d = self.dimension.locks_to_2d();
+        let view2d = !self.mode_3d;
         let look_mode = self.editor_cam.is_look_active();
-        if !mouse_blocked && !ui.input.is_down(Key::Ctrl) {
+        if !mouse_blocked && !ui.input.is_down(Key::Ctrl) && !view2d {
             let suppressed = if look_mode {
                 [
                     (Key::W, "W"),
@@ -5382,35 +8944,56 @@ impl Editor {
             }
         }
 
-        // 暂停仅在运行中可用；编辑器分支 playing 恒为 false（app.rs:333-355），故禁用。
+        // 暂停/继续：Play 态可用（2026-12-14 接通；暂停冻结模拟，Step 前进一帧）。
         let pause_r = Rect::new(76.0, ty, 26.0, bh);
-        let pause_enabled = playing && !mouse_blocked;
-        ui.icon_button_named(
+        let pause_enabled = self.mode.is_playing() && !mouse_blocked;
+        let pause_active = self.play_paused;
+        if ui.icon_button_named(
             pause_r,
             Icon::Pause,
-            paused,
+            pause_active,
             "editor.pause",
             pause_enabled,
-        );
+        ) {
+            let now = self.toggle_play_paused();
+            if now {
+                self.log(&stamp, LogLevel::Info, "Play 已暂停（模拟冻结；Step 可前进一帧）");
+            } else {
+                self.log(&stamp, LogLevel::Info, "Play 继续");
+            }
+        }
         if !pause_enabled {
             hover_tips.push((pause_r, "暂停仅在运行模式可用（当前为编辑模式）"));
+        } else {
+            hover_tips.push((pause_r, "暂停/继续 Play（暂停时模拟冻结）"));
         }
 
-        // 单步调试：app.rs 未消费 Actions.step（仅 toggle_play/changed_3d），
-        // 为避免“点了没反应”的死按钮，禁用并给悬停说明（GAP-STEP）。
+        // 单步：暂停态下前进恰好一帧（1/60 s），再自动保持暂停。
+        //（此前是 GAP-STEP 死按钮：宿主不消费 Actions.step，已改为真接线。）
         let step_r = Rect::new(106.0, ty, 26.0, bh);
-        ui.icon_button_named(step_r, Icon::Step, false, "editor.step", false);
-        hover_tips.push((
-            step_r,
-            "单步调试尚未接入：宿主未消费 Actions.step（GAP-STEP）",
-        ));
+        let step_enabled = self.mode.is_playing() && self.play_paused && !mouse_blocked;
+        if ui.icon_button_named(step_r, Icon::Step, false, "editor.step", step_enabled) {
+            if self.request_play_step() {
+                act.step = true;
+                self.log(&stamp, LogLevel::Info, "单步：前进 1 帧（1/60s）");
+            }
+        }
+        if !self.mode.is_playing() {
+            hover_tips.push((step_r, "单步调试需先 Play"));
+        } else if !self.play_paused {
+            hover_tips.push((step_r, "先按暂停，再单步前进一帧"));
+        } else {
+            hover_tips.push((step_r, "单步前进一帧（1/60s），保持暂停"));
+        }
 
         ui.fb.rect_xywh(140.0, ty + 2.0, 1.0, bh - 4.0, BORDER_STRONG);
 
         // 工具组：0 选择 / 1 移动 / 2 旋转 / 3 缩放。W/E/R 与点击均可切换；
         // 选中实体后在视口拖拽对应 gizmo 手柄，Ctrl 吸附。
+        // 2D 项目：只有选择工具（gizmo 是 3D 语义，不得在 2D 视图出现）。
         let tools = [Icon::Select, Icon::Move, Icon::Rotate, Icon::Scale];
-        for (i, icon) in tools.iter().enumerate() {
+        let tool_count = if view2d { 1 } else { tools.len() };
+        for (i, icon) in tools.iter().take(tool_count).enumerate() {
             let r = Rect::new(150.0 + i as f32 * 28.0, ty, 24.0, bh);
             if ui.icon_button_named(
                 r,
@@ -5433,20 +9016,30 @@ impl Editor {
 
         ui.fb.rect_xywh(266.0, ty + 2.0, 1.0, bh - 4.0, BORDER_STRONG);
 
-        // 2D / 3D（双面开发）
+        // 视图模式：3D/空项目是 2D↔3D 分段；2D 项目是**只读徽标**（项目维度锁定，不可切）。
         let seg = Rect::new(276.0, ty, 68.0, bh);
-        let sel = if self.mode_3d { 1 } else { 0 };
-        let new_sel = ui.segmented_named(
-            seg,
-            &["2D", "3D"],
-            sel,
-            12.0,
-            "editor.view_mode",
-            !mouse_blocked,
-        );
-        if new_sel != sel {
-            self.mode_3d = new_sel == 1;
-            act.changed_3d = Some(self.mode_3d);
+        if dim2d {
+            ui.fb
+                .rect_xywh(seg.x, seg.y, seg.w, seg.h, ACCENT_DIM);
+            ui.fb.round_outline(seg, 4.0, 1.0, ACCENT);
+            ui.text_center(seg.center().x, seg.center().y - FS_SM * 0.5, "2D", FS_SM, ACCENT);
+            hover_tips.push((
+                seg,
+                "2D 项目（project.json template=2d）：Scene 视图锁定正交 2D，不支持 3D 自由视角",
+            ));
+        } else {
+            let sel = if self.mode_3d { 1 } else { 0 };
+            let new_sel = ui.segmented_named(
+                seg,
+                &["2D", "3D"],
+                sel,
+                12.0,
+                "editor.view_mode",
+                !mouse_blocked,
+            );
+            if new_sel != sel && self.set_mode_3d(new_sel == 1) {
+                act.changed_3d = Some(self.mode_3d);
+            }
         }
 
         // 网格吸附 + 网格显示
@@ -5523,6 +9116,55 @@ impl Editor {
         }
         hover_tips.push((pivot_r, "枢轴：Pivot＝实体自身枢轴；Center＝选中包围盒中心"));
 
+        // C（2026-12-14）：渲染诊断开关（默认关；勾上后每秒一行落 logs/render-*.log）。
+        // 关态零开销：`app.rs` 每帧只读这个 bool，不开就不采样、不写文件。
+        let diag_r = Rect::new(690.0, ty, 128.0, bh);
+        let diag_on = self.render_log_checkbox;
+        let diag_hover = !mouse_blocked && diag_r.contains(ui.input.mouse);
+        ui.fb.rounded_rect(
+            diag_r,
+            RADIUS_SM,
+            if diag_hover { BG_HOVER } else { BG_PANEL },
+        );
+        let box_r = Rect::new(diag_r.x + 7.0, diag_r.center().y - 6.0, 12.0, 12.0);
+        ui.fb
+            .rect_xywh(box_r.x, box_r.y, box_r.w, box_r.h, if diag_on { ACCENT } else { BG_INPUT });
+        ui.fb
+            .round_outline(box_r, 2.0, 1.0, if diag_on { ACCENT } else { BORDER });
+        if diag_on {
+            // 勾：两条短线（不依赖字体/图标表，任何帧都能画出来）。
+            ui.fb.line(
+                Vec2::new(box_r.x + 3.0, box_r.center().y),
+                Vec2::new(box_r.x + 5.5, box_r.y + 9.5),
+                BG_DEEP,
+            );
+            ui.fb.line(
+                Vec2::new(box_r.x + 5.5, box_r.y + 9.5),
+                Vec2::new(box_r.x + 9.5, box_r.y + 2.5),
+                BG_DEEP,
+            );
+        }
+        ui.text(
+            box_r.x + box_r.w + 7.0,
+            diag_r.y + 4.0,
+            "渲染诊断",
+            11.0,
+            if diag_on { TEXT } else { TEXT_MUTED },
+        );
+        if diag_hover && ui.input.mouse_pressed[0] {
+            self.render_log_checkbox = !diag_on;
+            let msg = if self.render_log_checkbox {
+                "渲染诊断：已开启（每秒汇总 draw call / 材质贴图或纯色 / mip·aniso / 近远裁 / fps，落 logs/render-*.log）"
+            } else {
+                "渲染诊断：已关闭（不再采样，也不写 render-*.log）"
+            };
+            self.log(&stamp, LogLevel::Info, msg);
+        }
+        hover_tips.push((
+            diag_r,
+            "渲染诊断（默认关闭）：每秒一行 draw call、材质走贴图/纯色 Kd、mip 与各向异性、近/远裁网格、fps/frame_ms",
+        ));
+
         // 右侧：搜索框（app.rs 未把键盘字符写入 Input.text，文本输入链路未接；
         // 按 G-UI 禁用态渲染，不伪装成可输入框。GAP-SEARCH-TEXT）。
         let search = Rect::new(w - 220.0, ty, 208.0, bh);
@@ -5544,6 +9186,8 @@ impl Editor {
 
         // ---- 左侧大纲 ----
         let body = ui.panel(l.left, "场景对象");
+        // 统一裁剪到面板内容区：长实体名/徽标/滚动行绝不越界到间隙或相邻面板。
+        ui.fb.set_clip(body);
         let rows = game.hierarchy();
         if self.entity_model.is_some() {
             self.draw_entity_hierarchy(ui, body, &stamp, mouse_blocked);
@@ -5600,6 +9244,7 @@ impl Editor {
             }
         }
         }
+        ui.fb.reset_clip();
 
         // ---- 右侧检查器 ----
         let ib = ui.panel(l.right, "检查器");
@@ -5711,7 +9356,10 @@ impl Editor {
             l.bottom.w - 16.0,
             l.bottom.h - 36.0,
         );
-        self.draw_bottom_content(ui, content, game);
+        // Project/Console/资产内容统一裁剪到标签条下方的内容矩形，长文本/树行不越界。
+        ui.fb.set_clip(content);
+        self.draw_bottom_content(ui, content, game, &stamp);
+        ui.fb.reset_clip();
 
         // ---- 状态栏：窄窗两行，宽窗单行；所有段由纯函数分配，避免固定 x 重叠 ----
         let vp_txt = if self.mode_3d {
@@ -5758,8 +9406,28 @@ impl Editor {
         // 实体“添加组件”下拉覆盖在底部面板之上；顶部菜单仍最后绘制。
         self.draw_entity_add_menu(ui, &stamp, mouse_blocked);
 
+        // Project 资产拖拽跟随提示 + Mesh 模型选择弹窗（均为最上层浮层）。
+        self.draw_project_drag_overlay(ui, w, h);
+        self.draw_mesh_picker(ui);
+
         // 顶部菜单下拉（最后绘制，覆盖面板）。
         self.draw_menu_dropdown(ui, &menu_rects, &stamp, &mut act);
+
+        // 右键上下文菜单（Hierarchy / Project）：最上层，压过顶部下拉与面板内容。
+        let screen = Rect::new(0.0, 0.0, w, h);
+        self.draw_ctx_menu(ui, &stamp, screen);
+
+        // Project 面板模态框（新建文件夹/脚本、重命名、删除确认）：压在右键菜单之上。
+        self.draw_project_dialog(ui, screen, &stamp);
+
+        // 2D 收口：Project 双击 png 的贴图预览（模态，Esc/点窗外关闭）。
+        self.draw_tex_preview(ui, &stamp);
+
+        // 教程（帮助 → 教程）：模态面板，正文与 `becf.exe --guide` 同一份内嵌文档。
+        self.draw_guide_panel(ui, &stamp);
+
+        // 内置脚本编辑器：最顶层模态（Unity 之外的增强）。
+        self.draw_script_editor(ui, screen, &stamp);
 
         // 工具栏禁用/未接线控件的悬停说明（在菜单之后，保证最上层）。
         for (r, text) in &hover_tips {
@@ -5780,7 +9448,7 @@ impl Editor {
             ui.fb.set_clip(l.center);
         }
 
-        self.write_evidence_state(l.center);
+        self.write_evidence_state(l);
         act
     }
 
@@ -5848,17 +9516,21 @@ impl Editor {
                 let e = self.entity_model.is_some();
                 vec![("撤销", e, "undo"), ("重做", e, "redo")]
             }
-            2 => vec![("新建场景", false, "new_scene")],
+            // 2D 收口（2026-12-14）：新建场景接上。需要已打开项目（要落 scenes/ 并写清单）。
+            2 => {
+                let has_project = self.project_root.is_some();
+                vec![("新建场景…", has_project, "new_scene")]
+            }
             3 => vec![
                 ("进入运行 (F5)", true, "play"),
-                ("停止（运行中用 Esc/P）", false, "stop"),
+                ("停止（运行中按 Esc 释放鼠标 / P 退出）", self.is_playing(), "stop"),
             ],
             4 => vec![
                 ("能力面板", true, "caps"),
                 ("控制台", true, "console"),
                 ("资产", true, "assets"),
             ],
-            5 => vec![("关于", true, "about")],
+            5 => vec![("教程", true, "guides"), ("关于", true, "about")],
             _ => vec![],
         };
 
@@ -5918,6 +9590,7 @@ impl Editor {
                     "console" => self.sel_tab = 1,
                     "assets" => self.sel_tab = 2,
                     "about" => self.about_open = true,
+                    "guides" => self.open_guide_panel(stamp),
                     _ => {}
                 }
             }
@@ -5962,7 +9635,2902 @@ impl Editor {
         crate::editor_assets::asset_table(&refs)
     }
 
-    fn draw_bottom_content(&mut self, ui: &mut Ui, r: Rect, game: &dyn Game) {
+    // ── Project 面板（Unity Project 窗口口径的资产树） ─────────────────────────
+
+    /// 解析项目根：显式注入（`App::open_hub_project`）> `BECF_PROJECT_ROOT`；
+    /// 两者都必须含 `project.json`，否则视为未打开项目。
+    fn project_root_path(&self) -> Option<PathBuf> {
+        if let Some(root) = &self.project_root {
+            if root.join("project.json").is_file() {
+                return Some(root.clone());
+            }
+        }
+        if let Ok(raw) = std::env::var("BECF_PROJECT_ROOT") {
+            let root = PathBuf::from(raw);
+            if root.join("project.json").is_file() {
+                return Some(root);
+            }
+        }
+        None
+    }
+
+    /// 同步资产库与项目根：复用 `asset_db` 的递归扫描（深度 8），root 不变不重扫。
+    fn ensure_project_db(&mut self) {
+        let Some(root) = self.project_root_path() else {
+            self.project_db = None;
+            self.project_db_root = None;
+            return;
+        };
+        if self.project_db.is_some() && self.project_db_root.as_deref() == Some(root.as_path()) {
+            return;
+        }
+        let db = crate::asset_db::AssetDb::load(&root);
+        eprintln!(
+            "[project] 资产库扫描 {} 条（{}）",
+            db.len(),
+            root.display()
+        );
+        self.project_db = Some(db);
+        self.project_db_root = Some(root.clone());
+        self.project_root = Some(root.clone());
+        // 项目维度是硬属性：项目根一变就按 project.json 的 template 重落视图模式。
+        self.reload_project_dimension();
+    }
+
+    /// 资产树行：目录由条目路径派生（`AssetDb` 是递归扫描，子目录也能显示）。
+    fn project_rows(&self) -> Vec<ProjectRow> {
+        let Some(db) = self.project_db.as_ref() else {
+            return Vec::new();
+        };
+        use std::collections::BTreeSet;
+        let mut dirs: BTreeSet<String> = BTreeSet::new();
+        for e in db.entries() {
+            let segs: Vec<&str> = e.rel.split('/').collect();
+            if segs.len() < 2 {
+                continue;
+            }
+            let mut acc = String::new();
+            for s in &segs[..segs.len() - 1] {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(s);
+                dirs.insert(acc.clone());
+            }
+        }
+        let mut all: Vec<(String, bool)> = dirs.iter().map(|d| (d.clone(), true)).collect();
+        for e in db.entries() {
+            all.push((e.rel.clone(), false));
+        }
+        all.sort();
+        let mut rows = Vec::with_capacity(all.len());
+        for (rel, is_dir) in all {
+            let segs: Vec<&str> = rel.split('/').collect();
+            let mut hidden = false;
+            let mut acc = String::new();
+            for s in &segs[..segs.len().saturating_sub(1)] {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(s);
+                if !self.project_expanded.contains(&acc) {
+                    hidden = true;
+                    break;
+                }
+            }
+            if hidden {
+                continue;
+            }
+            rows.push(ProjectRow {
+                rel: rel.clone(),
+                name: segs.last().map(|s| s.to_string()).unwrap_or_default(),
+                depth: segs.len().saturating_sub(1),
+                is_dir,
+            });
+        }
+        rows
+    }
+
+    /// Project 面板的双击判定（用相对路径当 key，不复用实体专用的 `is_double_click`）。
+    fn is_project_double_click(&mut self, key: &str) -> bool {
+        let now = std::time::Instant::now();
+        let hit = matches!(
+            &self.project_last_click,
+            Some((k, at)) if k == key && now.duration_since(*at).as_millis() <= 350u128
+        );
+        self.project_last_click = if hit {
+            None
+        } else {
+            Some((key.to_string(), now))
+        };
+        hit
+    }
+
+    fn toggle_project_dir(&mut self, rel: &str) {
+        if !self.project_expanded.remove(rel) {
+            self.project_expanded.insert(rel.to_string());
+        }
+    }
+
+    /// 强制重扫资产库（新建/重命名/删除/导入之后）。
+    fn refresh_project_db(&mut self) {
+        self.project_db = None;
+        self.project_db_root = None;
+        self.ensure_project_db();
+    }
+
+    /// 双击 Project 条目：脚本 → 内置脚本编辑器；场景 → 打开；其它仅记日志。
+    fn open_project_entry(&mut self, root: &std::path::Path, rel: &str, stamp: &str) {
+        let path = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "becf" | "lua" | "py" | "cs" => {
+                eprintln!("[project] 打开脚本 {}", path.display());
+                self.script_open_request = Some(path);
+                self.set_editor_text_focused(true);
+            }
+            // J：`prefabs/*.bscene` 双击 = 实例化到场景（不是打开场景）。
+            "bscene" if Self::is_prefab_rel(rel) => {
+                let pos = self.camera_ground_point(8.0);
+                self.instantiate_prefab_asset(stamp, rel, None, Some(pos));
+            }
+            "bscene" => match self.open_scene_path(&path) {
+                Ok(p) => self.log(
+                    stamp,
+                    LogLevel::Ok,
+                    &format!("[project] 已打开场景 {}", p.display()),
+                ),
+                Err(e) => {
+                    self.log(stamp, LogLevel::Error, &format!("[project] 打开场景失败: {e}"))
+                }
+            },
+            // 双击模型资产：在相机前方地面生成实体并写入 Mesh 路径。
+            // （Unity 双击模型是打开导入设置；本引擎验收口径为“双击即实例化”。）
+            "obj" | "fbx" | "gltf" | "glb" => {
+                let pos = self.camera_ground_point(8.0);
+                self.instantiate_model_asset(stamp, rel, None, Some(pos));
+            }
+            // 2D 收口（2026-12-14）：双击 png = 打开贴图预览（Unity：双击贴图看预览/导入设置）。
+            "png" => self.open_texture_preview(stamp, rel),
+            _ => {
+                self.log(stamp, LogLevel::Info, &format!("[project] 选中 {rel}"));
+            }
+        }
+    }
+
+    // ── Project 资产拖放 / 双击实例化 + Mesh 模型路径选择 ──────────────────
+
+    /// 当前编辑器静态网格可直接绘制的模型扩展名。
+    ///
+    /// OBJ 直读；`gltf` / `glb` 经 `asset_import::import_model` 烘成 `assets/models/<id>/<id>.obj`
+    /// 之后绘制（同一张 `.mtl` 决定材质色），所以这三类都算"可实例化"。
+    /// 其余格式不伪装可渲染，走红字拒绝（见 [`Self::reject_unsupported_model`]）。
+    fn is_renderable_model_rel(rel: &str) -> bool {
+        matches!(Self::model_ext_of(rel).as_str(), "obj" | "gltf" | "glb")
+    }
+
+    /// 小写扩展名（无扩展名 → 空串）。
+    fn model_ext_of(rel: &str) -> String {
+        std::path::Path::new(rel)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    }
+
+    /// 是否已经是导入产物（`assets/models/<id>/<id>.obj`）。
+    ///
+    /// 这类路径本身就是可绘制网格，**不再重复跑一遍导入**（否则会把产物当源再烘一次，
+    /// 还会覆盖自己的 guid/设置）。
+    fn is_imported_model_product(rel: &str) -> bool {
+        let lower = rel.replace('\\', "/").to_ascii_lowercase();
+        lower.starts_with("assets/models/") && lower.ends_with(".obj")
+    }
+
+    /// L（3D 收口）：不支持的模型格式 → 红字 + 日志 + 可执行指引，绝不静默。
+    fn reject_unsupported_model(&mut self, stamp: &str, rel: &str) -> Option<EntityId> {
+        let ext = Self::model_ext_of(rel);
+        let ext_disp = if ext.is_empty() {
+            "（无扩展名）".to_string()
+        } else {
+            format!(".{ext}")
+        };
+        let hint = match ext.as_str() {
+            "fbx" => "FBX 原生几何不在编辑器直读范围内：请在 Blender 里 File → Export → glTF 2.0（.gltf/.glb）或 Export → Wavefront (.obj) 后重新导入。",
+            "dae" | "3ds" | "blend" | "stl" | "ply" | "step" | "stp" | "iges" | "igs" | "usd"
+            | "usda" | "usdc" | "abc" => {
+                "编辑器静态网格只直读 OBJ / glTF / GLB：请先转成 glTF 2.0（.gltf/.glb）或 .obj 再导入。"
+            }
+            _ => "编辑器静态网格只直读 OBJ / glTF / GLB；请转成 glTF 2.0 或 .obj 再导入。",
+        };
+        self.log(
+            stamp,
+            LogLevel::Error,
+            &format!("不能实例化 {rel}：不支持 {ext_disp}。{hint}"),
+        );
+        eprintln!("[model-reject] unsupported ext={ext} rel={rel}（请转 glTF/OBJ）");
+        None
+    }
+
+    /// 把项目相对资产路径解析为磁盘绝对路径。
+    /// 依次尝试：已打开项目根、`BECF_PROJECT_ROOT`、当前工作目录。
+    fn resolve_project_asset_file(&self, rel: &str) -> Option<PathBuf> {
+        let norm = rel.replace('\\', "/");
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(root) = &self.project_root {
+            roots.push(root.clone());
+        }
+        if let Ok(r) = std::env::var("BECF_PROJECT_ROOT") {
+            if !r.trim().is_empty() {
+                roots.push(PathBuf::from(r));
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            roots.push(cwd);
+        }
+        for root in roots {
+            let candidate = root.join(&norm);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// 相机前方、与地面 y=0 的交点（双击实例化的落点；无交点时取前方 8m）。
+    fn camera_ground_point(&self, distance: f32) -> [f32; 3] {
+        let cam = self.editor_camera_descriptor().unwrap_or_else(|| self.editor_cam.descriptor());
+        let fwd = (cam.target - cam.eye).normalized();
+        let t = if fwd.y < -1e-4 {
+            (-cam.eye.y) / fwd.y
+        } else {
+            distance
+        };
+        let t = t.max(1.0);
+        let p = cam.eye + fwd * t;
+        [p.x, 0.0, p.z]
+    }
+
+    /// 用真实模型资产创建实体：CreateEntity → AddComponent(Mesh) →
+    /// 把项目相对文件路径写入 `volume`/`segment`，可选落点变换。
+    ///
+    /// 这是拖放与双击共用的唯一实例化入口；不硬编码任何资产名。
+    fn instantiate_model_asset(
+        &mut self,
+        stamp: &str,
+        rel: &str,
+        parent: Option<EntityId>,
+        world_pos: Option<[f32; 3]>,
+    ) -> Option<EntityId> {
+        let norm = rel.replace('\\', "/");
+        // J：预制体（`prefabs/*.bscene`）走模板实例化，不进模型路径。
+        if Self::is_prefab_rel(&norm) {
+            return self.instantiate_prefab_asset(stamp, &norm, parent, world_pos);
+        }
+        if !Self::is_renderable_model_rel(&norm) {
+            return self.reject_unsupported_model(stamp, &norm);
+        }
+        let abs = match self.resolve_project_asset_file(&norm) {
+            Some(p) => p,
+            None => {
+                self.log(
+                    stamp,
+                    LogLevel::Error,
+                    &format!("模型文件不存在，无法实例化：{norm}"),
+                );
+                eprintln!("[project-instantiate] file missing: {norm}");
+                return None;
+            }
+        };
+
+        // L（3D 收口）：Mesh 组件只允许指向**项目内导入产物**。
+        // 外部路径 / `assets/imported/*.{obj,gltf,glb}` 一律先走 `asset_import::import_model`
+        // 落 `assets/models/<id>/`，拿 `<id>.obj` 去实体化 —— 绝不把源路径直接塞进组件
+        // （否则打包时产物断链、重开项目也找不到网格）。
+        let segment = if Self::is_imported_model_product(&norm) {
+            norm.clone()
+        } else {
+            let root = match self.project_root.clone() {
+                Some(r) => r,
+                None => {
+                    self.log(
+                        stamp,
+                        LogLevel::Error,
+                        &format!("未打开项目，无法把 {norm} 导入资产库（没有 project_root）"),
+                    );
+                    return None;
+                }
+            };
+            match self.import_model_for_instantiate(stamp, &root, &abs, &norm) {
+                Some(prod) => prod,
+                None => return None,
+            }
+        };
+
+        let stem = std::path::Path::new(&norm)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model")
+            .to_string();
+
+        // 1) 创建实体（走撤销历史；成功后 last_created 回传 id）。
+        self.entity_execute(
+            stamp,
+            EntityCommand::CreateEntity {
+                name: stem.clone(),
+                parent,
+            },
+        );
+        let id = self
+            .entity_model
+            .as_ref()
+            .and_then(|m| m.last_created);
+        let Some(id) = id else {
+            self.log(
+                stamp,
+                LogLevel::Error,
+                "[project-instantiate] 创建实体后未回传 id",
+            );
+            return None;
+        };
+
+        // 2) 挂 Mesh 组件。
+        self.entity_execute(
+            stamp,
+            EntityCommand::AddComponent {
+                entity: id,
+                kind: ComponentKind::Mesh,
+            },
+        );
+
+        // 3) 真实文件路径写入组件：`volume=obj`，`segment`=**导入产物**的项目相对路径。
+        self.entity_execute(
+            stamp,
+            EntityCommand::SetComponentProp {
+                entity: id,
+                kind: ComponentKind::Mesh,
+                index: 0,
+                field: "volume".to_string(),
+                value: FieldValue::Text("obj".to_string()),
+            },
+        );
+        self.entity_execute(
+            stamp,
+            EntityCommand::SetComponentProp {
+                entity: id,
+                kind: ComponentKind::Mesh,
+                index: 0,
+                field: "segment".to_string(),
+                value: FieldValue::Text(segment.clone()),
+            },
+        );
+
+        // 4) 场景视口投放时设置世界坐标（Hierarchy 投放保持局部原点）。
+        if let Some(pos) = world_pos {
+            self.entity_execute(
+                stamp,
+                EntityCommand::SetTransform {
+                    entity: id,
+                    pos,
+                    yaw: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                },
+            );
+        }
+
+        self.select_entity_id(id);
+        self.scene_dirty = true;
+        eprintln!(
+            "[project-instantiate] rel={norm} mesh={segment} abs={} entity={id:?} parent={parent:?} pos={world_pos:?}",
+            abs.display()
+        );
+        self.log(
+            stamp,
+            LogLevel::Ok,
+            &format!("已实例化模型 {norm} → 实体「{stem}」，Mesh 指向 {segment}（Ctrl+S 保存）"),
+        );
+        Some(id)
+    }
+
+    /// AUTO_UI / 双击共用：把模型实例化到相机前方地面。
+    pub(crate) fn instantiate_model_at_ground(&mut self, stamp: &str, rel: &str) -> Option<EntityId> {
+        let pos = self.camera_ground_point(8.0);
+        self.instantiate_model_asset(stamp, rel, None, Some(pos))
+    }
+
+    /// L（3D 收口）：把 `rel`（项目内任意位置的 obj/gltf/glb）导入成资产，
+    /// 返回可绘制的**产物**相对路径（`assets/models/<id>/<id>.obj`）。
+    ///
+    /// 同名资产处理：源 sha256 一致 → 幂等覆盖（不重写任何文件）；不一致 → 换 `<id>-2`
+    /// 落新资产，避免把别人的模型悄悄覆盖掉。
+    fn import_model_for_instantiate(
+        &mut self,
+        stamp: &str,
+        root: &std::path::Path,
+        abs: &std::path::Path,
+        rel: &str,
+    ) -> Option<String> {
+        let bytes = match std::fs::read(abs) {
+            Ok(b) => b,
+            Err(e) => {
+                self.log(
+                    stamp,
+                    LogLevel::Error,
+                    &format!("读模型失败 {rel}：{e}"),
+                );
+                return None;
+            }
+        };
+        let sha = crate::asset_import::sha256_hex(&bytes);
+        let stem = std::path::Path::new(rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model")
+            .to_string();
+        let base = {
+            let s = crate::asset_import::sanitize_id(&stem);
+            if s.is_empty() {
+                "model".to_string()
+            } else {
+                s
+            }
+        };
+        let mut id = base.clone();
+        let mut overwrite = false;
+        let mut n = 1usize;
+        loop {
+            let manifest = root
+                .join("assets")
+                .join("models")
+                .join(&id)
+                .join("asset.json");
+            if !manifest.is_file() {
+                break;
+            }
+            let same = std::fs::read_to_string(&manifest)
+                .ok()
+                .and_then(|t| crate::editor_assetdb::parse_json(&t))
+                .and_then(|v| {
+                    v.get("source")
+                        .and_then(|s| s.get("sha256"))
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string)
+                })
+                .map(|s| s == sha)
+                .unwrap_or(false);
+            if same {
+                overwrite = true;
+                break;
+            }
+            n += 1;
+            id = format!("{base}-{n}");
+            if n > 99 {
+                break;
+            }
+        }
+
+        let mut req = crate::asset_import::ImportRequest::new(root, abs, id.clone());
+        req.overwrite = overwrite;
+        match crate::asset_import::import_model(&req) {
+            Ok(rec) => {
+                eprintln!("[model-import] {}", rec.line());
+                self.log(
+                    stamp,
+                    LogLevel::Ok,
+                    &format!(
+                        "已导入模型 {rel} → {}（{} 三角形 / {} 顶点 / {} 材质{}）",
+                        rec.dir_rel,
+                        rec.tris,
+                        rec.verts,
+                        rec.materials.len(),
+                        if rec.unchanged { "，源未变未重写" } else { "" }
+                    ),
+                );
+                Some(rec.obj_rel)
+            }
+            Err(e) => {
+                self.log(stamp, LogLevel::Error, &format!("模型导入失败 {rel}：{e}"));
+                eprintln!("[model-import] failed rel={rel} err={e}");
+                None
+            }
+        }
+    }
+
+    /// 是否预制体资产（`prefabs/*.bscene` 模板，或历史 `.bprefab`）。
+    fn is_prefab_rel(rel: &str) -> bool {
+        let lower = rel.replace('\\', "/").to_ascii_lowercase();
+        (lower.starts_with("prefabs/") && lower.ends_with(".bscene"))
+            || lower.ends_with(".bprefab")
+    }
+
+    /// J（3D 收口）：从预制体文件实例化到当前场景（可撤销：一条 `InstantiatePrefab`）。
+    ///
+    /// 用户验收口径：实体数 +N、组件字段与源一致、保存重开仍在；实例化出来的
+    /// 实体是普通实体，子节点照常可编辑（模板只是"拷贝一份"的语法糖）。
+    fn instantiate_prefab_asset(
+        &mut self,
+        stamp: &str,
+        rel: &str,
+        parent: Option<EntityId>,
+        world_pos: Option<[f32; 3]>,
+    ) -> Option<EntityId> {
+        let norm = rel.replace('\\', "/");
+        let abs = match self.resolve_project_asset_file(&norm) {
+            Some(p) => p,
+            None => {
+                self.log(
+                    stamp,
+                    LogLevel::Error,
+                    &format!("预制体文件不存在，无法实例化：{norm}"),
+                );
+                eprintln!("[prefab] file missing: {norm}");
+                return None;
+            }
+        };
+        let prefab = match crate::entity_ui::EditorModel::prefab_from_file(&abs) {
+            Ok(p) => p,
+            Err(e) => {
+                self.log(
+                    stamp,
+                    LogLevel::Error,
+                    &format!("预制体解析失败 {norm}：{e}"),
+                );
+                eprintln!("[prefab] parse failed: {norm}: {e}");
+                return None;
+            }
+        };
+        let node_count = prefab.nodes.len();
+        let before = self
+            .entity_model
+            .as_ref()
+            .map(|m| m.world.entities.len())
+            .unwrap_or(0);
+        let cmd = EntityCommand::InstantiatePrefab {
+            prefab,
+            parent,
+        };
+        let res = self
+            .entity_model
+            .as_mut()
+            .map(|m| self.entity_history.execute(m, cmd));
+        let id = match res {
+            Some(Ok(())) => self.entity_model.as_ref().and_then(|m| m.last_created),
+            Some(Err(e)) => {
+                self.log(stamp, LogLevel::Error, &format!("实例化预制体失败：{e}"));
+                return None;
+            }
+            None => {
+                self.log(stamp, LogLevel::Error, "实例化预制体失败：实体模型未启用");
+                return None;
+            }
+        };
+        let after = self
+            .entity_model
+            .as_ref()
+            .map(|m| m.world.entities.len())
+            .unwrap_or(before);
+        if let (Some(root), Some(pos)) = (id, world_pos) {
+            self.entity_execute(
+                stamp,
+                EntityCommand::SetTransform {
+                    entity: root,
+                    pos,
+                    yaw: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                },
+            );
+        }
+        if let Some(root) = id {
+            self.select_entity_id(root);
+            self.expand_ancestors(root);
+        }
+        self.scene_dirty = true;
+        eprintln!(
+            "[prefab] instantiate rel={norm} nodes={node_count} entities {before}->{after} root={:?} parent={parent:?}",
+            id
+        );
+        self.log(
+            stamp,
+            LogLevel::Ok,
+            &format!(
+                "已实例化预制体 {norm}（{node_count} 节点，实体数 {before}→{after}），Ctrl+S 保存场景"
+            ),
+        );
+        id
+    }
+
+    /// 拖放落点解析：Hierarchy 行=父实体（空白=根）；Scene 视口=地面交点（根级）。
+    fn project_drop_target(&self, mouse: Vec2) -> (Option<EntityId>, Option<[f32; 3]>) {
+        if let Some(h) = &self.last_hierarchy {
+            if h.panel.contains(mouse) {
+                let parent = h
+                    .rows
+                    .iter()
+                    .find(|r| r.row.contains(mouse))
+                    .map(|r| r.entity);
+                return (parent, None);
+            }
+        }
+        if let Some(vp) = self.last_viewport {
+            if vp.contains(mouse) {
+                let cam = self.editor_camera_descriptor().unwrap_or_else(|| self.editor_cam.descriptor());
+                let (origin, dir) = screen_ray(vp, mouse, cam);
+                let t = if dir.y < -1e-4 {
+                    (-origin.y) / dir.y
+                } else {
+                    10.0
+                };
+                let t = t.max(0.5);
+                let p = origin + dir * t;
+                return (None, Some([p.x, 0.0, p.z]));
+            }
+        }
+        (None, None)
+    }
+
+    /// 每帧面板绘制前推进 Project 拖拽生命周期（按下候选→移动阈值→松开投放）。
+    /// 单击/双击不在此消费：仍由 Project 面板自身的按下/双击逻辑处理。
+    fn update_project_drag(&mut self, ui: &Ui, stamp: &str, blocked: bool) {
+        if self.is_playing() || blocked {
+            if self.project_drag.is_some() {
+                self.project_drag = None;
+            }
+            return;
+        }
+        let mouse = ui.input.mouse;
+
+        if ui.input.mouse_pressed[0] && self.project_drag.is_none() {
+            if let Some((rel, _)) = self
+                .project_row_rects
+                .iter()
+                .rev()
+                .find(|(_, r)| r.contains(mouse))
+            {
+                self.project_drag = Some(ProjectDragState {
+                    rel: rel.clone(),
+                    start: mouse,
+                    active: false,
+                });
+            }
+        }
+
+        if ui.input.mouse_down[0] {
+            let Some(drag) = self.project_drag.as_mut() else {
+                return;
+            };
+            if !drag.active && (mouse - drag.start).length_sq() > 25.0 {
+                drag.active = true;
+                eprintln!(
+                    "[project-drag] begin rel={} at=({:.0},{:.0})",
+                    drag.rel, mouse.x, mouse.y
+                );
+            }
+            return;
+        }
+
+        // 左键已松开：激活过才是投放；否则视为普通点击（交给面板）。
+        let (rel, was_active) = {
+            let Some(drag) = self.project_drag.as_ref() else {
+                return;
+            };
+            (drag.rel.clone(), drag.active)
+        };
+        self.project_drag = None;
+        if !was_active {
+            return;
+        }
+
+        let (parent, pos) = self.project_drop_target(mouse);
+        eprintln!(
+            "[project-drag] drop rel={rel} mouse=({:.0},{:.0}) parent={parent:?} pos={pos:?}",
+            mouse.x, mouse.y
+        );
+        self.instantiate_model_asset(stamp, &rel, parent, pos);
+    }
+
+    /// 拖拽中跟随鼠标的浮动提示（最上层绘制）。
+    fn draw_project_drag_overlay(&self, ui: &mut Ui, w: f32, h: f32) {
+        let Some(drag) = &self.project_drag else {
+            return;
+        };
+        if !drag.active {
+            return;
+        }
+        let mouse = ui.input.mouse;
+        let label = format!("松开以实例化：{}", drag.rel);
+        let bw = 300.0_f32;
+        let bh = 24.0_f32;
+        let x = (mouse.x + 14.0).min(w - bw - 8.0).max(8.0);
+        let y = (mouse.y + 14.0).min(h - bh - 8.0).max(8.0);
+        let r = Rect::new(x, y, bw, bh);
+        ui.fb.rounded_rect(r, 4.0, BG_RAISED);
+        ui.fb.round_outline(r, 4.0, 1.0, ACCENT);
+        ui.text(r.x + 8.0, r.y + 6.0, &label, 11.0, TEXT);
+    }
+
+    /// Project 资产库中的模型条目（供 Mesh 检查器选择弹窗）。
+    fn mesh_picker_models(&mut self) -> Vec<String> {
+        // 资产库只在 Project 标签绘制时惰性扫描；Mesh 选择器可在未打开 Project
+        // 标签时从 Inspector 唤起，因此这里先确保已扫描，避免弹窗为空。
+        self.ensure_project_db();
+        let mut out = Vec::new();
+        if let Some(db) = &self.project_db {
+            for e in db.entries() {
+                // 目录资产（asset.json）按 AssetKind::Model 收录；平铺 *.obj 可能
+                // 不被标成 Model，再按真实扩展名兜底，与双击实例化同一判定。
+                let is_model = matches!(e.kind, crate::asset_db::AssetKind::Model)
+                    || Self::is_renderable_model_rel(&e.rel);
+                if is_model {
+                    out.push(e.rel.clone());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// 打开/切换 Mesh 模型选择弹窗。`right_bound`/`bottom_bound` 为检查器（或屏幕）
+    /// 的逻辑右/下缘，用于在锚点靠近边缘时向左/向上翻转，避免弹窗超出窗口点不到。
+    fn toggle_mesh_picker(
+        &mut self,
+        entity: EntityId,
+        anchor: Rect,
+        right_bound: f32,
+        bottom_bound: f32,
+    ) {
+        if let Some(st) = &self.mesh_picker {
+            if st.entity == entity {
+                self.mesh_picker = None;
+                return;
+            }
+        }
+        let models = self.mesh_picker_models();
+        let row_h = 22.0_f32;
+        let panel_w = 320.0_f32;
+        let max_h = 260.0_f32;
+        let panel_h = (models.len() as f32 * row_h + 30.0).clamp(54.0, max_h);
+        let mut x = anchor.x;
+        if x + panel_w > right_bound - 4.0 {
+            x = (right_bound - panel_w - 4.0).max(4.0);
+        }
+        let mut y = anchor.bottom() + 2.0;
+        if y + panel_h > bottom_bound - 4.0 {
+            y = (anchor.y - panel_h - 2.0).max(4.0);
+        }
+        let panel = Rect::new(x, y, panel_w, panel_h);
+        let mut rows = Vec::new();
+        let mut ry = panel.y + 24.0;
+        for rel in &models {
+            let rr = Rect::new(panel.x + 6.0, ry, panel.w - 12.0, row_h - 3.0);
+            rows.push((rel.clone(), rr));
+            ry += row_h;
+        }
+        self.mesh_picker = Some(MeshPickerState {
+            entity,
+            anchor,
+            panel,
+            rows,
+            scroll: 0.0,
+            content_h: 24.0 + models.len() as f32 * row_h,
+            models,
+        });
+    }
+
+    /// 弹窗鼠标按下命中：返回 true 表示本次按下已被弹窗消费（不再触发字段编辑）。
+    fn mesh_picker_click(&mut self, stamp: &str, mouse: Vec2) -> bool {
+        let Some(st) = self.mesh_picker.clone() else {
+            return false;
+        };
+        if let Some((rel, _)) = st
+            .rows
+            .iter()
+            .find(|(_, r)| r.contains(mouse) && st.panel.contains(r.center()))
+        {
+            let entity = st.entity;
+            let rel = rel.clone();
+            self.choose_mesh_model(stamp, entity, &rel);
+            return true;
+        }
+        if !st.panel.contains(mouse) {
+            self.mesh_picker = None;
+        }
+        true
+    }
+
+    /// 把选中的模型路径真实写入 Mesh 组件（volume=obj / segment=项目相对路径）。
+    fn choose_mesh_model(&mut self, stamp: &str, entity: EntityId, rel: &str) {
+        let norm = rel.replace('\\', "/");
+        let ext = std::path::Path::new(&norm)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if ext == "obj" {
+            self.entity_execute(
+                stamp,
+                EntityCommand::SetComponentProp {
+                    entity,
+                    kind: ComponentKind::Mesh,
+                    index: 0,
+                    field: "volume".to_string(),
+                    value: FieldValue::Text("obj".to_string()),
+                },
+            );
+        }
+        self.entity_execute(
+            stamp,
+            EntityCommand::SetComponentProp {
+                entity,
+                kind: ComponentKind::Mesh,
+                index: 0,
+                field: "segment".to_string(),
+                value: FieldValue::Text(norm.clone()),
+            },
+        );
+        self.mesh_picker = None;
+        self.scene_dirty = true;
+        self.save_entity_scene(stamp);
+        eprintln!("[mesh-pick] entity={entity:?} segment={norm}");
+        self.log(
+            stamp,
+            LogLevel::Ok,
+            &format!("Mesh 模型路径已写入：{norm}（Ctrl+S 可再次保存）"),
+        );
+    }
+
+    /// 绘制 Mesh 模型选择弹窗（在检查器裁剪之外、所有面板之上）。
+    fn draw_mesh_picker(&mut self, ui: &mut Ui) {
+        // 选中实体变化/被删除时关闭，避免弹窗指向失效实体。
+        let stale = self
+            .mesh_picker
+            .as_ref()
+            .map(|st| self.entity_selection != Some(st.entity))
+            .unwrap_or(false);
+        if stale {
+            self.mesh_picker = None;
+        }
+        let Some(mut st) = self.mesh_picker.clone() else {
+            return;
+        };
+        // 检查器绘制时设置了内容裁剪；弹窗是跨面板浮层，必须先解除裁剪，
+        // 否则左缘会被检查器内容区切掉。
+        ui.fb.reset_clip();
+        ui.fb.rounded_rect(st.panel, 5.0, BG_PANEL_HEAD);
+        ui.fb.round_outline(st.panel, 5.0, 1.0, BORDER_STRONG);
+        ui.text(
+            st.panel.x + 10.0,
+            st.panel.y + 6.0,
+            "选择模型（写入 Mesh 路径）",
+            11.0,
+            TEXT_DIM,
+        );
+        if st.rows.is_empty() {
+            ui.text(
+                st.panel.x + 10.0,
+                st.panel.y + 30.0,
+                "项目内未发现模型文件（.obj/.fbx/.gltf/.glb）",
+                11.0,
+                TEXT_FAINT,
+            );
+            return;
+        }
+        // 行列表可能比面板高（模型多）：滚轮 + 裁剪，且面板外的行不许被点到。
+        let list_r = Rect::new(
+            st.panel.x + 4.0,
+            st.panel.y + 22.0,
+            st.panel.w - 8.0,
+            st.panel.h - 26.0,
+        );
+        let content_h = st.content_h.max(list_r.h);
+        let mut st_scroll = st.scroll;
+        if list_wheel(ui, list_r, content_h, &mut st_scroll) {
+            // 消费了就重算行位置（`st` 是克隆，写回 self）。
+            let row_h = 22.0;
+            let mut rows = Vec::new();
+            let mut ry = list_r.y + 2.0 - st_scroll;
+            for rel in &st.models {
+                let rr = Rect::new(st.panel.x + 6.0, ry, st.panel.w - 12.0, row_h - 3.0);
+                rows.push((rel.clone(), rr));
+                ry += row_h;
+            }
+            if let Some(st2) = self.mesh_picker.as_mut() {
+                st2.scroll = st_scroll;
+                st2.rows = rows.clone();
+            }
+            st.rows = rows;
+        } else if let Some(st2) = self.mesh_picker.as_mut() {
+            st2.scroll = st_scroll;
+        }
+        ui.fb.set_clip(st.panel);
+        for (rel, r) in &st.rows {
+            if r.bottom() < list_r.y || r.y > list_r.bottom() {
+                continue;
+            }
+            let hover = r.contains(ui.input.mouse) && list_r.contains(ui.input.mouse);
+            if hover {
+                ui.fb.rounded_rect(*r, 3.0, BG_RAISED);
+            }
+            ui.text_ellipsis(
+                r.x + 8.0,
+                r.y + 5.0,
+                r.w - 16.0,
+                rel,
+                11.0,
+                if hover { TEXT } else { TEXT_DIM },
+            );
+        }
+        ui.fb.reset_clip();
+    }
+
+    /// 打开 Project 空白/条目右键菜单（Unity：空白 = Create 子菜单；条目 = 资产操作）。
+    fn open_project_ctx(&mut self, at: Vec2, target: Option<String>) {
+        let (scope, items) = match target {
+            None => (
+                CtxScope::ProjectBlank,
+                vec![
+                    CtxItem::sub(
+                        "新建",
+                        "",
+                        vec![
+                            CtxItem::new("文件夹", "proj_new_folder"),
+                            CtxItem::new("C# 脚本", "proj_new_cs"),
+                            CtxItem::new("BECF 脚本", "proj_new_becf"),
+                            CtxItem::new("Lua 脚本", "proj_new_lua"),
+                            CtxItem::new("Python 脚本", "proj_new_py"),
+                        ],
+                    ),
+                    CtxItem::sep(),
+                    CtxItem::new("从文件夹导入…", "proj_import"),
+                    // 2D 收口（2026-12-14）：单/多文件导入（也可把文件直接拖进本面板）。
+                    CtxItem::new("导入资产文件…", "proj_import_files"),
+                    CtxItem::new("在资源管理器中显示", "proj_reveal_root"),
+                ],
+            ),
+            Some(_) => {
+                // J：预制体条目多一条「实例化到场景」；2D 收口：png 条目多一条
+                // 「创建 Sprite 实体」。其它条目只有常规资产操作。
+                let sel = self.project_sel.clone().unwrap_or_default();
+                let is_prefab = Self::is_prefab_rel(&sel);
+                let ext = std::path::Path::new(&sel)
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let mut items = Vec::new();
+                if is_prefab {
+                    items.push(CtxItem::new("实例化到场景", "proj_instantiate_prefab"));
+                    items.push(CtxItem::sep());
+                }
+                // PNG → Sprite 实体（jpg/bmp/tga 不能做精灵贴图，见教程"支持格式"）。
+                if ext == "png" {
+                    items.push(CtxItem::new("创建 Sprite 实体", "proj_new_sprite"));
+                    items.push(CtxItem::sep());
+                }
+                items.extend([
+                    CtxItem::new("重命名", "proj_rename"),
+                    CtxItem::new("删除", "proj_delete"),
+                    CtxItem::sep(),
+                    CtxItem::new("重新导入", "proj_reimport"),
+                    CtxItem::new("在资源管理器中显示", "proj_reveal"),
+                ]);
+                (CtxScope::ProjectEntry(0), items)
+            }
+        };
+        self.ctx_menu = Some(CtxMenu {
+            scope,
+            anchor: at,
+            items,
+            panel: Rect::new(at.x, at.y, 0.0, 0.0),
+            open_sub: None,
+            sub_panel: Rect::new(at.x, at.y, 0.0, 0.0),
+            opened_frame: self.frame_count,
+        });
+    }
+
+    /// 新建条目的目标目录：选中目录就用它，选中文件则用其父目录，否则项目根。
+    fn project_target_dir(&self) -> String {
+        let Some(sel) = &self.project_sel else {
+            return String::new();
+        };
+        if std::path::Path::new(sel).extension().is_none() {
+            sel.clone()
+        } else {
+            sel.rsplit_once('/')
+                .map(|(dir, _)| dir.to_string())
+                .unwrap_or_default()
+        }
+    }
+
+    fn project_dialog_open(&mut self, kind: ProjectDialogKind) {
+        let mut dir = self.project_target_dir();
+        // 没选中任何目录时新建脚本落到 `scripts/`（AssetDb 的扫描目录之一），
+        // 否则文件写在项目根、面板里看不见（AssetDb 只扫 assets/scenes/scripts/prefabs）。
+        if dir.is_empty() && matches!(kind, ProjectDialogKind::NewScript(_)) {
+            dir = "scripts".to_string();
+        }
+        let (name, target) = match kind {
+            ProjectDialogKind::Rename | ProjectDialogKind::Delete => {
+                let sel = self.project_sel.clone().unwrap_or_default();
+                let name = sel
+                    .rsplit_once('/')
+                    .map(|(_, n)| n.to_string())
+                    .unwrap_or_else(|| sel.clone());
+                (name, sel)
+            }
+            // J：预制体名字默认取实体名（去掉空白/非法字符），落 `prefabs/`。
+            ProjectDialogKind::NewPrefab(entity) => {
+                dir = "prefabs".to_string();
+                let raw = self
+                    .entity_model
+                    .as_ref()
+                    .and_then(|m| m.world.get(entity))
+                    .map(|e| e.name.clone())
+                    .unwrap_or_else(|| "Prefab".to_string());
+                let cleaned: String = raw
+                    .chars()
+                    .map(|c| {
+                        if c.is_alphanumeric() || c == '_' || c == '-' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let stem = if cleaned.trim_matches('_').is_empty() {
+                    "Prefab".to_string()
+                } else {
+                    cleaned
+                };
+                (stem, String::new())
+            }
+            _ => (String::new(), String::new()),
+        };
+        self.project_dialog = Some(ProjectDialog {
+            kind,
+            dir,
+            name,
+            target,
+            error: None,
+        });
+        self.set_editor_text_focused(true);
+    }
+
+    /// 在资源管理器里定位（Unity：Reveal in Explorer / Show in Explorer）。
+    fn project_reveal(&mut self, path: &std::path::Path) {
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("explorer")
+                .arg("/select,")
+                .arg(path)
+                .spawn();
+        }
+        #[cfg(not(windows))]
+        {
+            let dir = if path.is_dir() {
+                path
+            } else {
+                path.parent().unwrap_or(path)
+            };
+            let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+        }
+    }
+
+    /// 弹原生对话框从文件夹导入资产：把支持的源文件复制进 `assets/imported/<文件夹名>/`。
+    ///
+    /// 这是「真导入」而非转换：复制 + 重扫资产库，文件保持原格式（与 Unity 的
+    /// Import New Asset 一样不改源文件；模型/音频的转换流水线仍走既有 `asset_import`）。
+    fn project_import_from_folder(&mut self, stamp: &str) {
+        let Some(root) = self.project_root.clone() else {
+            return;
+        };
+        let Some(src) = crate::folder_picker::pick_folder("选择要导入资产的文件夹", "") else {
+            return;
+        };
+        let Some(name) = src.file_name().map(|n| n.to_string_lossy().to_string()) else {
+            return;
+        };
+        let dst = root.join("assets").join("imported").join(&name);
+        if let Err(e) = std::fs::create_dir_all(&dst) {
+            self.log(stamp, LogLevel::Error, &format!("[project] 创建导入目录失败: {e}"));
+            return;
+        }
+        let mut copied = 0usize;
+        if let Ok(rd) = std::fs::read_dir(&src) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(fname) = p.file_name() else { continue };
+                if std::fs::copy(&p, dst.join(fname)).is_ok() {
+                    copied += 1;
+                }
+            }
+        }
+        self.refresh_project_db();
+        let rel = format!("assets/imported/{name}");
+        self.project_expanded.insert(rel.clone());
+        self.project_sel = Some(rel);
+        self.log(
+            stamp,
+            LogLevel::Ok,
+            &format!("[project] 已导入 {copied} 个文件 → assets/imported/{name}"),
+        );
+    }
+
+    /// 2D 收口（2026-12-14）：**单文件 / 多文件**导入（原生文件对话框）。
+    ///
+    /// 与目录导入同口径：源文件原样复制进 `assets/imported/`（不改源、不转格式），
+    /// 重名自动改名 `name_1.ext`（不静默覆盖用户文件）。返回成功复制的项目相对路径。
+    /// 对外入口（AUTO_UI 验收钩子 `pickfiles` 用）：等价右键「导入资产文件…」。
+    pub(crate) fn open_import_files_dialog(&mut self, stamp: &str) {
+        self.project_import_files_dialog(stamp);
+    }
+
+    fn project_import_files_dialog(&mut self, stamp: &str) {
+        let picked = crate::folder_picker::pick_files(
+            "选择要导入的资产文件",
+            &[
+                ("图片 (PNG/JPG/BMP/TGA)", "*.png;*.jpg;*.jpeg;*.bmp;*.tga"),
+                ("音频 (OGG/WAV)", "*.ogg;*.wav"),
+                ("字体 (TTF/OTF)", "*.ttf;*.otf"),
+                ("模型 (OBJ/GLB/GLTF)", "*.obj;*.glb;*.gltf"),
+                ("所有文件", "*.*"),
+            ],
+        );
+        // 2026-12-14：原生对话框"打开失败"必须打红字（以前一律当取消，静默吞错）。
+        let paths = match picked {
+            Ok(Some(v)) => v,
+            Ok(None) => return,
+            Err(e) => {
+                self.log(
+                    stamp,
+                    LogLevel::Error,
+                    &format!("[project] 打开文件对话框失败：{e}"),
+                );
+                return;
+            }
+        };
+        let out = self.project_import_files(stamp, &paths);
+        if out.is_empty() {
+            self.log(stamp, LogLevel::Warn, "[project] 单文件导入：没有成功复制的文件");
+        }
+    }
+
+    /// 把一组磁盘文件复制进 `assets/imported/`（单文件导入 / 拖拽共用这一条路径）。
+    ///
+    /// 目录会被递归展开（拖整个文件夹 = 目录导入）。返回项目相对路径列表。
+    pub(crate) fn project_import_files(
+        &mut self,
+        stamp: &str,
+        paths: &[PathBuf],
+    ) -> Vec<String> {
+        let Some(root) = self.project_root.clone() else {
+            return Vec::new();
+        };
+        let dst_dir = root.join("assets").join("imported");
+        if let Err(e) = std::fs::create_dir_all(&dst_dir) {
+            self.log(
+                stamp,
+                LogLevel::Error,
+                &format!("[project] 创建导入目录失败: {e}"),
+            );
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+        for p in paths {
+            if p.is_dir() {
+                // 拖文件夹 = 目录导入：整棵子树的文件平铺进同名子目录。
+                let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_string()) else {
+                    continue;
+                };
+                let dir_dst = dst_dir.join(&name);
+                let _ = std::fs::create_dir_all(&dir_dst);
+                if let Ok(rd) = std::fs::read_dir(p) {
+                    for entry in rd.flatten() {
+                        let src = entry.path();
+                        if !src.is_file() {
+                            continue;
+                        }
+                        let Some(fname) = src.file_name() else { continue };
+                        match std::fs::copy(&src, dir_dst.join(fname)) {
+                            Ok(_) => out.push(format!(
+                                "assets/imported/{name}/{}",
+                                fname.to_string_lossy()
+                            )),
+                            Err(e) => failed.push(format!("{}: {e}", src.display())),
+                        }
+                    }
+                }
+                continue;
+            }
+            if !p.is_file() {
+                failed.push(format!("{}: 不存在或不是文件", p.display()));
+                continue;
+            }
+            let Some(fname) = p.file_name().map(|n| n.to_string_lossy().to_string()) else {
+                continue;
+            };
+            // 重名不覆盖：`bird.png` → `bird_1.png`（Unity 也会拒绝静默覆盖）。
+            let stem = std::path::Path::new(&fname)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| fname.clone());
+            let ext = std::path::Path::new(&fname)
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            // L（3D 收口）：不支持的模型格式在**拖入/导入**这一步就红字拒绝，
+            // 不复制进项目、不制造"看起来导进来了其实不能渲染"的假成功。
+            if let Some(hint) = unsupported_model_hint(&ext) {
+                self.log(
+                    stamp,
+                    LogLevel::Error,
+                    &format!("[project] 不支持导入 {fname}：{hint}"),
+                );
+                eprintln!(
+                    "[project-import] reject {} ext={ext}（请转 glTF/OBJ）",
+                    p.display()
+                );
+                continue;
+            }
+            let mut target = dst_dir.join(&fname);
+            let mut n = 1usize;
+            while target.exists() {
+                let alt = if ext.is_empty() {
+                    format!("{stem}_{n}")
+                } else {
+                    format!("{stem}_{n}.{ext}")
+                };
+                target = dst_dir.join(alt);
+                n += 1;
+                if n > 999 {
+                    break;
+                }
+            }
+            match std::fs::copy(p, &target) {
+                Ok(_) => {
+                    // 文本 glTF 的几何常常外挂在同目录 `.bin`：一起搬过来，否则
+                    // `import_model` 解析时会报"缺 .bin"（源目录不在项目里了）。
+                    if ext == "gltf" {
+                        if let Some(src_dir) = p.parent() {
+                            if let Ok(rd) = std::fs::read_dir(src_dir) {
+                                for sib in rd.flatten() {
+                                    let sp = sib.path();
+                                    let is_bin = sp
+                                        .extension()
+                                        .map(|e| e.eq_ignore_ascii_case("bin"))
+                                        .unwrap_or(false);
+                                    if !sp.is_file() || !is_bin {
+                                        continue;
+                                    }
+                                    if let Some(n) = sp.file_name() {
+                                        let _ = std::fs::copy(&sp, dst_dir.join(n));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(name) = target.file_name().map(|n| n.to_string_lossy().to_string())
+                    {
+                        out.push(format!("assets/imported/{name}"));
+                    }
+                }
+                Err(e) => failed.push(format!("{}: {e}", p.display())),
+            }
+        }
+        for f in &failed {
+            self.log(stamp, LogLevel::Error, &format!("[project] 导入失败 {f}"));
+        }
+        if !out.is_empty() {
+            self.refresh_project_db();
+            self.project_expanded.insert("assets/imported".to_string());
+            self.project_sel = out.last().cloned();
+            self.log(
+                stamp,
+                LogLevel::Ok,
+                &format!(
+                    "[project] 已导入 {} 个文件 → assets/imported/（最后一个 {}）",
+                    out.len(),
+                    out.last().cloned().unwrap_or_default()
+                ),
+            );
+            eprintln!("[project-import] files={} first={}", out.len(), out[0]);
+        }
+        out
+    }
+
+    /// 2D 收口（2026-12-14）：新建场景（默认相机 + 落 `scenes/<name>.bscene`
+    /// + 写进 `project.json` 的 `scenes` 列表 + 切到新场景）。
+    ///
+    /// 场景内容与「新建项目」同源：2D 项目给正交主相机（+ 脚手架里的 Sprite 占位节点），
+    /// 3D 项目给主相机 + 平行光。**不改 `main_scene`**：那是打包入口场景，
+    /// 新建一个空场景不应该悄悄改掉出包口径（Unity 的 Build Settings 同理）。
+    pub(crate) fn new_scene(&mut self, stamp: &str, raw_name: &str) -> Result<String, String> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| "未打开项目（没有 project_root）".to_string())?;
+        let stem_raw = raw_name.trim().trim_end_matches(".bscene");
+        let stem: String = stem_raw
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let stem = stem.trim_matches('_').to_string();
+        if stem.is_empty() {
+            return Err("场景名不能为空（只允许字母/数字/下划线/连字符）".to_string());
+        }
+        let rel = format!("scenes/{stem}.bscene");
+        let path = root.join("scenes").join(format!("{stem}.bscene"));
+        if path.exists() {
+            return Err(format!("已存在：{rel}"));
+        }
+        let template = if self.mode_3d { "3d" } else { "2d" };
+        let world = crate::scaffold::default_world_for(template, &stem);
+        crate::scene_io::save_world_to_path(&world, &path)
+            .map_err(|e| format!("写场景失败: {e}"))?;
+        // 写清单的 scenes 列表（append，去重）。
+        if let Err(e) = register_scene_in_manifest(&root, &rel) {
+            self.log(stamp, LogLevel::Warn, &format!("[scene] 写 project.json 失败: {e}"));
+        }
+        // 切到新场景（Unity：新建即打开）。
+        match self.open_scene_path(&path) {
+            Ok(p) => eprintln!("[scene] 新建并打开 {}", p.display()),
+            Err(e) => return Err(format!("已建好 {rel}，但打开失败: {e}")),
+        }
+        self.scene_dirty = false;
+        self.log(
+            stamp,
+            LogLevel::Ok,
+            &format!("[scene] 已新建场景 {rel}（模板 {template}，实体 {} 个）", world.entities.len()),
+        );
+        eprintln!(
+            "[scene] new rel={rel} template={template} entities={}",
+            world.entities.len()
+        );
+        Ok(rel)
+    }
+
+    /// 2D 收口（2026-12-14；2026-12-16 扩格式）：把一张贴图一步变成 Sprite 实体
+    /// （Unity：拖图进场景即 Sprite）。
+    ///
+    /// 只接受能够解码的位图格式：PNG / JPG / JPEG / BMP / TGA。
+    /// WebP / GIF / PSD 及无扩展名文件会被拒——`sprite2d::load_texture` 解不出来，
+    /// 强行建实体只会得到一张空白精灵（还会让 `[sprite] missing=` 计数对不上）。
+    pub(crate) fn create_sprite_from_texture(&mut self, stamp: &str, rel: &str) -> Option<EntityId> {
+        let norm = rel.replace('\\', "/");
+        let ext = std::path::Path::new(&norm)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !sprite_texture_ok(&norm) {
+            self.log(
+                stamp,
+                LogLevel::Error,
+                &format!(
+                    "[sprite] 贴图格式不支持：{norm}（支持 PNG/JPG/JPEG/BMP/TGA；WebP/GIF/PSD 请先转换）"
+                ),
+            );
+            eprintln!("[sprite] unsupported texture ext={ext} rel={norm}");
+            return None;
+        }
+        if self.resolve_project_asset_file(&norm).is_none() {
+            self.log(stamp, LogLevel::Error, &format!("[sprite] 贴图文件不存在：{norm}"));
+            return None;
+        }
+        let stem = std::path::Path::new(&norm)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Sprite".to_string());
+        self.entity_execute(
+            stamp,
+            EntityCommand::CreateEntity {
+                name: stem.clone(),
+                parent: None,
+            },
+        );
+        let id = self.entity_model.as_ref().and_then(|m| m.last_created)?;
+        self.entity_execute(
+            stamp,
+            EntityCommand::AddComponent {
+                entity: id,
+                kind: ComponentKind::Sprite,
+            },
+        );
+        // 贴图路径 + Unity 口径默认值（PPU 100 / 中心轴心 / Default 层 / order 0）。
+        for (field, value) in [
+            ("texture", FieldValue::Text(norm.clone())),
+            ("pixels_per_unit", FieldValue::F32(100.0)),
+            (
+                "pivot",
+                FieldValue::Vec2([0.5, 0.5]),
+            ),
+            ("sorting_layer", FieldValue::Text("Default".to_string())),
+            ("order", FieldValue::I32(0)),
+        ] {
+            self.entity_execute(
+                stamp,
+                EntityCommand::SetComponentProp {
+                    entity: id,
+                    kind: ComponentKind::Sprite,
+                    index: 0,
+                    field: field.to_string(),
+                    value,
+                },
+            );
+        }
+        // 落点：2D 放视口中心（立刻看得见）；3D 放相机前方地面。
+        let pos = if self.mode_3d {
+            self.camera_ground_point(8.0)
+        } else {
+            let (cx, cy) = self.view_center_world_2d();
+            [cx, cy, 0.0]
+        };
+        self.entity_execute(
+            stamp,
+            EntityCommand::SetTransform {
+                entity: id,
+                pos,
+                yaw: 0.0,
+                scale: [1.0, 1.0, 1.0],
+            },
+        );
+        self.select_entity_id(id);
+        self.scene_dirty = true;
+        eprintln!("[sprite] created entity={id:?} texture={norm} pos={pos:?}");
+        self.log(
+            stamp,
+            LogLevel::Ok,
+            &format!("[sprite] 已创建 Sprite 实体「{stem}」贴图 {norm}（PPU 100，Ctrl+S 保存）"),
+        );
+        Some(id)
+    }
+
+    /// 2D 收口（2026-12-14）：双击 png → 贴图预览弹窗（尺寸 + 实际像素 + 透明区）。
+    ///
+    /// 解码走与精灵渲染**同一条**解码器（`png_tex::decode_png`），所以预览里看到的
+    /// 像素就是精灵会画出来的像素；解码失败也给红字，不弹空窗口。
+    fn open_texture_preview(&mut self, stamp: &str, rel: &str) {
+        let Some(path) = self.resolve_project_asset_file(rel) else {
+            self.log(stamp, LogLevel::Error, &format!("[texture] 文件不存在：{rel}"));
+            return;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.log(stamp, LogLevel::Error, &format!("[texture] 读文件失败 {rel}: {e}"));
+                return;
+            }
+        };
+        match becf_assets::import::png_tex::decode_png(&bytes, rel) {
+            Ok(tex) => {
+                let mut px = Vec::with_capacity((tex.width as usize) * (tex.height as usize));
+                for chunk in tex.rgba.chunks_exact(4) {
+                    let a = chunk[3];
+                    if a < 8 {
+                        px.push(0xFF00FF00); // blit 的透明键（整值比较，保留高位）
+                    } else {
+                        // 24 位 0xRRGGBB（`Color` 就是 24 位，高位不参与显示）。
+                        px.push(
+                            ((chunk[0] as u32) << 16)
+                                | ((chunk[1] as u32) << 8)
+                                | (chunk[2] as u32),
+                        );
+                    }
+                }
+                eprintln!("[texture] preview rel={rel} {}x{}", tex.width, tex.height);
+                self.log(
+                    stamp,
+                    LogLevel::Info,
+                    &format!("[texture] 预览 {rel}（{}x{}）", tex.width, tex.height),
+                );
+                self.tex_preview = Some(TexPreview {
+                    rel: rel.to_string(),
+                    w: tex.width,
+                    h: tex.height,
+                    px,
+                    err: None,
+                    armed: false,
+                });
+            }
+            Err(e) => {
+                eprintln!("[texture] decode failed rel={rel} err={e}");
+                self.log(stamp, LogLevel::Error, &format!("[texture] 解码失败 {rel}: {e}"));
+                self.tex_preview = Some(TexPreview {
+                    rel: rel.to_string(),
+                    w: 0,
+                    h: 0,
+                    px: Vec::new(),
+                    err: Some(format!("{e}")),
+                    armed: false,
+                });
+            }
+        }
+    }
+
+    /// 贴图预览弹窗：Esc / 点窗内「关闭」/ 点窗外 都关。返回 true 表示本帧吃掉了输入
+    /// （调用方据此不再往下处理拾取，避免点窗外顺手选中了背后的实体）。
+    fn draw_tex_preview(&mut self, ui: &mut Ui, stamp: &str) -> bool {
+        let Some(mut pv) = self.tex_preview.take() else {
+            return false;
+        };
+        let scr = (ui.fb.width as f32, ui.fb.height as f32);
+        let max_w = (scr.0 - 120.0).max(240.0);
+        let max_h = (scr.1 - 140.0).max(200.0);
+        let (iw, ih) = if pv.w == 0 || pv.h == 0 {
+            (0.0, 0.0)
+        } else {
+            let s = (max_w / pv.w as f32).min(max_h / pv.h as f32).min(4.0);
+            ((pv.w as f32 * s).max(1.0), (pv.h as f32 * s).max(1.0))
+        };
+        let pad = 14.0;
+        let head = 26.0;
+        let foot = 26.0;
+        let w = iw + pad * 2.0;
+        let h = head + ih + foot + pad;
+        let card = Rect::new(
+            ((scr.0 - w) * 0.5).max(8.0),
+            ((scr.1 - h) * 0.5).max(8.0),
+            w,
+            h,
+        );
+        // 遮罩：点窗外即关。分作用域借用 fb，避免与 ui.text* 的 &mut ui 冲突。
+        {
+            let fb = &mut *ui.fb;
+            fb.rect_a(Rect::new(0.0, 0.0, scr.0, scr.1), SHADOW, SHADOW_ALPHA);
+            fb.rounded_rect(card, RADIUS_SM, BG_PANEL);
+            fb.round_outline(card, RADIUS_SM, 1.0, BORDER_STRONG);
+        }
+        let title = if pv.err.is_some() {
+            format!("贴图预览（解码失败）· {}", pv.rel)
+        } else {
+            format!("{} · {}x{}", pv.rel, pv.w, pv.h)
+        };
+        ui.text_ellipsis(card.x + pad, card.y + 7.0, card.w - pad * 2.0, &title, 11.0, TEXT_DIM);
+        if let Some(err) = &pv.err {
+            ui.text_ellipsis(
+                card.x + pad,
+                card.y + head + 8.0,
+                card.w - pad * 2.0,
+                &format!("红字：{err}"),
+                11.0,
+                ERR,
+            );
+        } else if !pv.px.is_empty() {
+            // 棋盘格底 + 贴图（洋红键控掉透明，露出棋盘格 = 一眼看出哪块是透明的）。
+            let img = Rect::new(card.x + pad, card.y + head, iw, ih);
+            let sq = 8.0;
+            let fb = &mut *ui.fb;
+            let mut y = img.y;
+            while y < img.bottom() {
+                let mut x = img.x;
+                while x < img.right() {
+                    let dark = ((x - img.x) / sq).floor() as i32 + ((y - img.y) / sq).floor() as i32;
+                    fb.rect(
+                        Rect::new(
+                            x,
+                            y,
+                            sq.min(img.right() - x),
+                            sq.min(img.bottom() - y),
+                        ),
+                        if dark % 2 == 0 {
+                            0x3A3A3E
+                        } else {
+                            0x4A4A4E
+                        },
+                    );
+                    x += sq;
+                }
+                y += sq;
+            }
+            fb.blit(img, &pv.px, pv.w as usize, pv.h as usize);
+            drop(fb);
+        }
+        let btn = Rect::new(card.right() - pad - 62.0, card.bottom() - foot, 62.0, 20.0);
+        let hover = btn.contains(ui.input.mouse);
+        ui.fb
+            .rounded_rect(btn, RADIUS_SM, if hover { BG_HOVER } else { BG_RAISED });
+        ui.text(btn.x + 16.0, btn.y + 3.0, "关闭 (Esc)", 11.0, TEXT_DIM);
+        // P1（2026-12-14）：开窗那一帧不吃「点窗外」。
+        // 项目面板在本帧里先于覆盖层绘制，双击 png 刚把 tex_preview 置上时
+        // `mouse_pressed[0]` 还是那次双击的按下，且鼠标正停在项目面板（卡片外），
+        // 不加这个门控弹窗会在同一帧把自己关掉（现象：贴图预览闪一帧就消失）。
+        let click_out = pv.armed && ui.input.mouse_pressed[0] && !card.contains(ui.input.mouse);
+        let click_btn = ui.input.mouse_pressed[0] && hover;
+        let esc = ui.input.just_pressed(Key::Escape);
+        if !(click_out || click_btn || esc) {
+            pv.armed = true;
+            self.tex_preview = Some(pv);
+        } else {
+            eprintln!("[texture] preview closed rel={}", pv.rel);
+            // 同一条关闭也落到编辑器控制台：用户报「闪一下」时能直接在控制台对上日志。
+            let why = if click_btn {
+                "点「关闭」"
+            } else if esc {
+                "Esc"
+            } else {
+                "点窗外"
+            };
+            self.log(
+                stamp,
+                LogLevel::Info,
+                &format!("[texture] 关闭贴图预览 {rel}（{why}）", rel = pv.rel),
+            );
+        }
+        true
+    }
+
+    // ── 帮助 → 教程（2026-12-14）：唯一真源 = `crate::guides` 内嵌的 docs/*.md ─────
+
+    /// 打开教程面板：默认选第一条；键盘焦点交给面板（搜索框吃 `Input::text`，
+    /// 与脚本编辑器同一条输入通道，不新造键盘路径）。
+    ///
+    /// `pub(crate)`：`BECF_EDITOR_AUTO_UI` 的 `guides` op 用它做取证入口
+    /// （等价于人工点「帮助 → 教程」）。
+    pub(crate) fn open_guide_panel(&mut self, stamp: &str) {
+        if crate::guides::GUIDES.is_empty() {
+            self.log(stamp, LogLevel::Warn, "[guide] 内嵌教程为空（编译期 include_str! 未命中）");
+            return;
+        }
+        self.guide_panel = Some(GuidePanel {
+            sel: 0,
+            scroll: 0.0,
+            list_scroll: 0.0,
+            query: String::new(),
+            age: 0,
+            cache_key: (usize::MAX, i32::MIN),
+            lines: Vec::new(),
+        });
+        self.set_editor_text_focused(true);
+        eprintln!(
+            "[guide] panel open guides={} first={}",
+            crate::guides::GUIDES.len(),
+            crate::guides::GUIDES[0].id
+        );
+        self.log(
+            stamp,
+            LogLevel::Info,
+            "帮助 → 教程：已打开（正文与 becf.exe --guide 是同一份内嵌文档）",
+        );
+    }
+
+    /// 搜索过滤：id 或标题命中（大小写不敏感）。空查询 = 全部。
+    fn guide_filtered(query: &str) -> Vec<usize> {
+        let q = query.trim().to_lowercase();
+        crate::guides::GUIDES
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| {
+                q.is_empty()
+                    || g.id.to_lowercase().contains(&q)
+                    || g.title.to_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// 行内标记清理：`**粗体**` / `` `代码` `` / `[文字](链接)` 只留文字。
+    ///
+    /// 面板是纯行级渲染（不引外部 Markdown 库），但**不能把 `**`/`#` 原样吐出来**，
+    /// 所以这里的唯一职责就是把这些标记字符吃掉。
+    fn guide_inline(s: &str) -> String {
+        let cs: Vec<char> = s.chars().collect();
+        let mut out = String::with_capacity(s.len());
+        let mut i = 0;
+        while i < cs.len() {
+            match cs[i] {
+                // `**…**`：丢掉成对的星号，保留单个 `*`（避免吃掉 `2*3`）。
+                '*' if i + 1 < cs.len() && cs[i + 1] == '*' => {
+                    i += 2;
+                }
+                // 行内代码的反引号：只去标记，留文字。
+                '`' => {
+                    i += 1;
+                }
+                // 图片 `![alt](路径)`：面板不画图，丢掉 `!` 按链接处理（只留 alt 文字）。
+                '!' if i + 1 < cs.len() && cs[i + 1] == '[' => {
+                    i += 1;
+                }
+                '[' => match cs[i + 1..].iter().position(|c| *c == ']') {
+                    Some(rel) => {
+                        let close = i + 1 + rel;
+                        let text: String = cs[i + 1..close].iter().collect();
+                        let mut j = close + 1;
+                        if j < cs.len() && cs[j] == '(' {
+                            if let Some(rp) = cs[j + 1..].iter().position(|c| *c == ')') {
+                                j = j + 1 + rp + 1;
+                            }
+                        }
+                        out.push_str(&text);
+                        i = j;
+                    }
+                    None => {
+                        out.push('[');
+                        i += 1;
+                    }
+                },
+                c => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    fn guide_style_size(style: GuideStyle) -> f32 {
+        match style {
+            GuideStyle::H1 => FS_LG,
+            GuideStyle::H2 => FS_MD,
+            GuideStyle::H3 => FS_BASE,
+            GuideStyle::Body | GuideStyle::List => 11.5,
+            GuideStyle::Code | GuideStyle::Quote => FS_SM,
+            GuideStyle::Gap | GuideStyle::Rule => FS_XS,
+        }
+    }
+
+    fn guide_line_h(style: GuideStyle) -> f32 {
+        match style {
+            GuideStyle::H1 => 24.0,
+            GuideStyle::H2 => 21.0,
+            GuideStyle::H3 => 18.0,
+            GuideStyle::Code | GuideStyle::Quote => 15.0,
+            GuideStyle::Gap => 9.0,
+            GuideStyle::Rule => 11.0,
+            _ => 16.0,
+        }
+    }
+
+    /// Markdown 原文 → 折好的渲染行（行级处理；`width` 是正文可用宽度）。
+    ///
+    /// 支持：`#`/`##`/`###` 标题（分级字号 + 伪加粗）、`-`/`1.` 列表（缩进 + 圆点）、
+    /// ``` 代码块（等宽色块）、`>` 引用、`|` 表格行、`---` 分隔线；其余按段落折行。
+    fn guide_render(text: &str, width: f32, ui: &mut Ui) -> Vec<GuideLine> {
+        let mut out: Vec<GuideLine> = Vec::new();
+        let mut in_code = false;
+        for raw in text.lines() {
+            let cleaned = strip_html_comments(raw);
+            let line = cleaned.trim_end();
+            let t = line.trim_start();
+            if t.starts_with("```") {
+                in_code = !in_code;
+                continue; // 围栏本身不画，代码块靠底色区分
+            }
+            if in_code {
+                // 代码块保留原始缩进（`line` 未 trim_start）。
+                guide_push_lines(&mut out, line, GuideStyle::Code, 0.0, "", width, ui);
+                continue;
+            }
+            if t.is_empty() {
+                out.push(GuideLine {
+                    text: String::new(),
+                    style: GuideStyle::Gap,
+                    indent: 0.0,
+                    marker: String::new(),
+                });
+                continue;
+            }
+            // 教程里留的截图占位注释不该出现在面板里。
+            if t.starts_with("<!--") {
+                continue;
+            }
+            // 标题：`# ` / `## ` / `### ` / `#### `。
+            let hashes = t.chars().take_while(|c| *c == '#').count();
+            if (1..=4).contains(&hashes) {
+                let rest: String = t.chars().skip(hashes).collect();
+                if rest.starts_with(' ') {
+                    let style = match hashes {
+                        1 => GuideStyle::H1,
+                        2 => GuideStyle::H2,
+                        _ => GuideStyle::H3,
+                    };
+                    guide_push_lines(
+                        &mut out,
+                        &Self::guide_inline(rest.trim()),
+                        style,
+                        0.0,
+                        "",
+                        width,
+                        ui,
+                    );
+                    continue;
+                }
+            }
+            // 分隔线。
+            if t == "---" || t == "***" || t == "___" {
+                out.push(GuideLine {
+                    text: String::new(),
+                    style: GuideStyle::Rule,
+                    indent: 0.0,
+                    marker: String::new(),
+                });
+                continue;
+            }
+            // 无序列表。
+            if t.starts_with("- ") || t.starts_with("* ") || t.starts_with('+') {
+                let body = if t.starts_with('+') && !t.starts_with("+ ") {
+                    &t[1..]
+                } else {
+                    &t[2..]
+                };
+                guide_push_lines(
+                    &mut out,
+                    &Self::guide_inline(body.trim()),
+                    GuideStyle::List,
+                    10.0,
+                    "•",
+                    width,
+                    ui,
+                );
+                continue;
+            }
+            // 有序列表：`1. xxx`。
+            let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                let rest: String = t.chars().skip(digits.len()).collect();
+                if rest.starts_with(". ") {
+                    let marker = format!("{digits}.");
+                    guide_push_lines(
+                        &mut out,
+                        &Self::guide_inline(rest[2..].trim()),
+                        GuideStyle::List,
+                        10.0,
+                        &marker,
+                        width,
+                        ui,
+                    );
+                    continue;
+                }
+            }
+            // 引用块。
+            if t.starts_with("> ") {
+                let body = Self::guide_inline(t[2..].trim());
+                if body.trim().is_empty() {
+                    continue; // 整行只有一个已被抹掉的 HTML 注释
+                }
+                guide_push_lines(&mut out, &body, GuideStyle::Quote, 12.0, "", width, ui);
+                continue;
+            }
+            // 表格行：`| a | b |` → 单元格用两个空格分隔；`---` 分隔行丢掉。
+            if t.starts_with('|') {
+                let cells: Vec<&str> = t.trim_matches('|').split('|').map(str::trim).collect();
+                let is_sep = !cells.is_empty()
+                    && cells
+                        .iter()
+                        .all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' '));
+                if is_sep {
+                    continue;
+                }
+                let joined = cells
+                    .iter()
+                    .map(|c| Self::guide_inline(c))
+                    .collect::<Vec<_>>()
+                    .join("   ");
+                guide_push_lines(&mut out, &joined, GuideStyle::Quote, 8.0, "", width, ui);
+                continue;
+            }
+            // 普通段落。
+            guide_push_lines(
+                &mut out,
+                &Self::guide_inline(t),
+                GuideStyle::Body,
+                0.0,
+                "",
+                width,
+                ui,
+            );
+        }
+        out
+    }
+
+    /// 教程面板（模态）：左列表 + 右正文 + 顶部搜索框；Esc / 关闭按钮 收起。
+    ///
+    /// 返回 true 表示这一帧面板存在（调用方据此不再往下处理视口拾取）。
+    fn draw_guide_panel(&mut self, ui: &mut Ui, _stamp: &str) -> bool {
+        let Some(mut p) = self.guide_panel.take() else {
+            return false;
+        };
+        p.age = p.age.saturating_add(1);
+        // `age <= 1` 的帧不响应鼠标：打开面板那一下的按下事件还在同一帧里，
+        // 否则"点菜单 → 面板刚建好就被自己的 click_out/行点击 吃掉"。
+        let mouse_ok = p.age > 1;
+        let scr = (ui.fb.width as f32, ui.fb.height as f32);
+        let w = (scr.0 * 0.76).clamp(760.0, (scr.0 - 48.0).max(760.0));
+        let h = (scr.1 * 0.82).clamp(440.0, (scr.1 - 48.0).max(440.0));
+        let card = Rect::new(
+            ((scr.0 - w) * 0.5).max(6.0),
+            ((scr.1 - h) * 0.5).max(6.0),
+            w,
+            h,
+        );
+        let head_h = 30.0;
+        let search_h = 24.0;
+        let foot_h = 22.0;
+        let left_w = 216.0;
+        let pad = 12.0;
+        let col_y = card.y + head_h + 6.0 + search_h + 8.0;
+        let col_h = (card.bottom() - foot_h - 8.0 - col_y).max(60.0);
+        let list_r = Rect::new(card.x + pad, col_y, left_w, col_h);
+        let body_r = Rect::new(
+            list_r.right() + 10.0,
+            col_y,
+            (card.right() - pad) - (list_r.right() + 10.0),
+            col_h,
+        );
+
+        // ---- 输入（先吃键，再画）----
+        // 搜索框：复用脚本编辑器那条 `Input::text` 通道（`\u{8}` 是退格）。
+        let q_before = p.query.clone();
+        for c in ui.input.text.chars() {
+            if c == '\u{8}' {
+                p.query.pop();
+            } else if !c.is_control() {
+                p.query.push(c);
+            }
+        }
+        if p.query != q_before {
+            p.list_scroll = 0.0;
+        }
+        let filtered = Self::guide_filtered(&p.query);
+        if !filtered.is_empty() && !filtered.contains(&p.sel) {
+            p.sel = filtered[0];
+            p.scroll = 0.0;
+        }
+        // ↑↓ 切条目（列表可见时才响应，避免与搜索框打字冲突）。
+        if !filtered.is_empty() {
+            let pos = filtered.iter().position(|i| *i == p.sel).unwrap_or(0);
+            if ui.input.just_pressed(Key::Down) && pos + 1 < filtered.len() {
+                p.sel = filtered[pos + 1];
+                p.scroll = 0.0;
+            }
+            if ui.input.just_pressed(Key::Up) && pos > 0 {
+                p.sel = filtered[pos - 1];
+                p.scroll = 0.0;
+            }
+        }
+
+        // ---- 底板 ----
+        {
+            let fb = &mut *ui.fb;
+            fb.rect_a(Rect::new(0.0, 0.0, scr.0, scr.1), SHADOW, SHADOW_ALPHA);
+            fb.rounded_rect(card, RADIUS, BG_PANEL);
+            fb.round_outline(card, RADIUS, 1.0, BORDER_STRONG);
+            fb.rect_xywh(card.x, card.y, card.w, head_h, BG_PANEL_HEAD);
+        }
+        let title = format!("教程 · {} 条（与 becf.exe --guide 同源）", crate::guides::GUIDES.len());
+        ui.text_ellipsis(card.x + pad, card.y + 8.0, card.w - pad * 2.0 - 80.0, &title, FS_BASE, TEXT);
+        // 关闭按钮（右上角）。
+        let close_r = Rect::new(card.right() - pad - 62.0, card.y + 5.0, 62.0, 20.0);
+        let close_hover = close_r.contains(ui.input.mouse);
+        ui.fb.rounded_rect(
+            close_r,
+            RADIUS_SM,
+            if close_hover { BG_HOVER } else { BG_RAISED },
+        );
+        ui.text(close_r.x + 9.0, close_r.y + 4.0, "关闭 (Esc)", FS_SM, TEXT_DIM);
+
+        // 搜索框。
+        let search_r = Rect::new(card.x + pad, card.y + head_h + 6.0, left_w, search_h);
+        ui.fb.rounded_rect(search_r, RADIUS_SM, BG_INPUT);
+        ui.fb.round_outline(search_r, RADIUS_SM, 1.0, BORDER);
+        let shown = if p.query.is_empty() {
+            "搜索 id / 标题…".to_string()
+        } else {
+            p.query.clone()
+        };
+        ui.text_ellipsis(
+            search_r.x + 8.0,
+            search_r.y + 6.0,
+            search_r.w - 14.0,
+            &shown,
+            FS_SM,
+            if p.query.is_empty() { TEXT_FAINT } else { TEXT },
+        );
+        ui.text(
+            search_r.right() - 44.0,
+            search_r.y + 6.0,
+            &format!("{}/{}", filtered.len(), crate::guides::GUIDES.len()),
+            FS_SM,
+            TEXT_FAINT,
+        );
+
+        // ---- 左侧列表 ----
+        let row_h = 40.0;
+        let content_h = filtered.len() as f32 * row_h;
+        list_wheel(ui, list_r, content_h, &mut p.list_scroll);
+        let max_list = (content_h - list_r.h).max(0.0);
+        p.list_scroll = p.list_scroll.clamp(0.0, max_list);
+        {
+            let fb = &mut *ui.fb;
+            fb.rounded_rect(list_r, RADIUS_SM, BG_RAISED);
+            fb.round_outline(list_r, RADIUS_SM, 1.0, BORDER);
+            fb.set_clip(list_r);
+        }
+        let mut ry = list_r.y + 4.0 - p.list_scroll;
+        for &gi in &filtered {
+            let g = &crate::guides::GUIDES[gi];
+            let rr = Rect::new(list_r.x + 1.0, ry, list_r.w - 2.0, row_h - 4.0);
+            let hov = rr.contains(ui.input.mouse) && list_r.contains(ui.input.mouse);
+            let sel = gi == p.sel;
+            if sel {
+                ui.fb.rounded_rect(rr, RADIUS_SM, BG_ACTIVE);
+                ui.fb.rect_xywh(rr.x, rr.y, 2.0, rr.h, ACCENT);
+            } else if hov {
+                ui.fb.rounded_rect(rr, RADIUS_SM, BG_HOVER);
+            }
+            ui.text(rr.x + 10.0, rr.y + 4.0, g.id, FS_XS, if sel { ACCENT } else { TEXT_FAINT });
+            ui.text_ellipsis(
+                rr.x + 10.0,
+                rr.y + 17.0,
+                rr.w - 18.0,
+                g.title,
+                FS_SM,
+                if sel { TEXT } else { TEXT_DIM },
+            );
+            if hov && mouse_ok && ui.input.mouse_pressed[0] {
+                p.sel = gi;
+                p.scroll = 0.0;
+            }
+            ry += row_h;
+        }
+        ui.fb.reset_clip();
+        if filtered.is_empty() {
+            ui.text(
+                list_r.x + 12.0,
+                list_r.y + 12.0,
+                "没有匹配的教程",
+                FS_SM,
+                TEXT_FAINT,
+            );
+        }
+
+        // ---- 右侧正文 ----
+        let browse = &crate::guides::GUIDES[p.sel.min(crate::guides::GUIDES.len() - 1)];
+        let text_w = (body_r.w - pad * 2.0).max(80.0);
+        let key = (p.sel, text_w as i32);
+        if p.cache_key != key {
+            p.lines = Self::guide_render(browse.body, text_w, ui);
+            p.cache_key = key;
+        }
+        let total_h: f32 = p.lines.iter().map(|l| Self::guide_line_h(l.style)).sum();
+        list_wheel(ui, body_r, total_h, &mut p.scroll);
+        p.scroll = p.scroll.clamp(0.0, (total_h - body_r.h).max(0.0));
+        {
+            let fb = &mut *ui.fb;
+            fb.rounded_rect(body_r, RADIUS_SM, BG_DEEP);
+            fb.round_outline(body_r, RADIUS_SM, 1.0, BORDER);
+            fb.set_clip(body_r);
+        }
+        let mut y = body_r.y + 8.0 - p.scroll;
+        for l in &p.lines {
+            let lh = Self::guide_line_h(l.style);
+            if y + lh < body_r.y {
+                y += lh;
+                continue;
+            }
+            if y > body_r.bottom() {
+                break;
+            }
+            let size = Self::guide_style_size(l.style);
+            let x = body_r.x + pad + l.indent;
+            match l.style {
+                GuideStyle::Gap => {}
+                GuideStyle::Rule => {
+                    ui.fb.rect_xywh(x, y + 4.0, text_w, 1.0, BORDER_STRONG);
+                }
+                GuideStyle::Code => {
+                    // 等宽色块：整行底色 + 左侧强调条（字体只有一套，靠底色区分代码）。
+                    ui.fb
+                        .rect_xywh(body_r.x + pad - 4.0, y - 1.0, text_w + 8.0, lh, BG_INPUT);
+                    ui.text(x, y, &l.text, size, 0x9FD8C4);
+                }
+                GuideStyle::Quote => {
+                    ui.fb.rect_xywh(x - 6.0, y - 1.0, 2.0, lh - 2.0, BORDER_STRONG);
+                    ui.text(x, y, &l.text, size, TEXT_MUTED);
+                }
+                GuideStyle::H1 => {
+                    guide_draw_text(ui, x, y + 2.0, &l.text, size, TEXT, true);
+                    ui.fb.rect_xywh(x, y + lh - 5.0, text_w, 1.0, ACCENT);
+                }
+                GuideStyle::H2 => guide_draw_text(ui, x, y + 2.0, &l.text, size, TEXT, true),
+                GuideStyle::H3 => guide_draw_text(ui, x, y + 1.0, &l.text, size, TEXT_DIM, true),
+                GuideStyle::List => {
+                    if !l.marker.is_empty() {
+                        ui.text(x - 10.0, y, &l.marker, size, ACCENT);
+                    }
+                    ui.text(x, y, &l.text, size, TEXT_DIM);
+                }
+                GuideStyle::Body => ui.text(x, y, &l.text, size, TEXT_DIM),
+            }
+            y += lh;
+        }
+        ui.fb.reset_clip();
+
+        // 底部状态行。
+        ui.text_ellipsis(
+            card.x + pad,
+            card.bottom() - 17.0,
+            card.w - pad * 2.0,
+            &format!(
+                "{} · {} · 滚轮滚动 · ↑↓ 切换 · 搜索框输入过滤 · 命令行同源：becf.exe --guide {}",
+                browse.id, browse.title, browse.id
+            ),
+            FS_XS,
+            TEXT_FAINT,
+        );
+
+        // ---- 关闭判定 ----
+        let esc = ui.input.just_pressed(Key::Escape);
+        let click_out = mouse_ok && ui.input.mouse_pressed[0] && !card.contains(ui.input.mouse);
+        let click_close = mouse_ok && ui.input.mouse_pressed[0] && close_hover;
+        let closed = esc || click_out || click_close;
+        if closed {
+            // 焦点还给编辑器：否则 `editor_text_focused` 一直为真，视口键盘被吞。
+            self.set_editor_text_focused(false);
+            eprintln!("[guide] panel closed");
+        } else {
+            self.guide_panel = Some(p);
+        }
+        true
+    }
+
+    /// 2D Scene 视图中心的**世界坐标**（正交相机下 = 视图中心平面点）。
+    fn view_center_world_2d(&self) -> (f32, f32) {
+        match self.editor_camera_descriptor() {
+            Some(cam) => (cam.eye.x, cam.eye.y),
+            None => (0.0, 0.0),
+        }
+    }
+
+    /// Project 面板主体（行、滚动、单击/双击/右键）。
+    fn draw_project_panel(&mut self, ui: &mut Ui, r: Rect, stamp: &str) {
+        let Some(root) = self.project_root.clone() else {
+            return;
+        };
+        let rows = self.project_rows();
+        let total = self.project_db.as_ref().map(|d| d.len()).unwrap_or(0);
+        let title = format!(
+            "{} · {} 个资产 · 右键新建",
+            root.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "项目".to_string()),
+            total
+        );
+        ui.text_ellipsis(r.x, r.y, r.w - 8.0, &title, 10.0, TEXT_FAINT);
+
+        let list = Rect::new(r.x, r.y + 13.0, r.w, (r.h - 14.0).max(1.0));
+        let row_h = 17.0;
+        let view_rows = ((list.h / row_h).floor() as usize).max(1);
+        let max_scroll = rows.len().saturating_sub(view_rows);
+        if self.project_scroll > max_scroll {
+            self.project_scroll = max_scroll;
+        }
+        if list.contains(ui.input.mouse) && ui.input.wheel != 0.0 {
+            let step = if ui.input.wheel > 0.0 { -2isize } else { 2isize };
+            let v = (self.project_scroll as isize + step).clamp(0, max_scroll as isize);
+            self.project_scroll = v as usize;
+        }
+
+        let mut y = list.y;
+        let mut hover_row: Option<ProjectRow> = None;
+        // 记录可见文件行矩形，供下一帧拖放按下命中（目录不参与拖放实例化）。
+        let mut file_rects: Vec<(String, Rect)> = Vec::new();
+        for row in rows.iter().skip(self.project_scroll).take(view_rows) {
+            // 行只在「标签区」响应（不用整行铺满面板宽度）：Unity 里 Project 列表右侧
+            // 是空白区，右键那里出的是 Create 菜单。整行铺满会让空白右键全部落到
+            // 「文件条目菜单」上（重命名/删除），拿不到新建入口。
+            let row_w = (list.w * 0.6).clamp(160.0, 460.0);
+            let rr = Rect::new(list.x, y, row_w, row_h);
+            let hover = rr.contains(ui.input.mouse);
+            let selected = self.project_sel.as_deref() == Some(row.rel.as_str());
+            if selected {
+                ui.fb.rect_a(rr, ACCENT, 26);
+            } else if hover {
+                ui.fb.rect_a(rr, BG_HOVER, 80);
+            }
+            let indent = list.x + 4.0 + row.depth as f32 * 12.0;
+            if row.is_dir {
+                let open = self.project_expanded.contains(&row.rel);
+                ui.text(indent, y + 1.0, if open { "▾" } else { "▸" }, 10.0, TEXT_MUTED);
+                ui.text_ellipsis(
+                    indent + 12.0,
+                    y + 1.0,
+                    list.w - indent - 14.0,
+                    &row.name,
+                    11.0,
+                    TEXT_DIM,
+                );
+            } else {
+                file_rects.push((row.rel.clone(), rr));
+                let (letter, tint) = project_file_badge(&row.name);
+                ui.script_file(Vec2::new(indent + 10.0, y + row_h * 0.5), 14.0, letter, tint);
+                ui.text_ellipsis(
+                    indent + 20.0,
+                    y + 1.0,
+                    list.w - indent - 22.0,
+                    &row.name,
+                    11.0,
+                    TEXT_MUTED,
+                );
+            }
+            if hover {
+                hover_row = Some(row.clone());
+            }
+            y += row_h;
+        }
+        self.project_row_rects = file_rects;
+
+        if let Some(row) = hover_row {
+            if ui.input.mouse_pressed[0] {
+                self.project_sel = Some(row.rel.clone());
+                if row.is_dir {
+                    self.toggle_project_dir(&row.rel);
+                } else if self.is_project_double_click(&row.rel) {
+                    self.open_project_entry(&root, &row.rel, stamp);
+                }
+            }
+            if ui.input.mouse_pressed[1] && self.ctx_menu.is_none() {
+                self.project_sel = Some(row.rel.clone());
+                self.open_project_ctx(ui.input.mouse, Some(row.rel.clone()));
+            }
+        } else if ui.input.mouse_pressed[1] && self.ctx_menu.is_none() && list.contains(ui.input.mouse) {
+            self.project_sel = None;
+            self.open_project_ctx(ui.input.mouse, None);
+        }
+    }
+
+    /// Project 面板模态框（新建文件夹/脚本、重命名、删除确认）。
+    fn draw_project_dialog(&mut self, ui: &mut Ui, screen: Rect, stamp: &str) {
+        let Some(dlg) = self.project_dialog.clone() else {
+            return;
+        };
+        let (title, hint) = match dlg.kind {
+            ProjectDialogKind::NewFolder => ("新建文件夹", "输入文件夹名"),
+            ProjectDialogKind::NewScript(k) => ("新建脚本", k.label()),
+            ProjectDialogKind::Rename => ("重命名", "输入新名字（含扩展名）"),
+            ProjectDialogKind::Delete => ("删除", "此操作不可撤销"),
+            ProjectDialogKind::NewPrefab(_) => {
+                ("另存为预制体", "输入预制体名（落 prefabs/<name>.bscene）")
+            }
+            // 2D 收口：新场景带默认相机（2D = 正交主相机；3D = 主相机 + 平行光）。
+            ProjectDialogKind::NewScene => (
+                "新建场景",
+                "输入场景名（落 scenes/<name>.bscene，自动写进 project.json 场景列表）",
+            ),
+        };
+        let w = 420.0f32;
+        let h = if dlg.error.is_some() { 150.0 } else { 128.0 };
+        let panel = Rect::new(
+            screen.center().x - w * 0.5,
+            screen.center().y - h * 0.5,
+            w,
+            h,
+        );
+        ui.begin_overlay();
+        ui.fb.rect_a(screen, 0x000000, 130);
+        ui.fb.rect_a(panel, BG_PANEL, 255);
+        ui.fb.round_outline(panel, RADIUS_SM, 1.0, BORDER_STRONG);
+        ui.text(panel.x + 16.0, panel.y + 12.0, title, 13.0, TEXT);
+        ui.text(panel.x + 16.0, panel.y + 32.0, hint, 11.0, TEXT_FAINT);
+
+        let mut draft = dlg.name.clone();
+        if !matches!(dlg.kind, ProjectDialogKind::Delete) {
+            let ir = Rect::new(panel.x + 16.0, panel.y + 52.0, panel.w - 32.0, 24.0);
+            ui.fb.rounded_rect(ir, RADIUS_SM, BG_INPUT);
+            ui.fb.round_outline(ir, RADIUS_SM, 1.0, ACCENT);
+            for c in ui.input.text.chars() {
+                if c == '\u{8}' {
+                    draft.pop();
+                } else if !c.is_control() {
+                    draft.push(c);
+                }
+            }
+            ui.text_ellipsis(
+                ir.x + 6.0,
+                ir.y + 5.0,
+                ir.w - 12.0,
+                &format!("{draft}|"),
+                12.0,
+                TEXT,
+            );
+        } else {
+            ui.text_ellipsis(
+                panel.x + 16.0,
+                panel.y + 54.0,
+                panel.w - 32.0,
+                &format!("删除 {} ?", dlg.target),
+                12.0,
+                WARN,
+            );
+        }
+        if let Some(err) = &dlg.error {
+            ui.text_ellipsis(panel.x + 16.0, panel.y + 84.0, panel.w - 32.0, err, 11.0, ERR);
+        }
+        let ok_label = if matches!(dlg.kind, ProjectDialogKind::Delete) {
+            "删除"
+        } else {
+            "确定"
+        };
+        let by = panel.bottom() - 34.0;
+        let ok_r = Rect::new(panel.right() - 176.0, by, 72.0, 22.0);
+        let cancel_r = Rect::new(panel.right() - 96.0, by, 72.0, 22.0);
+        let mut commit = ui.button_named(ok_r, ok_label, Btn::Primary, "project.dialog.ok", true);
+        let mut cancel = ui.button_named(cancel_r, "取消", Btn::Ghost, "project.dialog.cancel", true);
+        if ui.input.just_pressed(Key::Enter) {
+            commit = true;
+        }
+        if ui.input.just_pressed(Key::Escape) {
+            cancel = true;
+        }
+        ui.end_overlay();
+
+        if let Some(d) = self.project_dialog.as_mut() {
+            if !matches!(d.kind, ProjectDialogKind::Delete) {
+                d.name = draft;
+            }
+        }
+        if commit {
+            self.project_confirm_dialog(stamp);
+        } else if cancel {
+            self.project_dialog = None;
+            self.set_editor_text_focused(false);
+        }
+    }
+
+    /// 提交 Project 对话框：新建文件夹/脚本、重命名、删除（全部真实落盘 + 重扫）。
+    fn project_confirm_dialog(&mut self, stamp: &str) {
+        let Some(root) = self.project_root.clone() else {
+            self.project_dialog = None;
+            return;
+        };
+        let Some(dlg) = self.project_dialog.clone() else {
+            return;
+        };
+        let name = dlg.name.trim().to_string();
+        let join_rel = |dir: &str, name: &str| -> String {
+            if dir.is_empty() {
+                name.to_string()
+            } else {
+                format!("{dir}/{name}")
+            }
+        };
+        let to_path = |rel: &str| root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let mut error: Option<String> = None;
+        match dlg.kind {
+            ProjectDialogKind::NewFolder => {
+                if name.is_empty() {
+                    error = Some("名字不能为空".to_string());
+                } else {
+                    let rel = join_rel(&dlg.dir, &name);
+                    match std::fs::create_dir_all(to_path(&rel)) {
+                        Ok(()) => {
+                            self.project_expanded.insert(rel.clone());
+                            self.project_sel = Some(rel.clone());
+                            self.log(stamp, LogLevel::Ok, &format!("[project] 新建文件夹 {rel}"));
+                        }
+                        Err(e) => error = Some(format!("创建失败: {e}")),
+                    }
+                }
+            }
+            ProjectDialogKind::NewScript(kind) => {
+                let stem_raw = if name.is_empty() {
+                    "NewScript".to_string()
+                } else {
+                    name.clone()
+                };
+                let suffix = format!(".{}", kind.ext());
+                let stem = stem_raw
+                    .strip_suffix(&suffix)
+                    .unwrap_or(stem_raw.as_str())
+                    .to_string();
+                let file = format!("{stem}.{}", kind.ext());
+                let rel = join_rel(&dlg.dir, &file);
+                let path = to_path(&rel);
+                if path.exists() {
+                    error = Some(format!("已存在：{rel}"));
+                } else if let Some(parent) = path.parent() {
+                    if let Err(e) = std::fs::create_dir_all(parent) {
+                        error = Some(format!("创建目录失败: {e}"));
+                    } else {
+                        match std::fs::write(&path, kind.template(&stem)) {
+                            Ok(()) => {
+                                self.log(stamp, LogLevel::Ok, &format!("[project] 新建脚本 {rel}"));
+                                self.project_sel = Some(rel.clone());
+                                self.refresh_project_db();
+                                self.script_open_request = Some(path);
+                                self.set_editor_text_focused(true);
+                            }
+                            Err(e) => error = Some(format!("写入失败: {e}")),
+                        }
+                    }
+                }
+            }
+            ProjectDialogKind::Rename => {
+                if name.is_empty() || dlg.target.is_empty() {
+                    error = Some("名字不能为空".to_string());
+                } else {
+                    let dir = dlg
+                        .target
+                        .rsplit_once('/')
+                        .map(|(d, _)| d.to_string())
+                        .unwrap_or_default();
+                    let rel = join_rel(&dir, &name);
+                    if rel == dlg.target {
+                        // 名字没变：直接关掉，不产生无意义 IO。
+                    } else if to_path(&rel).exists() {
+                        error = Some(format!("已存在：{rel}"));
+                    } else {
+                        match std::fs::rename(to_path(&dlg.target), to_path(&rel)) {
+                            Ok(()) => {
+                                self.project_sel = Some(rel.clone());
+                                self.log(
+                                    stamp,
+                                    LogLevel::Ok,
+                                    &format!("[project] 重命名 {} → {}", dlg.target, rel),
+                                );
+                            }
+                            Err(e) => error = Some(format!("重命名失败: {e}")),
+                        }
+                    }
+                }
+            }
+            ProjectDialogKind::Delete => {
+                if !dlg.target.is_empty() {
+                    let path = to_path(&dlg.target);
+                    let res = if path.is_dir() {
+                        std::fs::remove_dir_all(&path)
+                    } else {
+                        std::fs::remove_file(&path)
+                    };
+                    match res {
+                        Ok(()) => {
+                            self.project_sel = None;
+                            self.log(
+                                stamp,
+                                LogLevel::Ok,
+                                &format!("[project] 已删除 {}", dlg.target),
+                            );
+                        }
+                        Err(e) => error = Some(format!("删除失败: {e}")),
+                    }
+                }
+            }
+            // J：把实体子树另存为预制体（真实写盘 + 重扫资产库）。
+            ProjectDialogKind::NewPrefab(entity) => {
+                let stem = if name.is_empty() {
+                    "Prefab".to_string()
+                } else {
+                    name.clone()
+                };
+                let stem = stem.strip_suffix(".bscene").unwrap_or(&stem).to_string();
+                let rel = format!("prefabs/{stem}.bscene");
+                let path = to_path(&rel);
+                if path.exists() {
+                    error = Some(format!("已存在：{rel}"));
+                } else {
+                    let res = self
+                        .entity_model
+                        .as_ref()
+                        .ok_or_else(|| "实体编辑器模型未启用".to_string())
+                        .and_then(|m| m.save_prefab_to(&path, entity));
+                    match res {
+                        Ok(p) => {
+                            self.project_sel = Some(rel.clone());
+                            self.log(
+                                stamp,
+                                LogLevel::Ok,
+                                &format!("[prefab] 已另存为预制体 {rel}（{}）", p.display()),
+                            );
+                            eprintln!("[prefab] save rel={rel} root={}", entity.0);
+                        }
+                        Err(e) => error = Some(format!("保存预制体失败: {e}")),
+                    }
+                }
+            }
+            // 2D 收口：新建场景（默认相机 + 落盘 + 写清单 + 切过去）。
+            ProjectDialogKind::NewScene => {
+                if name.is_empty() {
+                    error = Some("场景名不能为空".to_string());
+                } else {
+                    match self.new_scene(stamp, &name) {
+                        Ok(rel) => {
+                            self.project_sel = Some(rel.clone());
+                            self.refresh_project_db();
+                        }
+                        Err(e) => error = Some(e),
+                    }
+                }
+            }
+        }
+        if let Some(err) = error {
+            if let Some(d) = self.project_dialog.as_mut() {
+                d.error = Some(err);
+            }
+            return;
+        }
+        self.project_dialog = None;
+        self.set_editor_text_focused(self.script_open_request.is_some());
+        self.refresh_project_db();
+    }
+
+    /// 内置脚本编辑器（Unity 之外的增强）：行号、光标、插入/删除/换行、Ctrl+S、
+    /// `.becf/.lua/.py/.cs` 语法高亮、关闭。文件格式与磁盘内容不变，外部 IDE 照常可开。
+    ///
+    /// 保存 `.cs` 后调用既有 C# 预检查（`csharp_precheck::check_list`），
+    /// 错误行就是后端给的 `文件:行:列 消息`，直接显示在状态栏。
+    fn draw_script_editor(&mut self, ui: &mut Ui, screen: Rect, stamp: &str) {
+        // 消费“打开脚本”请求（Project 双击 / 新建脚本）。
+        if let Some(path) = self.script_open_request.take() {
+            match crate::editor_script::CodeBuffer::open(&path) {
+                Ok(buf) => {
+                    eprintln!("[script-editor] 打开 {}", path.display());
+                    self.script_edit = Some(ScriptEditorState {
+                        buf,
+                        hl: crate::editor_script::HighlightState {
+                            in_block_comment: false,
+                            in_string: false,
+                        },
+                        precheck: None,
+                        caret_t: 0.0,
+                        scroll_accum: 0.0,
+                    });
+                    self.set_editor_text_focused(true);
+                }
+                Err(e) => {
+                    self.log(
+                        stamp,
+                        LogLevel::Error,
+                        &format!("[script-editor] 打开 {} 失败: {e}", path.display()),
+                    );
+                }
+            }
+        }
+        let mut want_save = false;
+        let mut want_close = false;
+        {
+        let Some(st) = self.script_edit.as_mut() else {
+            return;
+        };
+
+        let w = (screen.w * 0.62).clamp(560.0, (screen.w - 80.0).max(560.0));
+        let h = (screen.h * 0.68).clamp(360.0, (screen.h - 80.0).max(360.0));
+        let panel = Rect::new(
+            screen.center().x - w * 0.5,
+            screen.center().y - h * 0.5,
+            w,
+            h,
+        );
+        let header_h = 26.0;
+        let status_h = 20.0;
+        let body = Rect::new(
+            panel.x,
+            panel.y + header_h,
+            panel.w,
+            (panel.h - header_h - status_h).max(1.0),
+        );
+        let line_h = 16.0;
+        let fs = 12.0;
+        let gutter = 44.0;
+        let view_h = ((body.h / line_h).floor() as usize).max(1);
+
+        // ---- 输入（模态：先吃键，再画）----
+        let ctrl = ui.input.is_down(Key::Ctrl);
+        want_close = ui.input.just_pressed(Key::Escape);
+        st.caret_t += 0.016;
+        for c in ui.input.text.chars() {
+            if c == '\u{8}' {
+                st.buf.backspace();
+            } else if !c.is_control() {
+                st.buf.insert_char(c);
+            }
+        }
+        if ctrl && ui.input.just_pressed(Key::S) {
+            want_save = true;
+        }
+        if ui.input.just_pressed(Key::Enter) {
+            st.buf.insert_newline();
+        }
+        if ui.input.just_pressed(Key::Delete) {
+            st.buf.delete_forward();
+        }
+        if ui.input.just_pressed(Key::Left) {
+            st.buf.move_left();
+        }
+        if ui.input.just_pressed(Key::Right) {
+            st.buf.move_right();
+        }
+        if ui.input.just_pressed(Key::Up) {
+            st.buf.move_up();
+        }
+        if ui.input.just_pressed(Key::Down) {
+            st.buf.move_down();
+        }
+        // 滚轮 / 点击定位光标
+        // E（2026-12-14）：滚动改为「累计增量 + 精确 clamp」，修三处旧伤：
+        //  1) 旧实现只取 wheel 的**符号**，一次硬跳 3 行，触控板像素级增量被抹平；
+        //  2) 旧上限写 `total_lines()`，滚到底还能继续滚 → 画面越滚越空，
+        //     用户看到的是"滚不动/滚下去没内容"；这里 clamp 到 `total − view_h`；
+        //  3) 旧判定只认正文区 `body`，点在行号槽或贴着标题下沿滚就完全没反应；
+        //     现在整个面板正文带（含行号槽、右侧余量）都吃滚轮。
+        let wheel_zone = Rect::new(panel.x, body.y, panel.w, body.h);
+        if wheel_zone.contains(ui.input.mouse) && ui.input.wheel.abs() > 0.0 {
+            let (s, a) = script_scroll_apply(
+                st.buf.scroll,
+                st.scroll_accum,
+                ui.input.wheel,
+                st.buf.total_lines(),
+                view_h,
+            );
+            st.buf.scroll = s;
+            st.scroll_accum = a;
+        }
+        // E 取证钩子：每帧注入一格滚轮（与真滚轮走同一个 `script_scroll_apply`，
+        // 因此 dump 出来的位置就是用户滚到的位置）。
+        if self.script_wheel_pending.abs() > 0.0 {
+            let one = self.script_wheel_pending.signum();
+            self.script_wheel_pending -= one;
+            let (s, a) = script_scroll_apply(
+                st.buf.scroll,
+                st.scroll_accum,
+                one,
+                st.buf.total_lines(),
+                view_h,
+            );
+            st.buf.scroll = s;
+            st.scroll_accum = a;
+            // 光标跟着滚（否则 `ensure_cursor_visible` 会把 scroll 拉回光标所在的首行）。
+            let cur = (st.buf.scroll + view_h.saturating_sub(1))
+                .min(st.buf.total_lines().saturating_sub(1));
+            st.buf.set_cursor(cur, 0);
+        }
+        if body.contains(ui.input.mouse) && ui.input.mouse_pressed[0] {
+            let line = (st.buf.scroll + ((ui.input.mouse.y - body.y) / line_h) as usize)
+                .min(st.buf.total_lines().saturating_sub(1));
+            let mut col = 0usize;
+            if let Some(text) = st.buf.lines.get(line) {
+                let target = ui.input.mouse.x - (body.x + gutter + 6.0);
+                let mut acc = 0.0f32;
+                for (i, ch) in text.chars().enumerate() {
+                    let adv = ui.text_w(&ch.to_string(), fs);
+                    if acc + adv * 0.5 > target {
+                        break;
+                    }
+                    acc += adv;
+                    col = i + 1;
+                }
+            }
+            st.buf.set_cursor(line, col);
+        }
+        st.buf.ensure_cursor_visible(view_h);
+        // 光标可见后再兜一次上限：`ensure_cursor_visible` 可能把 scroll 推到
+        // 末尾，超过 `total − view_h` 会露空行。
+        let max_scroll = st.buf.total_lines().saturating_sub(view_h);
+        if st.buf.scroll > max_scroll {
+            st.buf.scroll = max_scroll;
+        }
+
+        // ---- 绘制 ----
+        ui.begin_overlay();
+        ui.fb.rect_a(screen, 0x000000, 120);
+        ui.fb.rect_a(panel, BG_PANEL, 255);
+        ui.fb.round_outline(panel, RADIUS_SM, 1.0, BORDER_STRONG);
+
+        let file_name = st
+            .buf
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .unwrap_or_else(|| "未命名".to_string());
+        let dirty = if st.buf.dirty { " ●" } else { "" };
+        let title = format!("{file_name}{dirty}");
+        ui.text(panel.x + 12.0, panel.y + 7.0, &title, 13.0, TEXT);
+        let tx = panel.x + 12.0 + ui.text_w(&title, 13.0) + 10.0;
+        ui.text(tx, panel.y + 9.0, st.buf.lang().display_name(), 10.0, TEXT_FAINT);
+        ui.text(
+            panel.right() - 168.0,
+            panel.y + 9.0,
+            "Ctrl+S 保存 · Esc 关闭",
+            10.0,
+            TEXT_FAINT,
+        );
+        let close_r = Rect::new(panel.right() - 30.0, panel.y + 5.0, 22.0, 18.0);
+        if ui.button_named(close_r, "×", Btn::Ghost, "script.close", true) {
+            want_close = true;
+        }
+
+        // 行号槽
+        ui.fb.rect_a(Rect::new(body.x, body.y, gutter, body.h), BG_INPUT, 255);
+        // 语法高亮：从文件头累计块注释/多行字符串状态，保证滚动后仍然正确
+        let lang = st.buf.lang();
+        let mut hs = crate::editor_script::HighlightState {
+            in_block_comment: false,
+            in_string: false,
+        };
+        let start = st.buf.scroll.min(st.buf.lines.len());
+        for i in 0..start {
+            let _ = crate::editor_script::highlight_line(lang, &st.buf.lines[i], &mut hs);
+        }
+        for row in 0..view_h {
+            let idx = start + row;
+            let Some(text) = st.buf.lines.get(idx).cloned() else {
+                break;
+            };
+            let y = body.y + row as f32 * line_h;
+            ui.text(
+                body.x + 8.0,
+                y + 2.0,
+                &format!("{}", idx + 1),
+                10.0,
+                TEXT_FAINT,
+            );
+            let mut spans = crate::editor_script::highlight_line(lang, &text, &mut hs);
+            spans.sort_by_key(|s| s.start);
+            let base_x = body.x + gutter + 6.0;
+            let mut x = base_x;
+            let mut cursor = 0usize;
+            let char_count = text.chars().count();
+            for sp in &spans {
+                let s = sp.start.min(char_count);
+                let e = sp.end.min(char_count);
+                if e <= s {
+                    continue;
+                }
+                if s > cursor {
+                    let plain: String = text.chars().skip(cursor).take(s - cursor).collect();
+                    ui.text(x, y + 2.0, &plain, fs, TEXT);
+                    x += ui.text_w(&plain, fs);
+                }
+                let piece: String = text.chars().skip(s).take(e - s).collect();
+                let col = match sp.tok {
+                    crate::editor_script::Tok::Keyword => ACCENT,
+                    crate::editor_script::Tok::Str => OK,
+                    crate::editor_script::Tok::Comment => TEXT_FAINT,
+                    crate::editor_script::Tok::Num => WARN,
+                    crate::editor_script::Tok::Type => INFO,
+                    crate::editor_script::Tok::Punct => TEXT_MUTED,
+                };
+                ui.text(x, y + 2.0, &piece, fs, col);
+                x += ui.text_w(&piece, fs);
+                cursor = e;
+            }
+            if cursor < char_count {
+                let rest: String = text.chars().skip(cursor).collect();
+                ui.text(x, y + 2.0, &rest, fs, TEXT);
+            }
+            if idx == st.buf.cursor_line {
+                let pre: String = text.chars().take(st.buf.cursor_col).collect();
+                let cx = base_x + ui.text_w(&pre, fs);
+                let blink = (st.caret_t * 2.0).fract() < 0.6;
+                if blink {
+                    ui.fb.rect_xywh(cx, y + 1.0, 1.5, line_h - 2.0, ACCENT);
+                }
+            }
+        }
+        // 状态栏
+        ui.fb.rect_a(
+            Rect::new(panel.x, panel.bottom() - status_h, panel.w, status_h),
+            0x0a0a0a,
+            255,
+        );
+        ui.text(
+            panel.x + 10.0,
+            panel.bottom() - status_h + 4.0,
+            &st.buf.status_text(),
+            10.0,
+            TEXT_DIM,
+        );
+        if let Some((ok, errors)) = &st.precheck {
+            let msg = if *ok {
+                "C# 预检查通过".to_string()
+            } else {
+                errors
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "C# 预检查失败".to_string())
+            };
+            ui.text_ellipsis(
+                panel.x + 220.0,
+                panel.bottom() - status_h + 4.0,
+                panel.w - 230.0,
+                &msg,
+                10.0,
+                if *ok { OK } else { ERR },
+            );
+        }
+        ui.end_overlay();
+        } // 结束 `script_edit` 的可变借用
+
+        if want_close {
+            self.script_edit = None;
+            self.set_editor_text_focused(false);
+            eprintln!("[script-editor] 关闭");
+            return;
+        }
+        if want_save {
+            let saved = self
+                .script_edit
+                .as_mut()
+                .map(|s| s.buf.save())
+                .unwrap_or_else(|| Ok(()));
+            match saved {
+                Ok(()) => {
+                    let (path, lang) = self
+                        .script_edit
+                        .as_ref()
+                        .map(|s| (s.buf.path.clone(), s.buf.lang()))
+                        .unwrap_or((None, crate::editor_script::Lang::Plain));
+                    self.log(
+                        stamp,
+                        LogLevel::Ok,
+                        &format!(
+                            "[script-editor] 已保存 {}",
+                            path.as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default()
+                        ),
+                    );
+                    // C#：保存后跑既有预检查，错误带 文件:行:列。
+                    if lang == crate::editor_script::Lang::CSharp {
+                        let root: Option<PathBuf> = self.project_root.clone();
+                        let rel: Option<String> = path.as_ref().and_then(|p| {
+                            root.as_ref().and_then(|r| {
+                                p.strip_prefix(r)
+                                    .ok()
+                                    .map(|s| s.to_string_lossy().replace('\\', "/"))
+                            })
+                        });
+                        let result = match (&root, &rel) {
+                            (Some(root), Some(rel)) => crate::csharp_precheck::check_list(
+                                root.as_path(),
+                                std::slice::from_ref(rel),
+                            ),
+                            _ => Err("未打开项目，跳过 C# 预检查".to_string()),
+                        };
+                        if let Some(st) = self.script_edit.as_mut() {
+                            let mut logs: Vec<(LogLevel, String)> = Vec::new();
+                            match result {
+                                Ok(list) => {
+                                    let ok = list.iter().all(|c| c.ok);
+                                    let mut errors = Vec::new();
+                                    for c in &list {
+                                        errors.extend(c.errors.iter().cloned());
+                                    }
+                                    if !ok {
+                                        for e in &errors {
+                                            logs.push((LogLevel::Error, format!("[csharp] {e}")));
+                                        }
+                                    }
+                                    st.precheck = Some((ok, errors));
+                                }
+                                Err(e) => {
+                                    st.precheck = Some((false, vec![e.clone()]));
+                                    logs.push((LogLevel::Warn, format!("[csharp] {e}")));
+                                }
+                            }
+                            for (lv, msg) in logs {
+                                self.log(stamp, lv, &msg);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.log(stamp, LogLevel::Error, &format!("[script-editor] 保存失败: {e}"));
+                }
+            }
+        }
+    }
+
+    fn draw_bottom_content(&mut self, ui: &mut Ui, r: Rect, game: &dyn Game, stamp: &str) {
         let _ = game;
         match self.sel_tab {
             1 => {
@@ -5993,12 +12561,27 @@ impl Editor {
                         LogLevel::Debug => ("DBG", TEXT_FAINT),
                     };
                     ui.text(r.x + 56.0, y, lv, 11.0, c);
-                    ui.text_ellipsis(r.x + 96.0, y, r.w - 96.0, &log.text, 11.0, TEXT_DIM);
+                    // B（2026-12-14）：错误行**整行红字**，不只红标签。
+                    // 之前正文固定 TEXT_DIM，用户扫日志时看不出哪行是脚本炸了。
+                    let text_color = if log.level == LogLevel::Error {
+                        ERR
+                    } else if log.level == LogLevel::Warn {
+                        WARN
+                    } else {
+                        TEXT_DIM
+                    };
+                    ui.text_ellipsis(r.x + 96.0, y, r.w - 96.0, &log.text, 11.0, text_color);
                     y += line_h;
                 }
             }
             0 => {
-                // 项目：本场景真实引用的资源卡片（数据来自 EntityWorld，不另建一套）
+                // 项目：Unity Project 窗口口径的资产树（assets/scenes/scripts/prefabs）。
+                // 树数据复用 asset_db 的递归扫描；未打开项目时退回“本场景引用资源”卡片。
+                self.ensure_project_db();
+                if self.project_db.is_some() {
+                    self.draw_project_panel(ui, r, stamp);
+                    return;
+                }
                 let entries = self.asset_entries();
                 if entries.is_empty() {
                     ui.text(
@@ -6151,34 +12734,151 @@ impl Editor {
         // 视口背景由游戏绘制，这里只画叠加层
         // Play 态按 Unity Game 视图口径：Scene 浮动工具条 / 坐标轴 / 投影标签一律不绘制，
         // 否则会压住游戏 HUD（如示例场景分数行）。
-        if !playing {
-        // 左上浮动工具条
-        let bar = Rect::new(c.x + 10.0, c.y + 10.0, 168.0, 26.0);
-        ui.fb.rounded_rect(bar, RADIUS, BG_PANEL);
-        ui.fb.rect_a(bar, SHADOW, SHADOW_ALPHA);
-        ui.fb.round_outline(bar, 6.0, 1.0, BORDER_STRONG);
-        ui.fb.circle(Vec2::new(bar.x + 14.0, bar.center().y), 3.5, ACCENT);
-        ui.text(bar.x + 24.0, bar.y + 5.0, "本地", 12.0, TEXT_DIM);
-        ui.fb.rect_xywh(bar.x + 62.0, bar.y + 6.0, 1.0, 14.0, BORDER_STRONG);
-        ui.text(bar.x + 72.0, bar.y + 5.0, "吸附", 12.0, if self.snap { TEXT_DIM } else { TEXT_FAINT });
-        let sw = Rect::new(bar.right() - 34.0, bar.y + 6.0, 24.0, 14.0);
-        ui.switch_named(sw, &mut self.snap, "editor.snap_overlay", true);
-        let _ = scene_3d;
-
-        // 右上坐标轴 gizmo
-        let g = Vec2::new(c.right() - 40.0, c.y + 42.0);
-        ui.fb.line(g, g + Vec2::new(0.0, -18.0), ERR);
-        ui.fb.line(g, g + Vec2::new(16.0, 9.0), OK);
-        ui.fb.line(g, g + Vec2::new(-16.0, 9.0), INFO);
-        ui.fb.circle(g, 2.2, TEXT_DIM);
-        ui.text(g.x - 3.0, g.y - 34.0, "X", 10.0, ERR);
-        ui.text(g.x + 18.0, g.y + 6.0, "Y", 10.0, OK);
-        ui.text(g.x - 24.0, g.y + 6.0, "Z", 10.0, INFO);
-
-        // 右下投影模式
-        ui.text_right(c.right() - 12.0, c.bottom() - 18.0, if scene_3d { "透视" } else { "正交" }, 11.0, TEXT_FAINT);
+        // ── Unity 语义中心视图标签：Scene / Game ──────────────────────────────
+        // Edit 恒为 Scene；Play 不自动切，用户点 Game 才进入运行画面。
+        let scene_tab = self.scene_view_active();
+        let game_tab = self.is_game_tab();
+        // 视口世界叠加层（实体 gizmo/方向轴/选框/视锥/碰撞体/提示）是否允许绘制：
+        // 仅 Scene 标签且无浮动弹窗/模态遮挡。停靠面板由 center clip 裁剪。
+        let world_overlay_on = scene_tab && !self.viewport_overlay_blocked();
+        // BECF_GIZMO_DEBUG=1：2D Scene 帧输出一条碰撞线框链路诊断（含外层门控），
+        // 即使下面的 draw_collider_gizmos 因投影 None / wires 空提前返回也能看到原因。
+        if crate::collider_gizmo::debug_enabled() && !scene_3d {
+            self.log_collider_gizmo_frame(scene_tab, world_overlay_on);
+        }
+        // 整条不透明底（300×26）在 Edit/Play、Scene/Game 都绘制，避免直显/HUD 层
+        // 在上一帧画过、本帧条件跳过的区域残留旧像素（历史“一亮一灭”闪烁根因）。
+        // P0-6：Scene 标签条在 2D 视图多放一个「碰撞」线框开关，宽度相应加宽；
+        // Game 标签保持原 300px。
+        let strip_w = if scene_tab && !scene_3d { 362.0 } else { 300.0 };
+        let strip = Rect::new(c.x + 8.0, c.y + 8.0, strip_w, 26.0);
+        ui.fb.rounded_rect(strip, RADIUS, BG_PANEL);
+        ui.fb.rect_a(strip, SHADOW, SHADOW_ALPHA);
+        ui.fb.round_outline(strip, 6.0, 1.0, BORDER_STRONG);
+        let tab_sel = if game_tab { 1 } else { 0 };
+        // P0（2026-12-14）：标签区 Edit/Play 都**可点**（Unity 语义）。enabled 必须恒 true，
+        // 否则 Edit 态点 Game 会被 `tabs_named` 吞掉、点击穿透到视口拾取（现象 2）。
+        let tabs_rect = Rect::new(c.x + 14.0, c.y + 11.0, 112.0, 20.0);
+        let picked = ui.tabs_named(
+            tabs_rect,
+            &["Scene", "Game"],
+            tab_sel,
+            11.0,
+            "vp_scene_game_tabs",
+            true,
+        );
+        // 记录整条标签+底板矩形：视口拾取要用它做"点在这里就 return"的短路，
+        // 免得把切标签的点击当成场景拾取（`未命中场景实体` 的另一半根因）。
+        self.viewport_tab_strip = Some(Rect::new(
+            strip.x,
+            strip.y,
+            strip.w,
+            strip.h,
+        ));
+        // 仅在索引相对上一帧发生变化（真实点击/方向键）时才视为用户主动切换；
+        // 无输入时 tabs_named 原样返回 tab_sel，不能据此重复写标签/置手动标记。
+        if Self::tab_pick_is_user_change(tab_sel, picked) {
+            if picked == 1 {
+                self.viewport_tab = ViewportTab::Game;
+                // Play 中用户手动切标签：Stop 时不再强制还原到 Play 前标签。
+                if self.mode.is_playing() {
+                    self.play_tab_manual_switch = true;
+                }
+            } else if picked == 0 {
+                self.viewport_tab = ViewportTab::Scene;
+                if self.mode.is_playing() {
+                    self.play_tab_manual_switch = true;
+                }
+            }
         }
 
+        if scene_tab {
+            // Scene 标签：本地/吸附工具条（右移到标签之后）。
+            let bar = Rect::new(c.x + 132.0, c.y + 10.0, 168.0, 26.0);
+            ui.fb.circle(Vec2::new(bar.x + 14.0, bar.center().y), 3.5, ACCENT);
+            ui.text(bar.x + 24.0, bar.y + 5.0, "本地", 12.0, TEXT_DIM);
+            ui.fb.rect_xywh(bar.x + 62.0, bar.y + 6.0, 1.0, 14.0, BORDER_STRONG);
+            ui.text(bar.x + 72.0, bar.y + 5.0, "吸附", 12.0, if self.snap { TEXT_DIM } else { TEXT_FAINT });
+            let sw = Rect::new(bar.right() - 34.0, bar.y + 6.0, 24.0, 14.0);
+            ui.switch_named(sw, &mut self.snap, "editor.snap_overlay", true);
+
+            // P0-6：Collider2D 线框开关（仅 2D 视图；环境变量
+            // BECF_EDITOR_COLLIDER_GIZMO=0 优先级更高，会强制关闭）。
+            if !scene_3d {
+                let col_label_x = c.x + 306.0;
+                ui.text(
+                    col_label_x,
+                    c.y + 15.0,
+                    "碰撞",
+                    11.0,
+                    if self.show_collider_gizmo {
+                        TEXT_DIM
+                    } else {
+                        TEXT_FAINT
+                    },
+                );
+                let col_sw = Rect::new(c.x + 334.0, c.y + 16.0, 24.0, 14.0);
+                ui.switch_named(
+                    col_sw,
+                    &mut self.show_collider_gizmo,
+                    "editor.collider_gizmo",
+                    true,
+                );
+            }
+
+            // 右上坐标轴 gizmo（仅 Scene 标签且无浮层遮挡；Game 标签不画任何编辑器叠加）。
+            if world_overlay_on {
+                let g = Vec2::new(c.right() - 40.0, c.y + 42.0);
+                ui.fb.line(g, g + Vec2::new(0.0, -18.0), ERR);
+                ui.fb.line(g, g + Vec2::new(16.0, 9.0), OK);
+                ui.fb.line(g, g + Vec2::new(-16.0, 9.0), INFO);
+                ui.fb.circle(g, 2.2, TEXT_DIM);
+                ui.text(g.x - 3.0, g.y - 34.0, "X", 10.0, ERR);
+                ui.text(g.x + 18.0, g.y + 6.0, "Y", 10.0, OK);
+                ui.text(g.x - 24.0, g.y + 6.0, "Z", 10.0, INFO);
+            }
+
+            // 右下投影模式
+            ui.text_right(c.right() - 12.0, c.bottom() - 18.0, if scene_3d { "透视" } else { "正交" }, 11.0, TEXT_FAINT);
+        } else if game_tab {
+            // Game 标签：仅一个运行状态点，不画 Scene 工具条/坐标轴/gizmo。
+            // Unity 语义：Edit 态预览显示 "Preview"，Play 中显示 "运行中"。
+            let (label, dot) = if playing {
+                ("运行中", OK)
+            } else {
+                ("预览（未运行）", WARN)
+            };
+            ui.fb.circle(Vec2::new(c.x + 140.0, c.y + 21.0), 3.5, dot);
+            ui.text(c.x + 150.0, c.y + 15.0, label, 11.0, TEXT_DIM);
+            // Unity: "No cameras rendering" —— Game 视图找不到主相机时的明确提示，
+            // 不许留一块空白让人以为编辑器坏了。
+            if self.game_view_no_camera {
+                let msg = "No cameras rendering";
+                let tw = ui.text_w(msg, 14.0);
+                ui.text(
+                    c.center().x - tw * 0.5,
+                    c.center().y - 8.0,
+                    msg,
+                    14.0,
+                    TEXT_MUTED,
+                );
+                let hint = "场景里没有启用的主相机（Camera.main）";
+                let hw = ui.text_w(hint, 11.0);
+                ui.text(
+                    c.center().x - hw * 0.5,
+                    c.center().y + 12.0,
+                    hint,
+                    11.0,
+                    TEXT_FAINT,
+                );
+            }
+        }
+        let _ = scene_3d;
+
+        // 视口世界叠加层（选框/gizmo/视锥/碰撞体/提示）：仅 Scene 标签且无浮层遮挡时
+        // 绘制；统一裁剪到中心视口，杜绝箭头/选框压到停靠面板或弹出窗上。
+        if world_overlay_on {
+        ui.fb.set_clip(c);
         // 选中节点包围盒高亮（宿主返回屏幕矩形；未接线时不绘制，避免伪造）。
         if let Some(r) = self.pick_rect {
             ui.fb.round_outline(r, 2.0, 1.5, ACCENT);
@@ -6218,6 +12918,17 @@ impl Editor {
             }
         }
 
+        // 选中相机：Unity Scene 视图口径的 3D 视锥线框（近/远平面 + 四角连线）。
+        // Play 态不画（Game 视图里 Scene gizmo 一律隐藏），诊断原因写进证据 JSON。
+        if playing {
+            self.camera_frustum_drawn = false;
+            self.camera_frustum_reason = "play-mode".to_string();
+        } else if self.entity_model.is_some() {
+            ui.fb.set_clip(c);
+            self.draw_camera_frustum(ui, c);
+            ui.fb.reset_clip();
+        }
+
         // D22：Edit 态给每个带 Rigidbody 的实体画 collider 线框 + 质量读数。
         // Play 态的积分交给主线物理（这里只读不写，绝不在 Edit 态推进）。
         if !self.is_playing() {
@@ -6229,7 +12940,14 @@ impl Editor {
             }
         }
 
+        // P0-6：2D Collider2D 线框（默认常显；trigger 虚线异色、选中加亮、
+        // Play 态按刚体类型着色）。仅 2D 视图；与上面的 3D Rigidbody 线框互不影响。
+        if !scene_3d {
+            self.draw_collider_gizmos(ui, c);
+        }
+
         // 拾取/相机提示（GAP 或最近一次操作结果）。
+        ui.fb.set_clip(c);
         if let Some(hint) = &self.pick_hint {
             let w = (ui.text_w(hint, 11.0) + 20.0).min(c.w - 20.0);
             let hr = Rect::new(c.x + (c.w - w) * 0.5, c.bottom() - 34.0, w, 22.0);
@@ -6237,6 +12955,8 @@ impl Editor {
             ui.fb.round_outline(hr, RADIUS_SM, 1.0, BORDER);
             ui.text_ellipsis(hr.x + 10.0, hr.y + 5.0, hr.w - 20.0, hint, 11.0, TEXT_MUTED);
         }
+        ui.fb.reset_clip();
+        } // if world_overlay_on
 
         // 阻塞错误面板（进入运行前）。
         if let Some(errs) = self.error_modal.clone() {
@@ -6255,10 +12975,8 @@ impl Editor {
 
             let (content_r, max_scroll) = Self::error_modal_content_geometry(mr, line_count);
             self.error_scroll = self.error_scroll.clamp(0.0, max_scroll);
-            if content_r.contains(ui.input.mouse) && ui.input.wheel != 0.0 {
-                self.error_scroll =
-                    (self.error_scroll - ui.input.wheel * 26.0).clamp(0.0, max_scroll);
-            }
+            // H：错误弹窗列表也走共用 `list_wheel`。
+            list_wheel(ui, content_r, max_scroll + content_r.h, &mut self.error_scroll);
 
             ui.fb.set_clip(content_r);
             let mut ey = content_r.y - self.error_scroll;
@@ -6311,6 +13029,465 @@ impl Editor {
 
         // 场景悬停提示
         self.hover_scene = c.contains(ui.input.mouse);
+    }
+
+    /// `BECF_GIZMO_DEBUG=1` 时每帧输出一条碰撞线框链路诊断（字段固定，见
+    /// [`crate::collider_gizmo::debug_enabled`]）。只在 2D Scene 帧调用；
+    /// 只读世界/投影/选择，不推进物理、不改任何状态。
+    fn log_collider_gizmo_frame(&self, scene_tab: bool, overlay_on: bool) {
+        // 编辑器 `frame_count` 在纯渲染帧不递增（实测恒 0），无法与 dump 帧号关联。
+        // 用 overlay 帧序号（每次 draw_overlay 至多 +1）作为诊断帧号。
+        let seq = crate::collider_gizmo::GIZMO_FRAME_SEQ
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let env_on = crate::collider_gizmo::env_enabled();
+        let show = self.show_collider_gizmo;
+        let playing = self.is_playing();
+        let blocked = self.viewport_overlay_block_reason();
+
+        let world = self.editor_entity_world();
+        let snap = crate::projection::current();
+        let selected = self.selection_ids();
+
+        // 选中实体名（世界缺失时为空）。
+        let selected_names: Vec<String> = selected
+            .iter()
+            .filter_map(|id| {
+                world
+                    .and_then(|w| w.get(*id))
+                    .map(|e| format!("{}#{}", e.name, id.as_u64()))
+            })
+            .collect();
+
+        // 收集结果 + 图层集合 + 投影后是否落在视口内。
+        let (
+            wires_n,
+            selected_wires,
+            on_screen,
+            layers,
+            active_visible,
+            hidden_colliders,
+        ) = match world {
+            Some(w) => {
+                let wires =
+                    crate::collider_gizmo::collect_world(w, selected, playing);
+                let selected_wires = wires.iter().filter(|x| x.selected).count();
+
+                let mut layers: Vec<u8> = Vec::new();
+                let mut active_visible = 0usize;
+                // 有碰撞体、却因 active/visible 被 collect_world 跳过的实体：
+                // 这是「Inspector 有字段、画面无线框」的典型运行时断点。
+                let mut hidden_colliders: Vec<String> = Vec::new();
+                for e in &w.entities {
+                    if e.active && e.visible {
+                        active_visible += 1;
+                    } else if !e.colliders2d.is_empty() {
+                        hidden_colliders
+                            .push(format!("{}#{}", e.name, e.id.as_u64()));
+                    }
+                    for c in &e.colliders2d {
+                        if !layers.contains(&c.layer) {
+                            layers.push(c.layer);
+                        }
+                    }
+                }
+
+                let mut on_screen = 0usize;
+                if let Some(s) = snap {
+                    for ww in &wires {
+                        let pts = crate::collider_gizmo::polyline(
+                            &ww.geom,
+                            crate::collider_gizmo::CIRCLE_SEGMENTS,
+                        );
+                        let any_visible = pts.iter().any(|p| {
+                            let sc = crate::projection::world_to_screen(
+                                &s,
+                                [p[0], p[1], 0.0],
+                            );
+                            sc[2] > 0.5
+                        });
+                        if any_visible {
+                            on_screen += 1;
+                        }
+                    }
+                }
+
+                (
+                    wires.len(),
+                    selected_wires,
+                    on_screen,
+                    layers,
+                    active_visible,
+                    hidden_colliders,
+                )
+            }
+            None => (0, 0, 0, Vec::new(), 0, Vec::new()),
+        };
+
+        let (eye, half_h) = match self.editor_camera_descriptor() {
+            Some(cam) => (
+                format!(
+                    "({:.2},{:.2},{:.2})",
+                    cam.eye.x, cam.eye.y, cam.eye.z
+                ),
+                match cam.ortho_half_h {
+                    Some(h) => format!("{h:.3}"),
+                    None => "persp".to_string(),
+                },
+            ),
+            None => ("None".to_string(), "None".to_string()),
+        };
+
+        let snap_s = match snap {
+            Some(s) => format!(
+                "Some(dim={},vp=({:.0},{:.0},{:.0},{:.0}),fb={:.0}x{:.0})",
+                s.dim, s.vp.x, s.vp.y, s.vp.w, s.vp.h, s.fb_w, s.fb_h
+            ),
+            None => "None".to_string(),
+        };
+
+        // 选择一致性（验收用）：`selected=[...]` 是层级高亮 + gizmo 线框读的集合；
+        // `primary`/`inspector` 是 Inspector 与碰撞手柄读的活动实体（同一字段，
+        // 这里同时打两个标签便于 grep）；`hier` 是 legacy 节点下标（model 模式应为
+        // 不被回写的陈旧值，不参与新面板）。`primary_in_set=false` 即选择状态分叉。
+        let primary_name = self
+            .entity_selection
+            .map(|id| self.selection_name(id))
+            .unwrap_or_else(|| "None".to_string());
+        let primary_in_set = self
+            .entity_selection
+            .map(|p| self.entity_selection_set.contains(&p))
+            .unwrap_or(true);
+        let set_first_name = self
+            .entity_selection_set
+            .first()
+            .map(|id| self.selection_name(*id))
+            .unwrap_or_else(|| "None".to_string());
+
+        eprintln!(
+            "[gizmo-debug] f={seq} scene_tab={scene_tab} overlay_on={overlay_on} \
+             blocked={blocked:?} env={env_on} switch={show} playing={playing} \
+             world={} active_visible={active_visible} hidden_colliders={hidden_colliders:?} \
+             snap={snap_s} eye={eye} half_h={half_h} selected={} [{}] wires={wires_n} \
+             selected_wires={selected_wires} on_screen={on_screen} layers={layers:?} \
+             primary={primary_name} inspector={primary_name} set_first={set_first_name} \
+             hier={} primary_in_set={primary_in_set}",
+            if world.is_some() { "Some" } else { "None" },
+            selected.len(),
+            selected_names.join(","),
+            self.sel_hier,
+        );
+    }
+
+    /// P0-6：2D 场景视口的 Collider2D 线框叠加。
+    ///
+    /// 绘制层级：世界网格/精灵之后、chrome 面板之前（由 `draw_overlay` 调用，
+    /// 与选中框/三轴 gizmo 同层）。只读 `editor_entity_world()`，不推进物理、
+    /// 不改组件；几何/配色/虚线切分全部在 [`crate::collider_gizmo`] 纯函数里。
+    ///
+    /// 仅 2D 视图调用（3D 透视下 XY 平面会侧成一条线，无意义）。投影使用
+    /// 渲染端每帧发布的 MVP 快照（`crate::projection`），与画面严格同口径。
+    fn draw_collider_gizmos(&self, ui: &mut Ui, vp: Rect) {
+        if !crate::collider_gizmo::env_enabled() || !self.show_collider_gizmo {
+            return;
+        }
+        let Some(world) = self.editor_entity_world() else {
+            return;
+        };
+        let Some(snap) = crate::projection::current() else {
+            return;
+        };
+        let playing = self.is_playing();
+        let selected = self.selection_ids();
+        let wires = crate::collider_gizmo::collect_world(world, selected, playing);
+        if wires.is_empty() {
+            return;
+        }
+
+        // 绘制侧诊断：实际提交的线段数、与裁剪矩形相交的 wire 数、主选 wire 屏幕 bbox。
+        let dbg_draw = crate::collider_gizmo::debug_enabled();
+        let mut seg_total = 0usize;
+        let mut clip_hit = 0usize;
+        let mut sel_bbox: Option<(f32, f32, f32, f32)> = None;
+        let mut sel_id: u64 = u64::MAX;
+
+        ui.fb.set_clip(vp);
+        for w in &wires {
+            let style = crate::collider_gizmo::style_for(&w.geom, w.selected, playing);
+            let world_pts = crate::collider_gizmo::polyline(
+                &w.geom,
+                crate::collider_gizmo::CIRCLE_SEGMENTS,
+            );
+            let mut screen = Vec::with_capacity(world_pts.len());
+            for p in &world_pts {
+                // 2D 正交投影对 z 不敏感，传 0 即可（与 projection 模块注释一致）。
+                let s = crate::projection::world_to_screen(&snap, [p[0], p[1], 0.0]);
+                screen.push([s[0] as f32, s[1] as f32]);
+            }
+            let n = screen.len();
+            if n < 2 {
+                continue;
+            }
+
+            // 屏幕包围盒 + 与裁剪矩形相交判定（诊断用）。
+            if dbg_draw {
+                let mut mnx = f32::MAX;
+                let mut mny = f32::MAX;
+                let mut mxx = f32::MIN;
+                let mut mxy = f32::MIN;
+                for p in &screen {
+                    mnx = mnx.min(p[0]);
+                    mny = mny.min(p[1]);
+                    mxx = mxx.max(p[0]);
+                    mxy = mxy.max(p[1]);
+                }
+                let intersects = mxx >= vp.x
+                    && mnx <= vp.x + vp.w
+                    && mxy >= vp.y
+                    && mny <= vp.y + vp.h;
+                if intersects {
+                    clip_hit += 1;
+                }
+                if w.selected {
+                    sel_id = w.entity_id;
+                    sel_bbox = Some((mnx, mny, mxx, mxy));
+                }
+            }
+
+            if style.dashed {
+                // 触发器：按屏幕像素步进跳段（虚线相位沿整条折线连续）。
+                let dashes = crate::collider_gizmo::dash_polyline(
+                    &screen,
+                    true,
+                    crate::collider_gizmo::TRIGGER_DASH_PX,
+                    crate::collider_gizmo::TRIGGER_GAP_PX,
+                );
+                for (x1, y1, x2, y2) in dashes {
+                    seg_total += 1;
+                    crate::collider_gizmo::draw_line_alpha(
+                        &mut ui.fb,
+                        [x1, y1],
+                        [x2, y2],
+                        style.thickness,
+                        style.color,
+                        style.alpha,
+                    );
+                }
+            } else {
+                for i in 0..n {
+                    let a = screen[i];
+                    let b = screen[(i + 1) % n];
+                    seg_total += 1;
+                    crate::collider_gizmo::draw_line_alpha(
+                        &mut ui.fb,
+                        a,
+                        b,
+                        style.thickness,
+                        style.color,
+                        style.alpha,
+                    );
+                }
+            }
+
+            if style.corners {
+                // 选中：屏幕包围盒四角 L 形标记（与 pick_rect 角标同口径）。
+                let mut mnx = f32::MAX;
+                let mut mny = f32::MAX;
+                let mut mxx = f32::MIN;
+                let mut mxy = f32::MIN;
+                for p in &screen {
+                    mnx = mnx.min(p[0]);
+                    mny = mny.min(p[1]);
+                    mxx = mxx.max(p[0]);
+                    mxy = mxy.max(p[1]);
+                }
+                let t = crate::collider_gizmo::SELECT_CORNER_PX;
+                let corners = [
+                    (mnx, mny, 1.0, 1.0),
+                    (mxx, mny, -1.0, 1.0),
+                    (mnx, mxy, 1.0, -1.0),
+                    (mxx, mxy, -1.0, -1.0),
+                ];
+                for (cx, cy, sx, sy) in corners {
+                    seg_total += 1;
+                    crate::collider_gizmo::draw_line_alpha(
+                        &mut ui.fb,
+                        [cx, cy],
+                        [cx + sx * t, cy],
+                        style.thickness,
+                        style.color,
+                        style.alpha,
+                    );
+                    seg_total += 1;
+                    crate::collider_gizmo::draw_line_alpha(
+                        &mut ui.fb,
+                        [cx, cy],
+                        [cx, cy + sy * t],
+                        style.thickness,
+                        style.color,
+                        style.alpha,
+                    );
+                }
+            }
+        }
+
+        // P0-6：选中实体的拖拽手柄（AABB 5 个 / 圆 2 个），画在线框之后、UI 之前。
+        self.draw_collider_handles(ui, &snap);
+
+        if dbg_draw {
+            let seq = crate::collider_gizmo::GIZMO_FRAME_SEQ
+                .load(std::sync::atomic::Ordering::Relaxed);
+            match sel_bbox {
+                Some((x0, y0, x1, y1)) => eprintln!(
+                    "[gizmo-draw] f={seq} clip=({:.0},{:.0},{:.0},{:.0}) wires={} \
+                     segs={} clip_hit={} sel_id={sel_id} sel_bbox=({x0:.1},{y0:.1})-({x1:.1},{y1:.1})",
+                    vp.x, vp.y, vp.w, vp.h, wires.len(), seg_total, clip_hit
+                ),
+                None => eprintln!(
+                    "[gizmo-draw] f={seq} clip=({:.0},{:.0},{:.0},{:.0}) wires={} \
+                     segs={} clip_hit={} sel_id=None sel_bbox=None",
+                    vp.x, vp.y, vp.w, vp.h, wires.len(), seg_total, clip_hit
+                ),
+            }
+        }
+
+        if dbg_draw {
+            // 画完立即回读选中框顶边：edge_lit>0 证明线段确实写进当前像素缓冲，
+            // 与 dump PNG 对应坐标一致；若 edge_lit=0 而 segs>0，则是
+            // hud/direct/clip 门控或后续 present/回读覆盖。
+            let fw = ui.fb.width as i32;
+            let fh = ui.fb.height as i32;
+            let mut edge_lit = 0usize;
+            let mut edge_px = 0u32;
+            if let Some((x0, y0, x1, _y1)) = sel_bbox {
+                let y = y0.round() as i32;
+                let xa = x0.round() as i32;
+                let xb = x1.round() as i32;
+                for x in xa..=xb {
+                    if x >= 0 && y >= 0 && x < fw && y < fh {
+                        let px = ui.fb.pixels[(y as usize) * (fw as usize) + x as usize];
+                        let r = (px >> 16) & 0xFF;
+                        let g = (px >> 8) & 0xFF;
+                        let b = px & 0xFF;
+                        if g > 120 && b > 120 && (g as i32 - r as i32) > 20 {
+                            edge_lit += 1;
+                            edge_px = px;
+                        }
+                    }
+                }
+            }
+            let seq = crate::collider_gizmo::GIZMO_FRAME_SEQ
+                .load(std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "[gizmo-pixels] f={seq} hud={} direct={} valid={} edge_lit={} edge_px=0x{edge_px:08X}",
+                ui.fb.hud_overlay_active(),
+                ui.fb.direct_present(),
+                ui.fb.pixels_valid(),
+                edge_lit,
+            );
+        }
+
+        ui.fb.reset_clip();
+    }
+
+    /// P0-6：主选实体的 Collider2D 拖拽手柄。
+    ///
+    /// 仅 Edit 态；世界坐标经 `projection::current()` 同一快照投影（不另写
+    /// unproject）。中心为实心方块，边/半径为空心方块；正在拖拽的手柄放大高亮，
+    /// 禁用碰撞体用暗灰。手柄命中规则见 [`crate::collider_gizmo::hit_handle`]。
+    fn draw_collider_handles(
+        &self,
+        ui: &mut Ui,
+        snap: &crate::projection::ViewSnapshot,
+    ) {
+        if self.is_playing() {
+            return;
+        }
+        let Some(id) = self.entity_selection else {
+            return;
+        };
+        let Some(world) = self.editor_entity_world() else {
+            return;
+        };
+        let Some(e) = world.get(id) else {
+            return;
+        };
+        if e.colliders2d.is_empty() {
+            return;
+        }
+        let active = self.gizmo_drag.as_ref().and_then(|d| d.collider);
+        for (ci, c) in e.colliders2d.iter().enumerate() {
+            let geom = crate::collider_gizmo::ColliderGeom::from_comp(e, c);
+            for h in crate::collider_gizmo::handles_from_geom(&geom) {
+                let s = crate::projection::world_to_screen(snap, [h.world[0], h.world[1], 0.0]);
+                let p = [s[0] as f32, s[1] as f32];
+                let is_active = active.map_or(false, |a| {
+                    a.comp_index == ci && a.kind == h.kind
+                });
+                let (fill, outline, size) = if !c.enabled {
+                    (
+                        becf_core::color::rgb(42, 49, 60),
+                        becf_core::color::rgb(74, 82, 96),
+                        5.0,
+                    )
+                } else if is_active {
+                    (
+                        becf_core::color::rgb(255, 255, 255),
+                        becf_core::color::rgb(255, 255, 255),
+                        9.0,
+                    )
+                } else if h.kind == crate::collider_gizmo::ColliderHandleKind::Center {
+                    (
+                        becf_core::color::rgb(159, 232, 255),
+                        becf_core::color::rgb(14, 34, 48),
+                        7.0,
+                    )
+                } else {
+                    (
+                        becf_core::color::rgb(14, 34, 48),
+                        becf_core::color::rgb(159, 232, 255),
+                        7.0,
+                    )
+                };
+                let half = size * 0.5;
+                let r = Rect::new(p[0] - half, p[1] - half, size, size);
+                ui.fb.rect_a(r, fill, 235);
+                let (x0, y0, x1, y1) = (r.x, r.y, r.right(), r.bottom());
+                let th = 1.2;
+                crate::collider_gizmo::draw_line_alpha(
+                    &mut ui.fb,
+                    [x0, y0],
+                    [x1, y0],
+                    th,
+                    outline,
+                    255,
+                );
+                crate::collider_gizmo::draw_line_alpha(
+                    &mut ui.fb,
+                    [x1, y0],
+                    [x1, y1],
+                    th,
+                    outline,
+                    255,
+                );
+                crate::collider_gizmo::draw_line_alpha(
+                    &mut ui.fb,
+                    [x1, y1],
+                    [x0, y1],
+                    th,
+                    outline,
+                    255,
+                );
+                crate::collider_gizmo::draw_line_alpha(
+                    &mut ui.fb,
+                    [x0, y1],
+                    [x0, y0],
+                    th,
+                    outline,
+                    255,
+                );
+            }
+        }
     }
 
     /// 场景视图中性网格（游戏没有覆盖到的地方露出）
@@ -6413,9 +13590,514 @@ fn validate_drag_against_scene_node(
     Ok(())
 }
 
+/// F（2026-12-14）：顶栏布局（纯函数，可单测）。
+///
+/// 输入实测文字宽度，输出标题可用宽度、Edit/Play 徽标位置、菜单起点与每个
+/// 菜单的 (left, right) 屏幕区间。规则：
+/// - 菜单起点 = `max(150, 66 + 标题宽 + 徽标宽 + 24)`，但不得越入右侧保留区
+///   （`right_reserve`，给帧率/版本留位）；窗口太窄时宁可提前截断标题；
+/// - 标题可用宽度 = 菜单起点 − 66 − 徽标宽 − 24（超宽走 `text_ellipsis`）；
+/// - 徽标紧跟标题实际（截断后）右缘，且与菜单至少留 12px。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TopbarLayout {
+    pub title_x: f32,
+    pub title_avail: f32,
+    pub chip_x: f32,
+    pub chip_w: f32,
+    pub menu_x: f32,
+    /// 每个菜单的 (left, right)；left 含 8px 左内边距。
+    pub menu_rects: Vec<(f32, f32)>,
+}
+
+pub fn topbar_layout(
+    w: f32,
+    title_w: f32,
+    chip_w: f32,
+    menu_widths: &[f32],
+    right_reserve: f32,
+) -> TopbarLayout {
+    const TITLE_X: f32 = 66.0;
+    const MENU_MIN_X: f32 = 150.0;
+    const MENU_GAP: f32 = 18.0;
+    const MENU_PAD: f32 = 8.0;
+    const CHIP_GAP: f32 = 12.0;
+    let menus_total: f32 = menu_widths.iter().sum::<f32>()
+        + MENU_GAP * menu_widths.len().saturating_sub(1) as f32;
+    let desired = (TITLE_X + title_w + chip_w + 24.0).max(MENU_MIN_X);
+    let limit = (w - right_reserve - menus_total).max(MENU_MIN_X);
+    let menu_x = desired.min(limit).max(MENU_MIN_X);
+    let title_avail = (menu_x - TITLE_X - chip_w - 24.0).max(30.0);
+    let chip_x = TITLE_X + title_avail.min(title_w) + CHIP_GAP;
+    let mut rects = Vec::with_capacity(menu_widths.len());
+    let mut mx = menu_x;
+    for mw in menu_widths {
+        rects.push((mx - MENU_PAD, mx - MENU_PAD + *mw + 16.0));
+        mx += *mw + MENU_GAP;
+    }
+    TopbarLayout {
+        title_x: TITLE_X,
+        title_avail,
+        chip_x,
+        chip_w,
+        menu_x,
+        menu_rects: rects,
+    }
+}
+
+/// E（2026-12-14）：脚本编辑器滚轮一帧的推进结果（纯函数，可单测）。
+///
+/// - `wheel` 取自 `Input::wheel`（`app.rs` 已改为帧内累加，单位是"格"）；
+/// - 一格 = 3 行，正向（wheel>0）上滚，负向下滚；
+/// - 小数部分留在 `accum`（触控板像素级增量攒够一行才动，反向能抵掉）；
+/// - 结果 clamp 到 `0..=total_lines − view_h`，滚到底不会露出空行。
+pub fn script_scroll_apply(
+    scroll: usize,
+    accum: f32,
+    wheel: f32,
+    total_lines: usize,
+    view_h: usize,
+) -> (usize, f32) {
+    let mut accum = accum + wheel * 3.0;
+    let whole = accum.trunc();
+    let mut scroll = scroll;
+    if whole != 0.0 {
+        accum -= whole;
+        let max_scroll = total_lines.saturating_sub(view_h);
+        scroll = (scroll as isize - whole as isize).clamp(0, max_scroll as isize) as usize;
+    }
+    (scroll, accum)
+}
+
+/// G：添加组件下拉的滚轮步长（px/格，约 1.6 行）。
+pub const ADD_MENU_WHEEL_PX: f32 = 42.0;
+
+/// H（2026-12-14）：列表面板共用的滚轮处理（吃增量、夹紧、返回是否消费）。
+///
+/// 全编辑器面板统一走它，避免"这个能滚那个不能滚"。
+/// - `rect`：**可滚动区域**（已含裁剪范围；鼠标在这里面滚才生效）；
+/// - `content_h`：内容总高（px）；`view_h = rect.h`；
+/// - `scroll`：偏移（px，向下为正），会被 clamp 到 `0..=content_h − view_h`；
+/// - 返回 `true` 表示本帧消费了这次滚轮（调用方应把后续绘制裁到 `rect`）。
+/// 教程面板的折行辅助：把一段正文按 `width` 折成若干 `GuideLine`。
+///
+/// 首行带标记（列表圆点/序号），续行只保留缩进 + 标记宽度，避免"回行顶格"。
+fn guide_push_lines(
+    out: &mut Vec<GuideLine>,
+    body: &str,
+    style: GuideStyle,
+    indent: f32,
+    marker: &str,
+    width: f32,
+    ui: &mut Ui,
+) {
+    let size = Editor::guide_style_size(style);
+    let marker_w = if marker.is_empty() { 0.0 } else { 14.0 };
+    let avail = (width - indent - marker_w).max(48.0);
+    let wrapped = if body.is_empty() {
+        vec![String::new()]
+    } else {
+        ui.wrap_text(body, avail, size)
+    };
+    for (i, l) in wrapped.into_iter().enumerate() {
+        out.push(GuideLine {
+            text: l,
+            style,
+            indent: indent + marker_w,
+            marker: if i == 0 { marker.to_string() } else { String::new() },
+        });
+    }
+}
+
+/// 编辑器不支持的模型格式 → 引导文案（`None` = 不在拦截名单里，照常导入）。
+///
+/// L（3D 收口）口径：编辑器直读 OBJ / glTF / GLB；FBX 等一律显式拒绝并给转换指引。
+/// 注意命令行（`becf.exe` 的导入子命令）仍能把 FBX 烘成 OBJ，那是打包侧的路径。
+fn unsupported_model_hint(ext: &str) -> Option<&'static str> {
+    match ext {
+        "fbx" => Some(
+            "FBX 不在编辑器直读范围内：请用 Blender File → Export → glTF 2.0（.gltf/.glb）或 Wavefront (.obj) 导出后再导入。",
+        ),
+        "dae" | "3ds" | "blend" | "stl" | "ply" | "step" | "stp" | "iges" | "igs" | "usd"
+        | "usda" | "usdc" | "abc" => Some(
+            "编辑器静态网格只直读 OBJ / glTF / GLB：请先转成 glTF 2.0（.gltf/.glb）或 .obj 再导入。",
+        ),
+        _ => None,
+    }
+}
+
+/// 去掉行内 HTML 注释（`<!-- … -->`，教程里的截图占位就是这种写法）。
+///
+/// 行级渲染不认 HTML，但把 `<!-- SHOT: … -->` 原样吐在正文里会像"坏掉的字"，
+/// 所以整段抹掉；抹完为空的行由调用方直接跳过。
+fn strip_html_comments(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(begin) = rest.find("<!--") {
+        out.push_str(&rest[..begin]);
+        match rest[begin..].find("-->") {
+            Some(end) => rest = &rest[begin + end + 3..],
+            None => {
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 伪加粗：字体只有一套字重，标题用 1px 偏移重绘一遍做出"加粗"观感。
+fn guide_draw_text(ui: &mut Ui, x: f32, y: f32, s: &str, px: f32, c: Color, bold: bool) {
+    ui.text(x, y, s, px, c);
+    if bold {
+        ui.text(x + 0.8, y, s, px, c);
+    }
+}
+
+pub fn list_wheel(ui: &Ui, rect: Rect, content_h: f32, scroll: &mut f32) -> bool {
+    if !rect.contains(ui.input.mouse) || ui.input.wheel.abs() <= 0.0 {
+        return false;
+    }
+    let max_scroll = (content_h - rect.h).max(0.0);
+    let next = (*scroll - ui.input.wheel * LIST_WHEEL_PX).clamp(0.0, max_scroll);
+    *scroll = next;
+    // 即使已到顶/到底也算"消费"：否则滚轮会穿透给下层（视口相机缩放）造成误操作。
+    true
+}
+
+/// 列表滚轮每格的行距（px）。
+pub const LIST_WHEEL_PX: f32 = 36.0;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P1 回归（2026-12-14）：贴图预览弹窗不能「开窗同帧就被自己关掉」。
+    ///
+    /// 真实路径：项目面板（`draw()` 前段）双击 png → `tex_preview = Some(..)`，
+    /// 同一帧末尾的 `draw_tex_preview`（覆盖层段）立刻跑到；这一帧
+    /// `ui.input.mouse_pressed[0]` 还是那次双击的按下、鼠标也还停在项目面板上
+    /// （弹窗卡片之外）→ 修复前 `click_out` 恒真 → 弹窗当帧被丢弃，用户看到
+    /// 「闪一帧就消失」。这里跑真实 `draw_overlay` 帧序列（不是手点）：
+    ///   1. 开窗帧（按下、鼠标在卡片外）→ 必须还在；
+    ///   2. 松手后两帧 → 必须还在；
+    ///   3. 卡片内按下 → 不关；
+    ///   4. 已武装之后在卡片外按下 → 这次才关。
+    #[test]
+    fn texture_preview_survives_its_own_opening_frame() {
+        use crate::input::Input;
+        use crate::ui::UiState;
+        use becf_core::framebuffer::Framebuffer;
+        use becf_core::text::FontSet;
+
+        struct MockGame;
+        impl Game for MockGame {
+            fn update(&mut self, _ctx: &mut crate::game::FrameCtx) {}
+        }
+
+        let mut fb = Framebuffer::new(1180, 800);
+        let mut font = FontSet::load_system();
+        let mut ui_state = UiState::new();
+        let mut editor = Editor::default();
+        let mut game = MockGame;
+        let layout = Layout {
+            top: Rect::new(0.0, 0.0, 1180.0, 40.0),
+            toolbar: Rect::new(0.0, 40.0, 1180.0, 36.0),
+            left: Rect::new(0.0, 76.0, 250.0, 594.0),
+            right: Rect::new(940.0, 76.0, 240.0, 594.0),
+            center: Rect::new(250.0, 76.0, 690.0, 594.0),
+            bottom: Rect::new(0.0, 670.0, 1180.0, 100.0),
+            status: Rect::new(0.0, 770.0, 1180.0, 30.0),
+        };
+
+        let mut frame = |editor: &mut Editor, mouse: Vec2, pressed: bool| {
+            let mut input = Input::new();
+            input.mouse = mouse;
+            input.mouse_pressed[0] = pressed;
+            input.mouse_down[0] = pressed;
+            fb.begin_hud_overlay();
+            let mut ui = Ui::new(&mut fb, &mut font, &input, &mut ui_state);
+            editor.draw_chrome(
+                &mut ui,
+                &mut game,
+                &layout,
+                false,
+                false,
+                60.0,
+                false,
+                ChromePhase::Full,
+            );
+        };
+
+        let open = |editor: &mut Editor| {
+            editor.tex_preview = Some(TexPreview {
+                rel: "assets/imported/hero.png".to_string(),
+                w: 2,
+                h: 2,
+                px: vec![0x00FF0000; 4],
+                err: None,
+                armed: false,
+            });
+        };
+
+        // 1) 开窗帧：鼠标在项目面板（卡片外）+ 按下事件仍是双击的那一次。
+        open(&mut editor);
+        frame(&mut editor, Vec2::new(60.0, 700.0), true);
+        assert!(
+            editor.tex_preview.is_some(),
+            "开窗那帧不能自己关掉（鼠标在卡片外、按下事件属于双击 png）"
+        );
+        assert!(
+            editor.tex_preview.as_ref().unwrap().armed,
+            "开窗帧结束后弹窗应已武装"
+        );
+
+        // 2) 松手后两帧：仍在（鼠标一动不动）。
+        frame(&mut editor, Vec2::new(60.0, 700.0), false);
+        frame(&mut editor, Vec2::new(60.0, 700.0), false);
+        assert!(editor.tex_preview.is_some(), "松手后弹窗必须留在屏幕上");
+
+        // 3) 卡片内按下：不关（2x2 贴图 → 卡片约 36x74，居中）。
+        frame(&mut editor, Vec2::new(590.0, 400.0), true);
+        assert!(editor.tex_preview.is_some(), "点卡片内部不关");
+
+        // 4) 已武装之后在卡片外按下 → 这次才关。
+        frame(&mut editor, Vec2::new(2.0, 2.0), true);
+        assert!(editor.tex_preview.is_none(), "已武装后点窗外必须关闭");
+
+        // 5) Esc 不受武装门控影响（新开一个，直接 Esc 关）。
+        open(&mut editor);
+        frame(&mut editor, Vec2::new(590.0, 400.0), false);
+        {
+            let mut input = Input::new();
+            input.mouse = Vec2::new(590.0, 400.0);
+            input.press(Key::Escape);
+            fb.begin_hud_overlay();
+            let mut ui = Ui::new(&mut fb, &mut font, &input, &mut ui_state);
+            editor.draw_chrome(
+                &mut ui,
+                &mut game,
+                &layout,
+                false,
+                false,
+                60.0,
+                false,
+                ChromePhase::Full,
+            );
+        }
+        assert!(editor.tex_preview.is_none(), "Esc 必须能关掉刚打开的弹窗");
+    }
+
+    /// 教程正文里的 `<!-- SHOT: … -->` 截图占位不能在面板里露出来。
+    #[test]
+    fn guide_strips_html_comment_placeholders() {
+        assert_eq!(
+            strip_html_comments("> `<!-- SHOT: 项目中心 2D 模板 -->`"),
+            "> ``"
+        );
+        assert_eq!(strip_html_comments("正文 <!-- a -->中间<!-- b -->结尾"), "正文 中间结尾");
+        assert_eq!(strip_html_comments("没有注释 <!-- 未闭合"), "没有注释 ");
+        assert_eq!(strip_html_comments("纯正文"), "纯正文");
+    }
+
+    /// 2D 收口（2026-12-14）：新建场景要写进 `project.json` 的 `scenes` 列表，
+    /// 但**绝不能动 `main_scene`**（那是打包入口场景）。
+    #[test]
+    fn register_scene_appends_without_touching_main_scene() {
+        let dir = std::env::temp_dir().join(format!(
+            "becf-scene-manifest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pj = dir.join("project.json");
+        std::fs::write(
+            &pj,
+            "{\n  \"name\": \"demo\",\n  \"main_scene\": \"scenes/main.bscene\"\n}\n",
+        )
+        .unwrap();
+
+        register_scene_in_manifest(&dir, "scenes/level_2.bscene").unwrap();
+        let t1 = std::fs::read_to_string(&pj).unwrap();
+        assert!(t1.contains("\"scenes\": [\"scenes/level_2.bscene\"]"), "{t1}");
+        assert!(t1.contains("\"main_scene\": \"scenes/main.bscene\""), "{t1}");
+
+        // 再写一个：追加进同一个数组，main_scene 仍然不动。
+        register_scene_in_manifest(&dir, "scenes/level_3.bscene").unwrap();
+        let t2 = std::fs::read_to_string(&pj).unwrap();
+        assert!(t2.contains("\"scenes\": [\"scenes/level_2.bscene\",\"scenes/level_3.bscene\"]"), "{t2}");
+        assert!(t2.contains("\"main_scene\": \"scenes/main.bscene\""), "{t2}");
+
+        // 重复注册同一个场景：幂等（不重复追加）。
+        register_scene_in_manifest(&dir, "scenes/level_3.bscene").unwrap();
+        let t3 = std::fs::read_to_string(&pj).unwrap();
+        assert_eq!(
+            t3.matches("scenes/level_3.bscene").count(),
+            1,
+            "重复注册不应重复写入: {t3}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2D 收口：卷 2D 精灵接受 png/jpg/jpeg/bmp/tga（大小写不敏感）；
+    /// gif/webp/psd/无扩展名必须被明确拒绝（而不是建出一片空白实体）。
+    #[test]
+    fn sprite_texture_gate_accepts_png_jpg_bmp_tga() {
+        assert!(sprite_texture_ok("assets/imported/hero.png"));
+        assert!(sprite_texture_ok("assets/imported/HERO.PNG"));
+        assert!(sprite_texture_ok("assets/imported/hero.jpg"));
+        assert!(sprite_texture_ok("assets/imported/hero.jpeg"));
+        assert!(sprite_texture_ok("assets/imported/hero.bmp"));
+        assert!(sprite_texture_ok("assets/imported/hero.tga"));
+        assert!(!sprite_texture_ok("assets/imported/hero.gif"));
+        assert!(!sprite_texture_ok("assets/imported/hero.webp"));
+        assert!(!sprite_texture_ok("assets/imported/hero.psd"));
+        assert!(!sprite_texture_ok("assets/imported/hero"));
+    }
+
+    #[test]
+    fn stats_overlay_env_or_config_enables() {
+        // env 强制开，即使配置为 false。
+        assert!(stats_overlay_enabled_for(true, Some(false)));
+        // 配置 true 开；false/None 且无 env 时关。
+        assert!(stats_overlay_enabled_for(false, Some(true)));
+        assert!(!stats_overlay_enabled_for(false, Some(false)));
+        assert!(!stats_overlay_enabled_for(false, None));
+    }
+
+    #[test]
+    fn stats_overlay_lines_format_fps_draw_and_optional_gpu() {
+        let lines = stats_overlay_lines(59.6, "gl", 12, Some(3456), Some(8200));
+        assert_eq!(lines[0], "60 fps · gl");
+        assert!(lines[1].contains("12"), "draw calls 行: {}", lines[1]);
+        assert!(lines.iter().any(|l| l.contains("3456")));
+        assert!(lines.iter().any(|l| l.contains("8.20 ms")));
+
+        // CPU 后端 / 无 GPU 统计时只保留两行，不出现 gpu/triangles 空字段。
+        let cpu = stats_overlay_lines(30.0, "cpu", 0, None, None);
+        assert_eq!(cpu.len(), 2);
+        assert!(cpu[0].contains("30 fps"));
+    }
+
+    #[test]
+    fn script_scroll_reaches_last_page_and_never_overflows() {
+        // 100 行文件、10 行视图 → 最大 scroll = 90（末页刚好显示 91..100 行）。
+        let total = 100usize;
+        let view = 10usize;
+        let mut scroll = 0usize;
+        let mut accum = 0.0f32;
+        // 连续 40 格下滚（wheel 为负 = 向下）。
+        for _ in 0..40 {
+            let (s, a) = script_scroll_apply(scroll, accum, -1.0, total, view);
+            scroll = s;
+            accum = a;
+        }
+        assert_eq!(scroll, 90, "滚到底必须停在 total−view_h，不能越界");
+        // 再滚更多格也不越界。
+        for _ in 0..10 {
+            let (s, a) = script_scroll_apply(scroll, accum, -1.0, total, view);
+            scroll = s;
+            accum = a;
+        }
+        assert_eq!(scroll, 90, "已在底部，继续下滚不得越界");
+    }
+
+    #[test]
+    fn script_scroll_reverse_returns_to_top() {
+        let total = 100usize;
+        let view = 10usize;
+        let mut scroll = 90usize;
+        let mut accum = 0.0f32;
+        for _ in 0..40 {
+            let (s, a) = script_scroll_apply(scroll, accum, 1.0, total, view);
+            scroll = s;
+            accum = a;
+        }
+        assert_eq!(scroll, 0, "反向滚必须回到 0 且不越界");
+    }
+
+    #[test]
+    fn script_scroll_accumulates_small_pixel_deltas() {
+        // 触控板像素级增量（每帧 0.2 格）不会丢失，攒够一行才动。
+        let total = 100usize;
+        let view = 10usize;
+        let mut scroll = 0usize;
+        let mut accum = 0.0f32;
+        for i in 1..=6 {
+            let (s, a) = script_scroll_apply(scroll, accum, -0.2, total, view);
+            scroll = s;
+            accum = a;
+            // 0.2 格 = 0.6 行：前 1 次不足一行，累到第 2 次(1.2 行)才推进
+            if i == 1 {
+                assert_eq!(scroll, 0, "不足一行时不动");
+            }
+        }
+        // 6 次 × 0.2 格 = 1.2 格 = 3.6 行 → 推进 3 行（末 0.6 行留作余量）。
+        assert_eq!(scroll, 3, "小增量必须累计生效（1.2 格 = 3.6 行）: {scroll}");
+        assert!(accum.abs() < 1.0, "余量保持在行为内: {accum}");
+    }
+
+    #[test]
+    fn script_scroll_clamps_when_file_shorter_than_view() {
+        // 5 行文件、10 行视图：max_scroll=0，任何滚动都不动。
+        let (s, _a) = script_scroll_apply(0, 0.0, -1.0, 5, 10);
+        assert_eq!(s, 0);
+    }
+
+    #[test]
+    fn topbar_long_title_never_overlaps_menus() {
+        // 用户现场：「飞机大战 · gl」这种长项目名 + 6 个菜单，顶栏不许叠字。
+        let menu_widths: Vec<f32> = vec![26.0, 26.0, 26.0, 26.0, 26.0, 26.0];
+        let layout = topbar_layout(1600.0, 220.0, 40.0, &menu_widths, 220.0);
+        // 标题区必须给徽标让位：标题右缘 ≤ 徽标左缘 − 间距
+        let title_right = layout.title_x + layout.title_avail.min(220.0);
+        assert!(
+            title_right + 12.0 <= layout.chip_x + 0.01,
+            "标题与徽标重叠: title_right={title_right} chip_x={}", layout.chip_x
+        );
+        // 徽标不能压到菜单（菜单 rect 含 8px 左内边距）
+        assert!(
+            layout.chip_x + layout.chip_w + 4.0 <= layout.menu_rects[0].0,
+            "徽标压到菜单: chip_end={} menu_left={}",
+            layout.chip_x + layout.chip_w,
+            layout.menu_rects[0].0
+        );
+        // 菜单左边界单调递增且互不相交
+        let mut prev_right = f32::MIN;
+        for (i, (l, r)) in layout.menu_rects.iter().enumerate() {
+            assert!(*l > prev_right, "菜单 {i} 与上一个相交: {l} <= {prev_right}");
+            assert!(r > l, "菜单 {i} 宽为负");
+            prev_right = *r;
+        }
+        // 菜单起点尊重公式下限，且右侧给帧率区留出间距
+        assert!(layout.menu_x >= 150.0, "菜单起点被压到 {}", layout.menu_x);
+        assert!(
+            prev_right <= 1600.0 - 220.0 + 0.01,
+            "菜单超到右侧保留区: {prev_right}"
+        );
+    }
+
+    #[test]
+    fn topbar_short_title_keeps_default_menu_origin() {
+        let menu_widths: Vec<f32> = vec![26.0; 6];
+        let layout = topbar_layout(1600.0, 60.0, 34.0, &menu_widths, 220.0);
+        // 短标题：菜单起于公式值 max(150, 66 + title_w + 徽标宽 + 24)，即 66+60+34+24=184。
+        let expect: f32 = (66.0f32 + 60.0 + 34.0 + 24.0).max(150.0);
+        assert_eq!(layout.menu_x, expect, "短标题菜单起点应是公式值");
+        assert!(layout.title_avail >= 60.0, "短标题不该被截断");
+    }
+
+    #[test]
+    fn topbar_title_gets_ellipsis_when_window_narrow() {
+        // 窗口很窄：标题可用宽度必须为正，且不会把菜单推出去
+        let menu_widths: Vec<f32> = vec![26.0; 6];
+        let layout = topbar_layout(520.0, 400.0, 40.0, &menu_widths, 220.0);
+        assert!(layout.title_avail >= 30.0, "可用宽度塌成 {}", layout.title_avail);
+        let last_right = layout.menu_rects.last().unwrap().1;
+        assert!(last_right <= 520.0, "窄窗菜单越界: {last_right}");
+    }
 
     #[test]
     fn drag_validate_matches_within_tolerance_and_wraps_yaw() {
@@ -6765,6 +14447,75 @@ mod tests {
     }
 
     #[test]
+    fn selection_primary_set_and_legacy_hier_stay_consistent() {
+        let mut editor = Editor::default();
+        editor.entity_model = Some(EditorModel::new("selection-sync"));
+        let a = editor
+            .entity_model
+            .as_mut()
+            .unwrap()
+            .world
+            .insert("a", "A", crate::entity::EntityKind::Mesh);
+        let b = editor
+            .entity_model
+            .as_mut()
+            .unwrap()
+            .world
+            .insert("b", "B", crate::entity::EntityKind::Mesh);
+
+        // model 模式下旧 node 下标不应被 runtime world 位置回写（不同索引空间）。
+        editor.sel_hier = 777;
+        editor.select_entity_id(a);
+        assert_eq!(editor.entity_selection, Some(a));
+        assert_eq!(editor.entity_selection_set, vec![a]);
+        assert_eq!(editor.sel_hier, 777, "model 模式不得用 world 位置污染 sel_hier");
+
+        // Shift 加选：集合保序，主选=最后点击的活动对象（Unity 语义），且仍在集合内。
+        editor.add_to_selection(b);
+        assert_eq!(editor.entity_selection_set, vec![a, b]);
+        assert_eq!(editor.entity_selection, Some(b));
+        assert!(editor
+            .entity_selection
+            .map(|p| editor.entity_selection_set.contains(&p))
+            .unwrap_or(false));
+
+        // Ctrl 取消主选 b：主选回退到剩余集合首元素 a。
+        editor.toggle_selection(b);
+        assert_eq!(editor.entity_selection_set, vec![a]);
+        assert_eq!(editor.entity_selection, Some(a));
+
+        // 清空：primary 与集合同时为空。
+        editor.clear_selection();
+        assert_eq!(editor.entity_selection, None);
+        assert!(editor.entity_selection_set.is_empty());
+    }
+
+    #[test]
+    fn shift_range_selects_contiguous_visible_rows() {
+        let ids: Vec<EntityId> = (0..5).map(EntityId::from_u64).collect();
+        // 锚点 1、点 3 → 连续 [1,2,3]，主选=3。
+        assert_eq!(
+            Editor::contiguous_range_ids(&ids, ids[1], ids[3]),
+            Some(vec![ids[1], ids[2], ids[3]])
+        );
+        // 反向点击（锚点 4、点 2）→ [2,3,4]。
+        assert_eq!(
+            Editor::contiguous_range_ids(&ids, ids[4], ids[2]),
+            Some(vec![ids[2], ids[3], ids[4]])
+        );
+        // 锚点不在可见行序（折叠/滚动/失效）→ None，调用方回退逐个追加。
+        assert_eq!(
+            Editor::contiguous_range_ids(&ids, EntityId::from_u64(99), ids[2]),
+            None
+        );
+        // 同一点 → 只含该点。
+        assert_eq!(
+            Editor::contiguous_range_ids(&ids, ids[2], ids[2]),
+            Some(vec![ids[2]])
+        );
+    }
+
+    #[test]
     fn script_binding_source_is_deterministic_until_keyboard_input_exists() {
         let (path, event) = Editor::entity_script_draft(EntityId::from_u64(7));
         assert_eq!(path, "scripts/home_quest.becf");
@@ -6863,6 +14614,142 @@ mod tests {
         assert!((delta[0] - 1.5).abs() < 1e-5);
         assert_eq!(delta[1], 0.0);
         assert_eq!(delta[2], 0.0);
+    }
+}
+
+#[cfg(test)]
+mod project_dimension_tests {
+    use super::*;
+    use becf_core::math::Rect;
+
+    fn editor_with(vp_h: f32) -> Editor {
+        let mut e = Editor::default();
+        e.last_viewport = Some(Rect::new(0.0, 0.0, 1600.0, vp_h));
+        e
+    }
+
+    /// template 字符串 → 维度（大小写/空白/未知值都不炸）。
+    #[test]
+    fn template_parses_to_dimension() {
+        assert_eq!(ProjectDimension::from_template("2d"), ProjectDimension::TwoD);
+        assert_eq!(ProjectDimension::from_template(" 2D "), ProjectDimension::TwoD);
+        assert_eq!(ProjectDimension::from_template("3d"), ProjectDimension::ThreeD);
+        assert_eq!(ProjectDimension::from_template("empty"), ProjectDimension::Empty);
+        assert_eq!(ProjectDimension::from_template(""), ProjectDimension::Empty);
+        assert_eq!(ProjectDimension::from_template("weird"), ProjectDimension::Empty);
+        // 2D 项目锁 2D；3D/空项目默认 3D。
+        assert!(ProjectDimension::TwoD.locks_to_2d());
+        assert!(!ProjectDimension::TwoD.default_mode_3d());
+        assert!(ProjectDimension::ThreeD.default_mode_3d());
+        assert!(ProjectDimension::Empty.default_mode_3d());
+    }
+
+    /// 2D 项目：mode_3d 强制 false，切 3D 被硬拒绝且状态不变。
+    #[test]
+    fn two_d_project_locks_view_to_2d() {
+        let mut e = editor_with(600.0);
+        e.apply_project_dimension(ProjectDimension::TwoD, "unit-test");
+        assert!(!e.mode_3d, "2D 项目必须 mode_3d=false");
+        assert!(e.is_2d_project());
+        assert!(e.editor_ortho_half_h().is_some());
+
+        assert!(!e.set_mode_3d(true), "2D 项目切 3D 必须被拒绝");
+        assert!(!e.mode_3d, "被拒绝后 mode_3d 不得改变");
+        assert!(
+            e.editor_camera_descriptor().unwrap().is_ortho(),
+            "被拒绝后相机仍必须正交"
+        );
+
+        // 描述符必须是正交相机，且眼点在画面前方、朝 +Z 看。
+        let cam = e.editor_camera_descriptor().expect("2D 必有相机");
+        assert!(cam.is_ortho(), "2D Scene 相机必须正交：{:?}", cam.ortho_half_h);
+        assert!((cam.ortho_half_h.unwrap() - EDIT_2D_ORTHO_H).abs() < 1e-5);
+        assert!(cam.eye.z > cam.target.z, "2D 相机应在 +Z 侧朝 -Z 看（精灵正面）");
+        assert!((cam.eye.x - cam.target.x).abs() < 1e-6);
+    }
+
+    /// 抓帧报告 `camera` 数组必须与编辑器 2D 相机描述逐项一致
+    /// （`[eye xyz, target xyz]`，与 `capture::parse_camera` 同序）。
+    #[test]
+    fn capture_array_matches_editor_2d_descriptor() {
+        let mut e = editor_with(600.0);
+        e.apply_project_dimension(ProjectDimension::TwoD, "unit-test");
+        let cam = e.editor_camera_descriptor().expect("2D 必有相机");
+        let arr = cam.to_capture_array();
+        assert_eq!(arr[0], cam.eye.x);
+        assert_eq!(arr[1], cam.eye.y);
+        assert_eq!(arr[2], cam.eye.z);
+        assert_eq!(arr[3], cam.target.x);
+        assert_eq!(arr[4], cam.target.y);
+        assert_eq!(arr[5], cam.target.z);
+        // 2D 正视：eye 在 +Z 侧、target 落在 z=0 平面；默认无平移时眼点 z=10。
+        assert!(cam.eye.z > cam.target.z);
+        assert!((cam.target.z).abs() < 1e-6);
+        assert!((arr[2] - EDIT_2D_CAM_DIST).abs() < 1e-6);
+    }
+
+    /// 3D 项目：默认 3D 自由相机；切到 2D 辅助视图后相机变正交，切回来恢复。
+    #[test]
+    fn three_d_project_can_toggle_2d_plane_view() {
+        let mut e = editor_with(600.0);
+        e.apply_project_dimension(ProjectDimension::ThreeD, "unit-test");
+        assert!(e.mode_3d, "3D 项目必须默认 mode_3d=true");
+        let cam3d = e.editor_camera_descriptor().expect("3D 必有相机");
+        assert!(!cam3d.is_ortho(), "3D 自由相机不得正交");
+        assert_eq!(e.editor_ortho_half_h(), None, "3D 视图不应有正交半高");
+
+        // 切 2D：允许，且相机立刻变平面正交（这是"点了没变化"的那个 bug 的守门断言）。
+        assert!(e.set_mode_3d(false), "3D 项目允许切 2D 辅助视图");
+        assert!(!e.mode_3d);
+        let cam2d = e.editor_camera_descriptor().expect("2D 视图必有相机");
+        assert!(cam2d.is_ortho(), "切到 2D 后相机必须正交");
+        assert!((cam2d.eye.x - cam2d.target.x).abs() < 1e-6, "2D 相机正对 XY 平面");
+        assert!(cam2d.eye.z > cam2d.target.z, "2D 相机在 +Z 侧朝 -Z 看");
+        let hh = e.editor_ortho_half_h().expect("2D 视图必须有正交半高");
+        assert!((hh - EDIT_2D_ORTHO_H).abs() < 1e-5);
+
+        // 切回 3D：恢复自由相机，正交半高消失。
+        assert!(e.set_mode_3d(true));
+        assert!(e.mode_3d);
+        assert!(!e.editor_camera_descriptor().unwrap().is_ortho());
+        assert_eq!(e.editor_ortho_half_h(), None);
+    }
+
+    /// 2D 正交相机的平移/缩放：pan 只改中心、不改投影类型；zoom 只改半高。
+    #[test]
+    fn two_d_camera_pans_and_zooms() {
+        let mut e = editor_with(600.0);
+        e.apply_project_dimension(ProjectDimension::TwoD, "unit-test");
+        let base = e.editor_camera_descriptor().unwrap();
+        let base_h = base.ortho_half_h.unwrap();
+
+        e.viewport.zoom = 2.0;
+        let zoomed = e.editor_camera_descriptor().unwrap();
+        assert!(
+            (zoomed.ortho_half_h.unwrap() - base_h / 2.0).abs() < 1e-4,
+            "zoom=2 半高应减半"
+        );
+
+        e.viewport.zoom = 1.0;
+        e.viewport.pan_x = 100.0; // 屏幕像素：内容右移
+        let panned = e.editor_camera_descriptor().unwrap();
+        assert!(panned.is_ortho());
+        assert!(panned.eye.x < -1e-3, "内容右移 = 相机左移，实际 {}", panned.eye.x);
+        assert!((panned.eye.y).abs() < 1e-6);
+    }
+
+    /// 切项目不串状态：2D → 3D → 2D，每步视图模式都按新项目维度落定。
+    #[test]
+    fn switching_projects_does_not_leak_mode() {
+        let mut e = editor_with(600.0);
+        e.apply_project_dimension(ProjectDimension::TwoD, "proj-a");
+        assert!(!e.mode_3d);
+        e.apply_project_dimension(ProjectDimension::ThreeD, "proj-b");
+        assert!(e.mode_3d, "切到 3D 项目必须回到 3D 视图");
+        assert!(!e.editor_camera_descriptor().unwrap().is_ortho());
+        e.apply_project_dimension(ProjectDimension::TwoD, "proj-c");
+        assert!(!e.mode_3d, "切回 2D 项目必须重新锁 2D");
+        assert!(e.editor_camera_descriptor().unwrap().is_ortho());
     }
 }
 
@@ -7033,8 +14920,41 @@ mod editor_cam_controller_tests {
     }
 
     #[test]
-    fn pitch_is_clamped_to_pm_89_degrees() {
-        let mut c = EditorCamController::default();
+    fn play_scene_allows_editor_camera_but_play_game_freezes() {
+        let mut editor = Editor::default();
+        editor.mode_3d = true;
+        editor.enter_play("00:00");
+        editor.set_viewport_tab(ViewportTab::Scene);
+
+        let game = crate::game::EmptyGame::new();
+        let vp = Rect::new(0.0, 0.0, 1000.0, 1000.0);
+        let mut input = Input::default();
+        input.mouse = Vec2::new(500.0, 500.0);
+        input.mouse_pressed[1] = true;
+        input.mouse_down[1] = true;
+        input.mouse_delta = Vec2::new(120.0, 40.0);
+
+        let before = editor.editor_camera_descriptor().unwrap();
+        editor.update_editor_camera(1.0 / 60.0, &input, vp, &game);
+        let after_scene = editor.editor_camera_descriptor().unwrap();
+        assert!(
+            (after_scene.target - before.target).len() > 1e-4,
+            "Play + Scene 必须允许右键导航编辑器相机"
+        );
+
+        // Play + Game：编辑器相机冻结，右键不能改它。
+        editor.set_viewport_tab(ViewportTab::Game);
+        input.mouse_pressed[1] = false;
+        input.mouse_delta = Vec2::new(-200.0, -80.0);
+        let frozen = editor.editor_camera_descriptor().unwrap();
+        editor.update_editor_camera(1.0 / 60.0, &input, vp, &game);
+        let after_game = editor.editor_camera_descriptor().unwrap();
+        assert_eq!(after_game.eye, frozen.eye);
+        assert_eq!(after_game.target, frozen.target);
+    }
+
+    #[test]
+    fn pitch_is_clamped_to_pm_89_degrees() {        let mut c = EditorCamController::default();
         let mut input = Input::default();
         input.mouse = Vec2::new(500.0, 500.0);
         input.mouse_pressed[1] = true;
@@ -7110,12 +15030,7 @@ mod editor_cam_controller_tests {
         let id = editor.entity_selection.expect("新建立方体后选中");
         editor.tool = 1; // Translate
 
-        let cam = EditorCamera {
-            eye: Vec3::new(0.0, 3.0, 8.0),
-            target: Vec3::new(0.0, 0.0, 0.0),
-            up: Vec3::UP,
-            fov_y: 60.0_f32.to_radians(),
-        };
+        let cam = EditorCamera::perspective(Vec3::new(0.0, 3.0, 8.0), Vec3::new(0.0, 0.0, 0.0), Vec3::UP, 60.0_f32.to_radians());
         let mut game = MockGame {
             cam: cam.clone(),
             syncs: Vec::new(),
@@ -7181,11 +15096,20 @@ mod editor_cam_controller_tests {
         // 选中证据 JSON：id 与 null。
         let tmp = std::env::temp_dir().join("becf-gizmo-selection-test.json");
         editor.evidence_path = Some(tmp.clone());
-        editor.write_evidence_state(vp);
+        let layout = Layout {
+            top: vp,
+            toolbar: vp,
+            left: vp,
+            right: vp,
+            center: vp,
+            bottom: vp,
+            status: vp,
+        };
+        editor.write_evidence_state(&layout);
         let txt = std::fs::read_to_string(&tmp).unwrap();
         assert!(txt.contains("\"selected\":{\"id\":"), "选中 JSON 应含 id: {txt}");
         editor.clear_selection(); // 点空白：清空选择
-        editor.write_evidence_state(vp);
+        editor.write_evidence_state(&layout);
         let txt2 = std::fs::read_to_string(&tmp).unwrap();
         assert!(txt2.contains("\"selected\":null"), "空白后应为 null: {txt2}");
         let _ = std::fs::remove_file(&tmp);
@@ -7194,6 +15118,131 @@ mod editor_cam_controller_tests {
         editor.enter_play("00:00");
         assert!(editor.is_playing());
         assert!(!editor.begin_gizmo_drag(&game, vp, Vec2::new(tip[0], tip[1])));
+    }
+
+    /// Stop 后应回到进入 Play 前的视口标签（默认 Scene），而不是停在空的 Game 预览。
+    #[test]
+    fn stop_restores_viewport_tab_from_before_play() {
+        let mut editor = Editor::default();
+        editor.entity_model = Some(EditorModel::new("tab-restore"));
+        editor.create_cube("00:00");
+        assert_eq!(editor.viewport_tab(), ViewportTab::Scene);
+        editor.enter_play("00:00");
+        // 模拟 enter_play 默认强制切到 Game（BECF_EDITOR_PLAY_TAB=scene 时也不影响）。
+        editor.viewport_tab = ViewportTab::Game;
+        assert!(editor.is_playing());
+        editor.stop_play("00:00");
+        assert!(!editor.is_playing());
+        assert_eq!(
+            editor.viewport_tab(),
+            ViewportTab::Scene,
+            "Stop 应还原 Play 前的 Scene 标签"
+        );
+    }
+
+    /// Play 中用户手动切过标签时，Stop 尊重当前标签，不强制跳回 Play 前。
+    #[test]
+    fn stop_keeps_tab_when_user_manually_switched_during_play() {
+        let mut editor = Editor::default();
+        editor.entity_model = Some(EditorModel::new("tab-manual"));
+        editor.create_cube("00:00");
+        editor.set_viewport_tab(ViewportTab::Game);
+        editor.enter_play("00:00");
+        // 模拟用户在 Play 中点 Scene 标签（点击处理会置 play_tab_manual_switch）。
+        editor.viewport_tab = ViewportTab::Scene;
+        editor.play_tab_manual_switch = true;
+        editor.stop_play("00:00");
+        assert_eq!(
+            editor.viewport_tab(),
+            ViewportTab::Scene,
+            "用户 Play 中手动切到 Scene，Stop 不应强制跳回 Game"
+        );
+    }
+
+    /// 回归：`tabs_named` 无输入时原样返回当前选中索引。旧实现每帧把
+    /// `picked == 1` 当点击，Play 中 Game 选中态会持续置位 manual，导致 Stop 不还原。
+    #[test]
+    fn tab_pick_unchanged_selection_is_not_user_switch() {
+        assert!(!Editor::tab_pick_is_user_change(1, 1));
+        assert!(!Editor::tab_pick_is_user_change(0, 0));
+        assert!(Editor::tab_pick_is_user_change(0, 1));
+        assert!(Editor::tab_pick_is_user_change(1, 0));
+    }
+
+    /// Play 期编辑命令必须被拒绝（Unity：Play 中不写回场景）。
+    /// 否则 Play 里 Ctrl+Z / 删除 / 复制会就地改编辑器世界，Stop 又用快照覆盖，
+    /// 表现为"撤销无效 / 物体跳变"这类串线症状。
+    #[test]
+    fn play_rejects_entity_commands_and_undo_redo() {
+        let mut editor = Editor::default();
+        editor.entity_model = Some(EditorModel::new("play-edit-gate"));
+        editor.create_cube("00:00");
+        let id = editor.entity_selection.expect("新建立方体后选中");
+        let pos_before = editor
+            .entity_model
+            .as_ref()
+            .unwrap()
+            .world
+            .get(id)
+            .unwrap()
+            .transform
+            .pos;
+        let count_before = editor.entity_model.as_ref().unwrap().world.iter().count();
+
+        editor.enter_play("00:00");
+        assert!(editor.is_playing());
+
+        // ① 移动命令被拒：位置与实体数不变。
+        editor.entity_execute(
+            "00:00",
+            EntityCommand::SetTransform {
+                entity: id,
+                pos: [9.0, 9.0, 9.0],
+                yaw: 0.0,
+                scale: [1.0, 1.0, 1.0],
+            },
+        );
+        let model = editor.entity_model.as_ref().unwrap();
+        let pos_after = model.world.get(id).unwrap().transform.pos;
+        assert_eq!(pos_after, pos_before, "Play 期不应改实体位置");
+        assert_eq!(model.world.iter().count(), count_before, "Play 期不应增删实体");
+
+        // ② 撤销/重做不改变世界（编辑栈在 Play 期不参与）。
+        editor.undo_entity("00:00");
+        editor.redo_entity("00:00");
+        let pos_after_undo = editor
+            .entity_model
+            .as_ref()
+            .unwrap()
+            .world
+            .get(id)
+            .unwrap()
+            .transform
+            .pos;
+        assert_eq!(pos_after_undo, pos_before, "Play 期撤销不应生效");
+
+        // ③ Stop 后恢复可编辑。
+        editor.stop_play("00:00");
+        assert!(!editor.is_playing());
+        editor.entity_execute(
+            "00:00",
+            EntityCommand::SetTransform {
+                entity: id,
+                pos: [2.0, 0.0, 0.0],
+                yaw: 0.0,
+                scale: [1.0, 1.0, 1.0],
+            },
+        );
+        let pos_stop = editor
+            .entity_model
+            .as_ref()
+            .unwrap()
+            .world
+            .get(id)
+            .unwrap()
+            .transform
+            .pos;
+        assert!((pos_stop[0] - 2.0).abs() < 1e-5, "Stop 后应可编辑，实际 {pos_stop:?}");
     }
 
     /// GAP 3.4 回归：Center 模式 gizmo 原点＝选中世界 AABB 中心；Pivot 模式＝实体枢轴位置。
@@ -7213,12 +15262,7 @@ mod editor_cam_controller_tests {
             (mn[1] + mx[1]) * 0.5,
             (mn[2] + mx[2]) * 0.5,
         ];
-        let cam = EditorCamera {
-            eye: Vec3::new(0.0, 3.0, 8.0),
-            target: Vec3::new(0.0, 0.0, 0.0),
-            up: Vec3::UP,
-            fov_y: EDIT_CAM_FOV_Y,
-        };
+        let cam = EditorCamera::perspective(Vec3::new(0.0, 3.0, 8.0), Vec3::new(0.0, 0.0, 0.0), Vec3::UP, EDIT_CAM_FOV_Y);
         let vp = Rect::new(288.0, 76.0, 984.0, 582.0);
         let eye = [cam.eye.x, cam.eye.y, cam.eye.z];
         let target = [cam.target.x, cam.target.y, cam.target.z];
@@ -7289,12 +15333,7 @@ mod editor_cam_controller_tests {
         let model = editor.entity_model.as_ref().unwrap();
         let (world_pos, world_yaw, _) = model.world.world_transform(child).unwrap();
 
-        let cam = EditorCamera {
-            eye: Vec3::new(0.0, 3.0, 8.0),
-            target: Vec3::new(0.0, 0.0, 0.0),
-            up: Vec3::UP,
-            fov_y: EDIT_CAM_FOV_Y,
-        };
+        let cam = EditorCamera::perspective(Vec3::new(0.0, 3.0, 8.0), Vec3::new(0.0, 0.0, 0.0), Vec3::UP, EDIT_CAM_FOV_Y);
         let vp = Rect::new(288.0, 76.0, 984.0, 582.0);
         let geom = Editor::gizmo_geometry_build(
             model,
@@ -7371,12 +15410,7 @@ mod editor_cam_controller_tests {
         editor.tool = 2; // Rotate
         editor.pivot_mode = PivotMode::Center;
 
-        let cam = EditorCamera {
-            eye: Vec3::new(0.0, 3.0, 8.0),
-            target: Vec3::new(0.0, 0.0, 0.0),
-            up: Vec3::UP,
-            fov_y: EDIT_CAM_FOV_Y,
-        };
+        let cam = EditorCamera::perspective(Vec3::new(0.0, 3.0, 8.0), Vec3::new(0.0, 0.0, 0.0), Vec3::UP, EDIT_CAM_FOV_Y);
         let mut game = MockGame {
             cam: cam.clone(),
             syncs: Vec::new(),
@@ -7872,12 +15906,7 @@ mod editor_cam_controller_tests {
     }
 
     fn mock_camera() -> EditorCamera {
-        EditorCamera {
-            eye: Vec3::new(0.0, 3.0, 8.0),
-            target: Vec3::ZERO,
-            up: Vec3::UP,
-            fov_y: 60.0_f32.to_radians(),
-        }
+        EditorCamera::perspective(Vec3::new(0.0, 3.0, 8.0), Vec3::ZERO, Vec3::UP, 60.0_f32.to_radians())
     }
 
     /// 矩形框选：实体世界 AABB 投影到屏幕后与框选矩形相交即命中（复用
@@ -8071,5 +16100,138 @@ mod editor_cam_controller_tests {
         editor.prune_selection();
         assert_eq!(editor.selection_ids(), &[a]);
         assert_eq!(editor.entity_selection, Some(a));
+    }
+}
+
+/// `ui-text` 第 1 步取证：HUD/编辑器 chrome 文字接上 `UiBatch` 之后，
+/// 光晕「整行两遍」修复前后的实拍对比。
+///
+/// 两条出口画的是同一屏 chrome，唯一差别是 `UiBatch::legacy_halo_order`：
+/// `true` = 修复前（逐字：先光晕后正身，后字的 halo 压住前字正身 → 密排中文碎块），
+/// `false` = 修复后（整行先铺光晕、再画正身）。产物落在
+/// `docs/2d/shots/sdf/ui-equiv/hud-halo-{before,after}.png` 与 `-crop.png`。
+#[cfg(test)]
+mod hud_halo_capture {
+    use super::*;
+    use crate::game::Game;
+    use crate::input::Input;
+    use crate::ui::{Ui, UiState};
+    use becf_core::framebuffer::Framebuffer;
+    use becf_core::text::FontSet;
+    use becf_gpu::text_atlas::TextAtlas;
+    use becf_gpu::ui_batch::UiBatch;
+
+    struct MockGame;
+    impl Game for MockGame {
+        fn update(&mut self, _ctx: &mut crate::game::FrameCtx) {}
+    }
+
+    fn layout() -> Layout {
+        Layout {
+            top: Rect::new(0.0, 0.0, 1180.0, 40.0),
+            toolbar: Rect::new(0.0, 40.0, 1180.0, 36.0),
+            left: Rect::new(0.0, 76.0, 250.0, 594.0),
+            right: Rect::new(940.0, 76.0, 240.0, 594.0),
+            center: Rect::new(250.0, 76.0, 690.0, 594.0),
+            bottom: Rect::new(0.0, 670.0, 1180.0, 100.0),
+            status: Rect::new(0.0, 770.0, 1180.0, 30.0),
+        }
+    }
+
+    fn render(legacy: bool) -> Option<Framebuffer> {
+        let mut font = FontSet::load_system();
+        if !font.is_ok() {
+            return None;
+        }
+        let (w, h) = (1180usize, 800usize);
+        let mut fb = Framebuffer::new(w, h);
+        fb.clear(becf_core::color::rgb(0x12, 0x14, 0x1A));
+        let input = Input::new();
+        let mut ui_state = UiState::new();
+        let mut editor = Editor::default();
+        let mut game = MockGame;
+        let mut atlas = TextAtlas::new();
+        let mut batch = UiBatch::new();
+        batch.legacy_halo_order = legacy;
+        fb.begin_hud_overlay();
+        {
+            let mut ui = Ui::new(&mut fb, &mut font, &input, &mut ui_state)
+                .with_glyph_quads(&mut atlas, &mut batch)
+                .with_text_halo(1.0);
+            editor.draw_chrome(
+                &mut ui,
+                &mut game,
+                &layout(),
+                false,
+                false,
+                60.0,
+                false,
+                ChromePhase::Full,
+            );
+        }
+        fb.end_hud_overlay();
+        fb.composite_hud_overlay();
+        assert_eq!(batch.dropped, 0, "不允许有放不进图集的字形");
+        eprintln!(
+            "[hud-halo] legacy={legacy} glyphs={} quads={} baked={}",
+            batch.glyphs,
+            batch.quads,
+            atlas.baked()
+        );
+        Some(fb)
+    }
+
+    fn crop(src: &Framebuffer, x: usize, y: usize, w: usize, h: usize) -> Framebuffer {
+        let mut out = Framebuffer::new(w, h);
+        for row in 0..h {
+            for col in 0..w {
+                out.pixels[row * w + col] = src.pixels[(y + row) * src.width + (x + col)];
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn hud_halo_before_after() {
+        let (Some(before), Some(after)) = (render(true), render(false)) else {
+            eprintln!("跳过：本机没有系统字体");
+            return;
+        };
+        let dir = r"E:\becf\docs\2d\shots\sdf\ui-equiv";
+        let _ = before.save_png(&format!(r"{dir}\hud-halo-before.png"));
+        let _ = after.save_png(&format!(r"{dir}\hud-halo-after.png"));
+        // 同区域裁图：左面板 + 顶栏，密排中文就在这一带。
+        let (cx, cy, cw, ch) = (0usize, 0usize, 620usize, 260usize);
+        let _ = crop(&before, cx, cy, cw, ch).save_png(&format!(r"{dir}\hud-halo-before-crop.png"));
+        let _ = crop(&after, cx, cy, cw, ch).save_png(&format!(r"{dir}\hud-halo-after-crop.png"));
+
+        // 差量：两图必须不同（否则说明光晕根本没开，取证无效），且差异只应出现在
+        // 字形边缘一带 —— 这里只统计“完全不同像素数/最大差”，把数字报出来。
+        let mut diff_px = 0usize;
+        let mut max_d = 0u32;
+        let mut dpx = Framebuffer::new(before.width, before.height);
+        for i in 0..before.width * before.height {
+            let (pa, pb) = (before.pixels[i], after.pixels[i]);
+            let d = ((pa >> 16) & 0xFF)
+                .abs_diff((pb >> 16) & 0xFF)
+                .max(((pa >> 8) & 0xFF).abs_diff((pb >> 8) & 0xFF))
+                .max((pa & 0xFF).abs_diff(pb & 0xFF));
+            max_d = max_d.max(d);
+            if d > 0 {
+                diff_px += 1;
+            }
+            dpx.pixels[i] = if d > 32 {
+                0x00FF_3030
+            } else if d > 0 {
+                0x0040_4020
+            } else {
+                0x0000_0000
+            };
+        }
+        let _ = dpx.save_png(&format!(r"{dir}\hud-halo-diff.png"));
+        eprintln!(
+            "[hud-halo] 修前/修后差异像素={diff_px} 最大差={max_d}（0 说明光晕没生效）"
+        );
+        assert!(diff_px > 0, "修前/修后完全相同 → 光晕没打开，取证无效");
     }
 }

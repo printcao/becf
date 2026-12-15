@@ -1,6 +1,6 @@
 // renderflow ABI —— 跨语言边界只允许 POD / 裸指针+长度。
 //
-// 硬规矩：
+// 硬规矩（docs/port/00 第 15 节）：
 //  * 不传 std::string / std::vector / Rust String / Vec；
 //  * 不返回堆内存所有权，生命周期由调用方（Rust 帧缓冲）持有；
 //  * C++ 异常不跨边界：所有 extern "C" 入口内部 catch(...) 后返回错误码；

@@ -4,10 +4,27 @@
 //! 获取/释放。这里直接调用 Win32，不依赖任何外部平台 crate，保证公开仓库
 //! 克隆后可以直接编译。
 
-/// 原生窗口句柄。当前 GPU 后端只支持 Win32；其他平台保留枚举以便上层编译。
+/// Android 统一日志（tag BECF + 文件 + stderr tee + 信号处理）。
+#[cfg(target_os = "android")]
+pub mod android_log;
+
+/// Android `ANativeWindow*` 的 Send/Sync 包装。
+///
+/// 裸指针默认 `!Send + !Sync`，但 ANativeWindow 由 android-activity 持有、
+/// 主线程使用，跨线程仅传递句柄（不解引用），因此显式声明安全。
+#[derive(Clone, Copy, Debug)]
+pub struct AndroidNativeWindow(pub *mut std::ffi::c_void);
+unsafe impl Send for AndroidNativeWindow {}
+unsafe impl Sync for AndroidNativeWindow {}
+
+/// 原生窗口句柄。
+///
+/// * Windows：Win32 隐藏窗口（WGL 上下文载体）。
+/// * Android：`ANativeWindow*`（由 android_main / winit 提供，EGL surface 载体）。
 #[derive(Clone, Copy, Debug)]
 pub enum NativeWindowHandle {
     Win32 { hwnd: isize, hinstance: isize },
+    Android { native_window: AndroidNativeWindow },
 }
 
 pub trait Window {
@@ -212,7 +229,7 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use super::{NativeWindowHandle, Window, WindowDesc};
+    use super::{AndroidNativeWindow, NativeWindowHandle, Window, WindowDesc};
     use std::ffi::c_void;
 
     /// 非 Windows 占位：GPU 后端当前只支持 Win32，返回明确错误。
@@ -231,6 +248,28 @@ mod imp {
         Err("becf GPU 后端当前仅支持 Windows（Win32）".to_string())
     }
 
+    /// Android：用 `ANativeWindow*` 构造一个不建窗、只承载句柄的 Window。
+    /// EGL surface 由 becf-gpu 的 android_egl 单例管理，这里仅满足 GlFixedRaster
+    /// 对 `Box<dyn Window>`/`native()` 的结构要求。
+    #[cfg(target_os = "android")]
+    pub struct AndroidWindow {
+        ptr: *mut c_void,
+    }
+
+    #[cfg(target_os = "android")]
+    impl Window for AndroidWindow {
+        fn native(&self) -> NativeWindowHandle {
+            NativeWindowHandle::Android {
+                native_window: AndroidNativeWindow(self.ptr),
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn create_android_window(ptr: *mut c_void) -> Box<dyn Window> {
+        Box::new(AndroidWindow { ptr })
+    }
+
     pub fn window_dc(_hwnd: isize) -> *mut c_void {
         std::ptr::null_mut()
     }
@@ -242,6 +281,8 @@ mod imp {
 
 pub mod window {
     pub use super::imp::create_window;
+    #[cfg(target_os = "android")]
+    pub use super::imp::create_android_window;
     pub use super::{NativeWindowHandle, Window, WindowDesc};
 }
 

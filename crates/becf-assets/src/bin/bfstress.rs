@@ -4,7 +4,7 @@
 //!   bfstress --glb-dir <dir> [--fbx-dir <dir>] [--out report.json]
 //!
 //! 递归扫描 .glb/.fbx/.obj，逐个真实解析，输出成功率、耗时、顶点/三角总数、
-//! 失败原因分类。报告 JSON 同时落盘，供 资产管线说明 引用。
+//! 失败原因分类。报告 JSON 同时落盘，供 docs/port/C-资产管线.md 引用。
 
 use becf_assets::{load_model_file, AssetError};
 use serde::Serialize;

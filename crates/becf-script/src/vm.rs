@@ -473,7 +473,9 @@ impl Vm {
         let Some(&id) = prog.events.get(name) else {
             return Ok(None);
         };
-        self.budget = 400_000;
+        // 事件回调同样允许 BECF_BUDGET 调高（默认 40 万）；此前这里硬编码 40 万，
+        // 导致 BECF_BUDGET 对 on start/tick 等事件不生效（stall 自测需要长跑忙等）。
+        self.budget = Self::default_budget();
         self.exec(prog, id, args, host).map(Some)
     }
 

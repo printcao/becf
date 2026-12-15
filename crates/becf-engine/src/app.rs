@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
-use winit::event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
@@ -26,6 +26,115 @@ use crate::pause::{draw_pause_overlay, draw_settlement_overlay};
 use crate::input::{Input, Key};
 use crate::theme::{self, BG_DEEP};
 use crate::ui::UiState;
+
+/// 帧内分段耗时累加器（`BECF_FRAME_SECTIONS=1` 时启用）。
+///
+/// 用法：帧首 [`FrameSecAcc::start`] 打点；每越过一个阶段边界调用
+/// [`FrameSecAcc::tick`]，把「上一个 tick 到现在」的耗时计入刚结束的桶。
+/// 各桶按顺序切分整帧，最后 [`FrameSecAcc::finish`] 汇总成 runlog 字段。
+/// 默认关闭时所有方法都是一次 env 缓存判断 + 立即返回，热路径零分配。
+#[derive(Default)]
+struct FrameSecAcc {
+    enabled: bool,
+    last: Option<Instant>,
+    input_ns: u64,
+    update_ns: u64,
+    scene_ns: u64,
+    ui_ns: u64,
+    present_ns: u64,
+    misc_ns: u64,
+}
+
+/// 桶编号：与 [`crate::runlog::FrameSections`] 字段一一对应。
+const SEC_INPUT: u8 = 0;
+const SEC_UPDATE: u8 = 1;
+const SEC_SCENE: u8 = 2;
+const SEC_UI: u8 = 3;
+const SEC_PRESENT: u8 = 4;
+const SEC_MISC: u8 = 5;
+
+impl FrameSecAcc {
+    fn new() -> Self {
+        Self {
+            enabled: std::env::var_os("BECF_FRAME_SECTIONS").is_some(),
+            ..Default::default()
+        }
+    }
+
+    /// 帧首打点（不计时）。
+    fn start(&mut self) {
+        if self.enabled {
+            self.last = Some(Instant::now());
+        }
+    }
+
+    /// 结束上一段并把耗时计入 `bucket`。
+    fn tick(&mut self, bucket: u8) {
+        // 看门狗阶段映射：即使 BECF_FRAME_SECTIONS 关闭也要更新（不能放在 enabled 早退之后）。
+        crate::stall::set_stage(match bucket {
+            SEC_INPUT => "input",
+            SEC_UPDATE => "update",
+            SEC_SCENE => "scene",
+            SEC_UI => "ui_text",
+            SEC_PRESENT => "present",
+            _ => "misc",
+        });
+        if !self.enabled {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(last) = self.last {
+            let ns = now.duration_since(last).as_nanos() as u64;
+            match bucket {
+                SEC_INPUT => self.input_ns += ns,
+                SEC_UPDATE => self.update_ns += ns,
+                SEC_SCENE => self.scene_ns += ns,
+                SEC_UI => self.ui_ns += ns,
+                SEC_PRESENT => self.present_ns += ns,
+                _ => self.misc_ns += ns,
+            }
+        }
+        self.last = Some(now);
+    }
+
+    /// 汇总为 runlog 采样；同时附带本帧 quad/图集计数。
+    fn finish(
+        &self,
+        quads: u64,
+        glyphs: u64,
+        atlas_cells: usize,
+        atlas_baked: u64,
+        fb_ui_quads: usize,
+    ) -> crate::runlog::FrameSections {
+        let ms = |ns: u64| ns as f32 / 1e6;
+        crate::runlog::FrameSections {
+            input_ms: ms(self.input_ns),
+            update_ms: ms(self.update_ns),
+            scene_ms: ms(self.scene_ns),
+            ui_text_ms: ms(self.ui_ns),
+            present_ms: ms(self.present_ns),
+            misc_ms: ms(self.misc_ns),
+            quads,
+            glyphs,
+            atlas_cells,
+            atlas_baked,
+            fb_ui_quads,
+            // GPU 场景通道的细分耗时由 app 在 finish() 之后回填（见 frame()）。
+            shadow_ms: 0.0,
+            reflect_ms: 0.0,
+            water_ms: 0.0,
+            water_on: false,
+            // previewr 复刻后端（OceanScene）的分段数字，同样由 app 回填。
+            ocean_on: false,
+            ocean_ms: 0.0,
+            ocean_water_ms: 0.0,
+            ocean_shadow_ms: 0.0,
+            ocean_tris: 0,
+            ocean_draws: 0,
+            passes: 0,
+        }
+    }
+}
 
 pub struct AppConfig {
     pub title: String,
@@ -249,6 +358,21 @@ impl DevInputScript {
                         "delete" => Key::Delete,
                         "backspace" => Key::Backspace,
                         "escape" | "esc" => Key::Escape,
+                        // 2026-12-14：抓帧验收需要跳跃（space）与方向键，
+                        // 与 script_input::key_from_name 保持同一套键名。
+                        "space" | " " => Key::Space,
+                        "enter" | "return" => Key::Enter,
+                        "tab" => Key::Tab,
+                        "up" => Key::Up,
+                        "down" => Key::Down,
+                        "left" => Key::Left,
+                        "right" => Key::Right,
+                        "1" => Key::Digit1,
+                        "2" => Key::Digit2,
+                        "3" => Key::Digit3,
+                        "f1" => Key::F1,
+                        "f2" => Key::F2,
+                        "f5" => Key::F5,
                         other => {
                             return Err(format!(
                                 "第 {} 行未知按键 {other:?}",
@@ -282,10 +406,26 @@ impl DevInputScript {
     }
 
     fn due_actions(&mut self) -> Vec<DevInputAction> {
-        let start = *self.start.get_or_insert_with(Instant::now);
-        let elapsed_ms = start.elapsed().as_millis() as u64;
+        self.due_actions_at_frame(0)
+    }
+
+    /// 投递到点的注入动作。
+    ///
+    /// `frame` = 当前帧序号（1 起）。`BECF_DEV_INPUT_FRAME_MODE=1` 时把步骤里的
+    /// `at_ms` 当作**帧号**判定，用于离屏抓帧取证：帧耗时随首帧编译/GL 初始化抖动，
+    /// 用墙钟毫秒会让"600ms 按键"落到不同的帧上，同一动作每次抓到的姿态都不一样。
+    fn due_actions_at_frame(&mut self, frame: u64) -> Vec<DevInputAction> {
+        let frame_mode = std::env::var("BECF_DEV_INPUT_FRAME_MODE")
+            .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+            .unwrap_or(false);
+        let clock = if frame_mode {
+            frame
+        } else {
+            let start = *self.start.get_or_insert_with(Instant::now);
+            start.elapsed().as_millis() as u64
+        };
         let mut due = Vec::new();
-        while self.next < self.steps.len() && self.steps[self.next].at_ms <= elapsed_ms {
+        while self.next < self.steps.len() && self.steps[self.next].at_ms <= clock {
             due.push(self.steps[self.next].action.clone());
             self.next += 1;
         }
@@ -302,15 +442,32 @@ struct App {
     game_factory: Option<GameFactory>,
     /// Hub 请求退出：下一帧结束后由事件循环退出。
     exit_requested: bool,
+    /// 无人值守诊断：命令行 `--exit-after N`（或 `--exit-after=N`）跑满 N 帧后干净退出。
+    /// 与 `BECF_MAX_FRAMES` 同口径；防止诊断/抓图窗口在桌面残留。
+    exit_after_frames: Option<u64>,
     /// 窗口创建后是否等待首帧再 SW_RESTORE（避免被 winit 初始显示覆盖）。
     restore_pending: bool,
     window: Option<Arc<Window>>,
+    #[cfg(not(target_os = "android"))]
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    // Android 无 softbuffer 后端；EGL 呈现由 play.rs/android_egl 负责。
+    #[cfg(target_os = "android")]
+    surface: Option<()>,
     fb: Framebuffer,
     font: FontSet,
+    /// 文字四边形出口（`ui-text` 第 1 步）：覆盖率图集 + 批。跨帧保留，
+    /// 图集烘焙结果与纹理 id 都靠它缓存。
+    text_atlas: becf_gpu::text_atlas::TextAtlas,
+    text_batch: becf_gpu::ui_batch::UiBatch,
     input: Input,
     ui_state: UiState,
     editor: Editor,
+    /// Edit 态场景渲染器（引擎自己画 `EditorModel.world` 的模型 + 选中剪影）。
+    edit_render: crate::editor_render::EditorSceneRenderer,
+    /// C（2026-12-14）：可开关的渲染诊断（`BECF_RENDER_LOG=1` 或编辑器复选框）。
+    render_diag: crate::render_diag::RenderDiag,
+    /// A 取证（2026-12-14）：本帧待写的窗口 dump（帧号, 路径）；present 之后落盘。
+    dump_pending: Option<(u64, std::path::PathBuf)>,
     mode: AppMode,
     last: Instant,
     time: f32,
@@ -321,10 +478,16 @@ struct App {
     /// 最近一次已记录的物理窗口/DPI/帧缓冲尺寸，避免 Resized 事件刷屏。
     logged_window: Option<(u32, u32, f32, usize, usize)>,
     scratch: Vec<u32>,
+    /// Android 方案2：present 前把 XRGB 合成帧转成 RGBA8 的复用缓冲（避免每帧分配）。
+    present_rgba: Vec<u8>,
     stat_frames: u32,
     last_mouse: Option<Vec2>,
     /// G 线抓帧会话；仅在 `--capture` 启用时为 `Some`，默认 `None`（热循环仅一个 Option 判断）。
     capture: Option<CaptureSession>,
+    /// `--capture-view both` 的视图队列：一次触发放一个视图，抓完队列才退进程。
+    capture_views: Vec<crate::capture::CaptureView>,
+    /// 切视图后先空转几帧再抓（Game 视图要等 `Game::update` 与相机稳定）。
+    capture_settle: u64,
     /// G6.1 实验开关 `BECF_DIRECT_PRESENT=1`：交互帧跳过 CPU 回读，走可见窗
     /// resolve+HUD+SwapBuffers。默认关；`--capture` 由 framebuffer 强制关闭。
     direct_present_enabled: bool,
@@ -354,6 +517,20 @@ struct App {
     alt_down: bool,
     /// 上一帧编辑器是否处于 Play（Game 相机进入/停止快照边沿检测）。
     was_playing: bool,
+    /// Play 态是否已抓住光标（隐藏 + `CursorGrabMode::Locked`）。
+    ///
+    /// 与编辑器的右键视角锁定是两套独立状态：本标志只由
+    /// [`App::sync_play_cursor_grab`] 维护，Esc/失焦/退出 Play 统一恢复。
+    play_grab: bool,
+    /// 2D 收口（2026-12-14）：`WindowEvent::DroppedFile` 收集到的待导入路径。
+    ///
+    /// 拖放事件在 winit 里可能一次来多个（不同文件各一条），而导入会碰文件系统和
+    /// 编辑器状态，统一在这一帧交给 `Editor::project_import_files` 处理一次，
+    /// 避免事件回调里做重活、也避免一次拖 5 个文件打 5 次日志。
+    dropped_files: Vec<std::path::PathBuf>,
+    /// 上一帧分段耗时/计数（`BECF_FRAME_SECTIONS=1` 时由 frame() 填充，
+    /// feed_runlog 写入 `[frame]` 行；默认 None，零日志变化）。
+    last_sections: Option<crate::runlog::FrameSections>,
 }
 
 /// Windows：经启动器/后台 shell 拉起时，STARTUPINFO 可能让窗口以最小化占位
@@ -413,7 +590,7 @@ fn restore_and_foreground(w: &winit::window::Window) {
 #[cfg(not(windows))]
 fn restore_and_foreground(_w: &winit::window::Window) {}
 
-/// 初始化阶段后端决策结果（M 线渲染硬门禁，红线 渲染后端约束）。
+/// 初始化阶段后端决策结果（M 线渲染硬门禁，红线 docs/port/红线-渲染后端.md）。
 struct PresentationBackend {
     /// 生效的请求值（env 覆盖后的小写串；历史别名 gpu 保留原值）。
     requested: String,
@@ -521,9 +698,35 @@ fn init_presentation_backend(
     let kind = classify_backend(&want, env_explicit.is_some())?;
 
     match kind {
-        BackendKind::Gl => match becf_gpu::create_raster_with_aa(
-            1920, 1080, Some("gl"), aa, 1.0,
-        ) {
+        BackendKind::Gl => {
+            // Android：在 Win32/WGL 建窗之前，先用 bridge 注入的 ANativeWindow
+            // 在 becf-gpu 内建立 EGL 上下文并打印版本取证。
+            // 注意：当前 GlFixedRaster 尚未复用该上下文（其建窗/像素格式/
+            // wglCreateContext/proc 加载/swap 仍是 Win32 路径），因此下面的
+            // create_raster_with_aa 仍会在“仅支持 Windows”处失败并按红线退出。
+            // 本块只证明“becf-gpu 内 EGL 上下文可由引擎初始化”，不是游戏帧。
+            #[cfg(target_os = "android")]
+            {
+                if let Some(anw) = crate::android_bridge::take_android_native_window() {
+                    match becf_gpu::android_egl::init_current(anw, 1920, 1080) {
+                        Ok(e) => eprintln!(
+                            "[gpu-android] EGL 上下文就绪 surface={}x{} egl={} gl={} proc=eglGetProcAddress",
+                            e.width,
+                            e.height,
+                            e.egl_version,
+                            e.gl_version.as_deref().unwrap_or("?")
+                        ),
+                        Err(e) => eprintln!("[gpu-android] EGL 初始化失败: {e}"),
+                    }
+                } else {
+                    eprintln!(
+                        "[gpu-android] bridge 未注入 ANativeWindow，跳过 gpu EGL 预初始化"
+                    );
+                }
+            }
+            match becf_gpu::create_raster_with_aa(
+                1920, 1080, Some("gl"), aa, 1.0,
+            ) {
             Ok((r, _warn, aa_actual)) => {
                 let active = r.kind().to_string();
                 let name = r.name().to_string();
@@ -559,6 +762,7 @@ fn init_presentation_backend(
                      离线诊断请设置 BECF_RENDER_BACKEND=rust）"
                 );
                 Err(msg)
+            }
             }
         },
         BackendKind::Vk => {
@@ -688,7 +892,7 @@ impl App {
             &format!("字体 {} 已加载", if font.is_ok() { font.name.as_str() } else { "缺失" }),
         );
 
-        // 光栅后端（2026-12-09 M 线硬门禁，红线 渲染后端约束）：
+        // 光栅后端（2026-12-09 M 线硬门禁，红线 docs/port/红线-渲染后端.md）：
         // * 可呈现后端只有 gl/vk；默认 gl（历史别名 gpu 按 gl 解析）。
         // * 显式 vk 失败即 fatal，不回退 gl/rust；默认 gl 失败同样 fatal。
         // * rust/cpp 仅在 BECF_RENDER_BACKEND 显式指定时作离线诊断，日志标 diagnostic-only。
@@ -749,6 +953,14 @@ impl App {
             .clone()
             .filter(|c| c.enabled)
             .map(CaptureSession::new);
+        // `--capture-view`：默认只抓 scene；`both` 展开成 scene → game 两次落盘。
+        // 起始视图是 game 时，进入帧循环前就把视口标签切过去。
+        let capture_views = cfg
+            .capture
+            .as_ref()
+            .filter(|c| c.enabled)
+            .map(|c| c.view.queue())
+            .unwrap_or_default();
         // 抓帧看门狗（第二轮堆进程事故的兜底）：抓帧是离屏一次性会话，
         // 若被卡住（着色器编译失败/驱动等待）就不会走到 write_capture 的“出帧即退”，
         // 进程会常驻吃提交内存。这里起一个守护线程，超时直接退出（exit code 3），
@@ -774,7 +986,7 @@ impl App {
         // 由 update_hub 与帧内 `self.hub.is_none()` 条件单独排除。
         // `BECF_DIRECT_PRESENT=0` 仅供诊断，不是支持的发布路径。
         let direct_default = !matches!(backend.active.as_str(), "rust" | "cpp");
-        Ok(App {
+        let mut app = App {
             mode: if cfg.start_in_editor {
                 AppMode::Editor
             } else if start_paused {
@@ -788,9 +1000,20 @@ impl App {
             surface: None,
             fb,
             font,
+            text_atlas: becf_gpu::text_atlas::TextAtlas::new(),
+            text_batch: becf_gpu::ui_batch::UiBatch::new(),
             input: Input::new(),
             ui_state: UiState::new(),
             editor,
+            edit_render: crate::editor_render::EditorSceneRenderer::new(),
+            render_diag: {
+                let mut d = crate::render_diag::RenderDiag::new();
+                if let Some(root) = std::env::var_os("BECF_PROJECT_ROOT") {
+                    d.set_logs_dir(std::path::PathBuf::from(root).join("logs"));
+                }
+                d
+            },
+            dump_pending: None,
             last: Instant::now(),
             time: 0.0,
             fps: 60.0,
@@ -799,12 +1022,25 @@ impl App {
             scale: 1.0,
             logged_window: None,
             scratch: Vec::new(),
+            present_rgba: Vec::new(),
             stat_frames: 0,
             last_mouse: None,
             capture,
-            direct_present_enabled: std::env::var("BECF_DIRECT_PRESENT")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(direct_default),
+            capture_views,
+            capture_settle: 0,
+            direct_present_enabled: {
+                let env_on = std::env::var("BECF_DIRECT_PRESENT")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(direct_default);
+                // Android 无 Win32 可见 HWND：Win32 直显 attach 探测（probe_direct_attach）
+                // 会因 visible_hwnd_and_size()=None 而致命退出。EGL surface/context 已由
+                // android_egl 单例持有，故关闭该 Win32 直显开关；帧末走 GPU 渲染+回读合成，
+                // 再由 present() 的 EGL swap 上屏。3D 仍由 GL 光栅绘制（非 CPU 软光栅）。
+                // 后续可把 android EGL 接成零回读直显（visible_hwnd_and_size 返 Android 句柄）。
+                #[cfg(target_os = "android")]
+                let env_on = false;
+                env_on
+            },
             direct_probed: false,
             direct_available: false,
             direct_grace_frames: 0,
@@ -812,6 +1048,9 @@ impl App {
             dev_input: None,
             alt_down: false,
             was_playing: false,
+            play_grab: false,
+            dropped_files: Vec::new(),
+            last_sections: None,
             frame_log: std::env::var("BECF_FRAME_LOG")
                 .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
                 .unwrap_or(true),
@@ -823,10 +1062,21 @@ impl App {
             hub,
             game_factory,
             exit_requested: false,
+            exit_after_frames: Self::parse_exit_after_frames(),
             restore_pending: false,
-        })
+        };
+        // `--capture-view game`：进帧循环前就把视口标签切到 Game，
+        // 否则第一张抓的会是 Scene（队列首项与视口标签必须一致）。
+        if let Some(first) = app.capture_views.first().copied() {
+            app.editor.set_viewport_tab(match first {
+                crate::capture::CaptureView::Game => crate::editor::ViewportTab::Game,
+                _ => crate::editor::ViewportTab::Scene,
+            });
+        }
+        Ok(app)
     }
 
+    #[cfg(not(target_os = "android"))]
     fn rebuild_surface(&mut self) -> Result<(), String> {
         let Some(window) = self.window.clone() else {
             return Ok(());
@@ -837,6 +1087,12 @@ impl App {
         // Context 必须存活，泄漏到静态里最简单（窗口生命周期与进程一致）
         std::mem::forget(ctx);
         self.surface = Some(surface);
+        Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    fn rebuild_surface(&mut self) -> Result<(), String> {
+        // EGL surface 在 android_main / play.rs 中按 ANativeWindow 建立，不走 softbuffer。
         Ok(())
     }
 
@@ -859,6 +1115,7 @@ impl App {
         let lw = ((size.width as f32 / self.scale) * rs).round().max(160.0) as usize;
         let lh = ((size.height as f32 / self.scale) * rs).round().max(120.0) as usize;
         self.fb.resize(lw, lh);
+        #[cfg(not(target_os = "android"))]
         if let Some(s) = &mut self.surface {
             if let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
                 let _ = s.resize(nw, nh);
@@ -1087,6 +1344,135 @@ impl App {
         // 3) HUD 独立层：L 提供 HUD RGBA 缓冲 + 每帧 CPU 合成像素计数后，
         //    经 GpuRaster::upload_hud_layer/draw_hud_quad 以纹理四边形叠加；
         //    在那之前仍走整帧 CPU 合成，不得宣称"最终帧零 CPU 像素"。
+        #[cfg(target_os = "android")]
+        {
+            // Android 无 softbuffer 后端；禁止 CPU 回读拷贝冒充 GPU 出图。
+            // 帧末直接经 GPU raster 的 EGL swap 把默认 FB 交换到屏幕。
+            use std::sync::atomic::{AtomicU64, Ordering};
+            use std::time::Instant;
+            static FRAMES: AtomicU64 = AtomicU64::new(0);
+            static LAST_T: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+            crate::android_log::set_pass("present");
+            let mut swapped = false;
+            let mut draws = 0u64;
+            let mut tris = 0u64;
+            let mut blit_ok = false;
+            // fb_nonblack：逻辑帧（=letterbox 后的 viewport 内容区）非黑比例，
+            // 阈值 max(R,G,B)>24。full_nonblack：按实际 surface 黑边面积换算的
+            // 整屏比例（黑边不计非黑）。
+            let mut fb_nonblack = -1.0f64;
+            let mut full_nonblack = -1.0f64;
+            // 方案2：softbuffer 回读 + CPU 合成后的最终帧在 fb.pixels（XRGB8888，
+            // 顶行在前），而 EGL 默认 FB 未被最终合成覆盖。这里转 RGBA8（alpha 强制
+            // 255），由 raster 全屏上传 + 等比 letterbox，再 swap。几何仍由 GPU 绘制。
+            let (fw, fh) = (self.fb.width as usize, self.fb.height as usize);
+            if fw > 0 && fh > 0 && self.fb.pixels_valid() {
+                self.present_rgba.clear();
+                self.present_rgba.reserve(fw * fh * 4);
+                let mut nb = 0usize;
+                let mut samp = 0usize;
+                for (i, &p) in self.fb.pixels.iter().enumerate() {
+                    let r = ((p >> 16) & 0xFF) as u8;
+                    let g = ((p >> 8) & 0xFF) as u8;
+                    let b = (p & 0xFF) as u8;
+                    self.present_rgba.push(r);
+                    self.present_rgba.push(g);
+                    self.present_rgba.push(b);
+                    self.present_rgba.push(255);
+                    // 每 2 个线性像素采样一次（棋盘格，比例无偏）。
+                    if (i & 1) == 0 {
+                        samp += 1;
+                        if r.max(g).max(b) > 24 {
+                            nb += 1;
+                        }
+                    }
+                }
+                if samp > 0 {
+                    fb_nonblack = 100.0 * nb as f64 / samp as f64;
+                }
+            }
+            let rgba: &[u8] = &self.present_rgba;
+            let _ = self.fb.with_raster_mut(|r| {
+                if !rgba.is_empty() {
+                    blit_ok = r.present_upload_frame(fw as u32, fh as u32, rgba);
+                }
+                swapped = r.swap_present();
+                draws = r.frame_draw_calls();
+                tris = r.frame_triangles();
+            });
+            // present_upload_frame 已写入本帧 letterbox 几何；黑边为纯黑，故整屏
+            // 非黑比例 = 内容区比例 × (内容面积/表面面积)。
+            if fb_nonblack >= 0.0 {
+                if let Some((sw, sh, vw, vh)) = becf_gpu::android_gl_diag::letterbox() {
+                    let surf = sw as f64 * sh as f64;
+                    if surf > 0.0 {
+                        let area = (vw as f64 * vh as f64) / surf;
+                        full_nonblack = fb_nonblack * area;
+                    }
+                }
+            }
+
+            let n = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut fps = 0.0f64;
+            if let Ok(mut last) = LAST_T.lock() {
+                let now = Instant::now();
+                if let Some(t0) = *last {
+                    let dt = now.duration_since(t0).as_secs_f64();
+                    if dt > 0.0 {
+                        fps = 1.0 / dt;
+                    }
+                }
+                *last = Some(now);
+            }
+            // 验收口径：gl_err 必须读 android_gl_diag 的【累计】计数（gl_check
+            // 会排空粘性错误，swap 后再取 glGetError 恒为 0，是假象）。
+            let glerr_total = becf_gpu::android_gl_diag::total_errors();
+            let fixed_violations = becf_gpu::android_gl_diag::fixed_violations();
+            static LAST_GLERR: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let prev_total = LAST_GLERR.swap(glerr_total, Ordering::Relaxed);
+            let frame_new_err = glerr_total.saturating_sub(prev_total);
+            if frame_new_err > 0 {
+                if let Some((code, file, line)) = becf_gpu::android_gl_diag::first_error() {
+                    crate::android_log::error(&format!(
+                        "[gl-check] frame={n} 本帧新增 GL 错误 {frame_new_err} 个，累计 {glerr_total}；\
+                         首个 0x{code:04X} {} @ {file}:{line}",
+                        becf_gpu::android_gl_diag::enum_name(code)
+                    ));
+                }
+            }
+            if n <= 10 || n % 30 == 0 {
+                eprintln!(
+                    "[render] frame {n} swap={swapped} fps={fps:.1} tris={tris} draws={draws} \
+                     glerr_total={glerr_total} fixed_violations={fixed_violations} \
+                     vp_nb={fb_nonblack:.1}% full_nb={full_nonblack:.1}% blit={blit_ok} (回读合成帧全屏上传+swap)"
+                );
+            }
+            // 每 60 帧一条结构化统计。固定管线（gl_fixed）没有独立的
+            // shadow/water/reflect/passes 通道，如实标 na，绝不伪造计数。
+            if n % 60 == 0 {
+                let fbo_status =
+                    becf_gpu::android_egl::AndroidGpuEgl::framebuffer_status();
+                let first = match becf_gpu::android_gl_diag::first_error() {
+                    Some((code, file, line)) => format!(
+                        "0x{code:04X} {}@{file}:{line}",
+                        becf_gpu::android_gl_diag::enum_name(code)
+                    ),
+                    None => "none".to_string(),
+                };
+                crate::android_log::info(&format!(
+                    "[render] stats frame={n} passes=na shadow=na water=na reflect=na \
+                     tris={tris} draws={draws} fbo_status=0x{fbo_status:08X} \
+                     glerr_total={glerr_total} glerr_first={first} fixed_violations={fixed_violations} \
+                     vp_nb={fb_nonblack:.1}% full_nb={full_nonblack:.1}% blit={blit_ok} \
+                     (GLES3 shader 立即模式；vp_nb=逻辑内容/viewport 区非黑，full_nb=含 letterbox 黑边整屏；shadow/water/reflect 未启用；回读合成帧全屏上传)"
+                ));
+            }
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
         let Some(s) = &mut self.surface else { return };
         let Some(w) = &self.window else { return };
         let size = w.inner_size();
@@ -1144,10 +1530,26 @@ impl App {
             buf.copy_from_slice(&self.scratch);
         }
         let _ = buf.present();
+        }
     }
 
     /// 项目中心帧：先处理延迟窗口恢复，再逐帧驱动 Hub；打开项目时切换游戏/编辑器。
     fn update_hub(&mut self) {
+        // 验收自动化钩子（仅在显式设置环境变量时生效，正常人工操作不受影响）：
+        // `BECF_AUTO_OPEN_PROJECT=<dir>` 跳过 Hub 点击，直接以指定后端打开项目。
+        static AUTO_OPEN_DONE: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if let Ok(p) = std::env::var("BECF_AUTO_OPEN_PROJECT") {
+            if !p.trim().is_empty()
+                && !AUTO_OPEN_DONE.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let backend = std::env::var("BECF_AUTO_OPEN_BACKEND")
+                    .unwrap_or_else(|_| "gl".to_string());
+                eprintln!("[acceptance] 自动打开项目 {p} backend={backend}");
+                self.open_hub_project(std::path::PathBuf::from(p), backend);
+            }
+        }
+
         // Hub 是纯 CPU 2D：显式关掉直显，保证本帧像素会经 softbuffer 真正上屏。
         // （从编辑器/游戏返回项目中心时，直显标志可能还留着。）
         if self.fb.direct_present() {
@@ -1160,12 +1562,19 @@ impl App {
             };
             self.ui_state.begin();
             self.fb.clear(BG_DEEP);
-            hub.frame(
+            // Hub 是纯 CPU 2D：绘制期间强制文字/矢量走 CPU 光栅，避免 GL 队列与交替的
+            // CPU 矩形互相 flush（整帧 glReadPixels）把 ui_text_ms 顶到数百 ms。
+            // 先排空可能残留的 GPU 帧，保证 CPU 绘制基于最新 pixels。
+            self.fb.flush_external();
+            self.fb.set_cpu_2d_force(true);
+            let hub_outcome = hub.frame(
                 &mut self.fb,
                 &mut self.font,
                 &self.input,
                 &mut self.ui_state,
-            )
+            );
+            self.fb.set_cpu_2d_force(false);
+            hub_outcome
         };
 
         match outcome {
@@ -1247,7 +1656,26 @@ impl App {
         self.cfg.height = built.height;
         self.cfg.title = built.title.clone();
         self.game = built.game;
-        self.editor.set_project(&built.title, &backend);
+        // F（2026-12-14）：`built.title` 已经带了 "· 后端"（如「飞机大战 · gl」），
+        // 编辑器标题自己又会拼一次后端 → 顶栏出现「飞机大战 · gl · gl」。
+        // 这里只把项目名交给编辑器，后端由 `title_sub` 统一追加。
+        let dup_suffix = format!(" · {backend}");
+        let display_name = built
+            .title
+            .strip_suffix(&dup_suffix)
+            .unwrap_or(&built.title)
+            .to_string();
+        self.editor.set_project(&display_name, &backend);
+        // Project 面板要显示项目资产树，必须知道项目根（Unity 的 Project 窗口口径）。
+        self.editor.set_project_root(path.clone());
+        // 2D 收口（2026-12-14）：把项目根注入 `BECF_PROJECT_ROOT`。
+        //
+        // 引擎里所有资源解析器（`sprite2d::resolve_path` / `editor_render` 的 mesh 搜索根 /
+        // `play` 的音频根）都先看这个变量。GUI 打开项目以前只把根交给编辑器内部，
+        // 渲染器拿不到 → 新建的 Sprite 贴图 `assets/imported/x.png` 解析失败，
+        // 视口里只剩"缺纹理"。这里与无头/打包路径（host_entry 注入同名变量）统一口径。
+        // 进程内单写：打开项目在窗口事件线程执行，编辑器不并发读该变量。
+        std::env::set_var("BECF_PROJECT_ROOT", &path);
         self.editor.open = true;
         self.mode = AppMode::Editor;
 
@@ -1273,10 +1701,47 @@ impl App {
         );
     }
 
+    /// 解析无人值守帧上限 `--exit-after N` / `--exit-after=N`（与 `BECF_MAX_FRAMES` 同口径）。
+    /// 非法值忽略（返回 None），不影响正常启动。
+    fn parse_exit_after_frames() -> Option<u64> {
+        let args: Vec<String> = std::env::args().collect();
+        args.iter()
+            .position(|a| a == "--exit-after")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|v| v.parse::<u64>().ok())
+            .or_else(|| {
+                args.iter()
+                    .find_map(|a| a.strip_prefix("--exit-after="))
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+            .filter(|n| *n > 0)
+    }
+
     fn frame(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            crate::android_log::set_pass("update");
+            if n <= 3 || n % 30 == 0 {
+                eprintln!(
+                    "[loop] frame_enter n={n} game={} direct_en={}",
+                    self.mode.is_game(),
+                    self.direct_present_enabled
+                );
+            }
+        }
         let now = Instant::now();
         let raw_dt = now.duration_since(self.last).as_secs_f32();
         self.last = now;
+        // 看门狗心跳：每帧仅原子写（frame/毫秒/stage），不刷盘。
+        crate::stall::set_mode(self.mode.is_game());
+        crate::stall::beat(self.frame_no + 1, "input");
+        // 分段耗时诊断（BECF_FRAME_SECTIONS=1）；默认关闭，start 仅一次 env 判断。
+        let mut sec = FrameSecAcc::new();
+        sec.start();
+        // 致命早退帧不写旧的分段数据；正常路径在帧尾重新填充。
+        self.last_sections = None;
         let mut dt = raw_dt.clamp(0.0, 0.05);
         // 验收/对比专用：BECF_FIXED_DT=<秒> 固定每帧步长。
         // 仅用于"同机位两次进程必须同动画相位"的 A/B 取证（如 VK/GL parity、加法开/关），
@@ -1291,6 +1756,24 @@ impl App {
         if self.mode == AppMode::Playing {
             self.time += dt;
         }
+
+        // 文字出口统计（`ui-text` 第 1 步）：HUD/编辑器 chrome 的文字现在走
+        // `UiBatch`（覆盖率图集 + 逐字四边形），这里如实报上一帧的数量。
+        // `BECF_UI_TEXT_LOG=1` 打开（每帧一行，验收用）。
+        if std::env::var_os("BECF_UI_TEXT_LOG").is_some() {
+            eprintln!(
+                "[ui-text] path=quads glyphs={} quads={} dropped={} atlas_baked={}",
+                self.text_batch.glyphs,
+                self.text_batch.quads,
+                self.text_batch.dropped,
+                self.text_atlas.baked()
+            );
+        }
+        self.text_batch.sync_frame(self.fb.frame_seq());
+
+        // Play 光标抓取（隐藏 + Locked）。放在帧首：本帧的游戏逻辑与脚本读取的
+        // `mouse_delta` 已是抓取态语义；Esc/暂停造成的释放由帧末再次同步兜住。
+        self.sync_play_cursor_grab();
 
         // 首帧（winit 已完成首次显示）再恢复，避免创建瞬间的 SW_RESTORE 被覆盖。
         // 放在公共 frame 入口：hub 与显式 --game 路径都要修复最小化启动。
@@ -1390,13 +1873,29 @@ impl App {
                 && self.direct_present_enabled
                 && self.direct_available
                 && self.capture.is_none();
+            // softbuffer 回退（BECF_DIRECT_PRESENT=0）性能修复（方案 a：chrome/HUD 直接画进
+            // CPU 帧缓冲）。非直显时 `gpu_chrome=false`，但字形三角此前仍因 fb.gpu=Some 走
+            // GL 队列；编辑器里文字与 CPU 矩形/线条交替，每次 CPU 写都经
+            // rect_a→flush_external→flush_gpu 触发整帧 glReadPixels，一帧数十次，全部计入
+            // SEC_UI（实测 ui_text_ms=285~430、整帧 2.2~3.4fps）。开启后 chrome/UI 阶段的
+            // 2D 三角强制走 CPU 光栅，期间不产生 GPU 回读。仅在非直显 chrome 阶段生效；
+            // 3D 场景阶段必须关闭（见下方边界切换），否则场景会退化为 CPU 光栅。
+            // BECF_SOFTBUFFER_CPU_UI=0/false 可关闭，回退旧的 GPU 交错行为（A/B 对照）。
+            let cpu_ui_force = !gpu_chrome
+                && std::env::var("BECF_SOFTBUFFER_CPU_UI")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true);
             // 显式帧首清屏：编辑器 GPU-chrome 路径以前完全不清主帧，导致 GPU 的
             // `new_frame()` 不触发、GL `frame_active` 永不复位、后续帧跳过 glClear，
             // 拖视角时旧人物像素残留成剪影（C2 已定位的真根因）。
             // GL 侧已在帧尾复位 `frame_active` 兜底，这里补上显式契约。
-            if gpu_chrome {
-                self.fb.clear(BG_DEEP);
-            }
+            //
+            // B22 修「Play 态『本地｜吸附』工具条闪烁」：非 GPU-chrome 路径以前**每帧
+            // 完全不清主帧**。视口与面板会覆盖自己的区域，但一旦某元素在 Play 态被
+            // 条件跳过（`draw_overlay` 的 `if !playing` 分支），它上一帧留下的像素就
+            // 一直在；加上呈现双缓冲交替，屏幕上表现为该元素一亮一灭的闪烁/残影。
+            // 因此清屏改为两条路径都做（与 hub 分支同一口径），不再依赖各绘制块自清。
+            self.fb.clear(BG_DEEP);
             // 诊断：确认为什么走了/没走 GPU chrome（只在有问题时才有差异）。
             if self.time < 0.2 && std::env::var_os("BECF_PRESENT_LOG").is_some() {
                 eprintln!(
@@ -1418,7 +1917,8 @@ impl App {
                     &mut self.font,
                     &self.input,
                     &mut self.ui_state,
-                );
+                )
+                .with_glyph_quads(&mut self.text_atlas, &mut self.text_batch);
                 ui.process_focus_keys();
                 ui.st.modal_blocking = self.editor.cap_panel.open;
             }
@@ -1450,29 +1950,46 @@ impl App {
             }
 
             let mut actions_out = None;
+            // 验收自动化：`BECF_EDITOR_AUTO_UI` 脚本化鼠标/键盘（J/K 的 UI 入口取证）。
+            // 在整帧 UI 之前注入，走真实 `hit_*` 命中与拖拽生命周期，不绕过任何分支。
+            self.apply_auto_ui_script();
+            // 2D 收口（2026-12-14）：本帧收集到的拖拽文件一次性导入（走编辑器同一条
+            // `project_import_files` 路径，重名改名、源文件不动）。
+            self.flush_dropped_files();
+            sec.tick(SEC_INPUT);
+            // 背景 chrome（清屏/网格）阶段：softbuffer 下强制 CPU 2D，避免与 GPU 队列交错回读。
+            self.fb.set_cpu_2d_force(cpu_ui_force);
             if !gpu_chrome {
                 let mut ui = crate::ui::Ui::new(
                     &mut self.fb,
                     &mut self.font,
                     &self.input,
                     &mut self.ui_state,
-                );
-                let game = &mut *self.game;
-                actions_out = Some(self.editor.draw_chrome(
+                )
+                .with_glyph_quads(&mut self.text_atlas, &mut self.text_batch);
+                // CPU 软渲染两阶段之一：世界渲染前只清屏/画背景。输入与面板延后到
+                // 视口叠加层（gizmo/选框）之后，确保 chrome 最后绘制、面板盖住越界箭头。
+                self.editor.draw_chrome(
                     &mut ui,
-                    game,
+                    &mut *self.game,
                     &l,
                     self.editor.is_playing(),
                     false,
                     self.fps,
                     self.editor.mode_3d,
-                ));
+                    crate::editor::ChromePhase::BackgroundOnly,
+                );
                 self.editor.draw_scene_grid(&mut ui, l.center, self.editor.mode_3d);
             }
+            // 背景 chrome 结束：进入世界/场景渲染前关闭 CPU-2D 强制，3D 仍走原 GPU 路径。
+            self.fb.set_cpu_2d_force(false);
+            sec.tick(SEC_UI);
 
             // 游戏绘制到场景视图
             let is_3d = self.editor.mode_3d;
             self.game.set_3d(is_3d);
+            // GPU 场景通道的时间基准（水面波纹/焦散）：与游戏时钟同源，保证同一 t 可复现。
+            self.edit_render.scene_time = self.time;
             // Edit/Play 分离门禁（第 24 轮）：Edit 态只跑编辑器输入与渲染。
             // 模拟/脚本/物理由 `ctx.playing|ctx.editor` 下传后统一不推进，
             // 模型时钟由 becf-engine `set_editor_freeze` 压回 bind pose(t=0)。
@@ -1489,12 +2006,23 @@ impl App {
                     self.game.editor_sync_entity_world(world);
                 }
             }
-            // 两台相机：Edit 注入 Editor 自由相机；Play 恒 None（宿主走 Game 相机，
+            // 两台相机：Edit 注入 Editor 自由相机；Play + Game 恒 None（宿主走 Game 相机，
             // 禁止拿 Editor 相机顶替）。near/far 由宿主 trait 决定（engine 0.05/12000）。
-            let editor_view = if playing {
-                None
-            } else {
+            // Unity 语义 Scene/Game 分离（2026-12-14 P0 重写）：
+            // - 视图只由标签决定，与是否在 Play 无关：Game 标签 = 游戏的画面，
+            //   Scene 标签 = 编辑器相机 + 编辑叠加层。
+            // - Edit + Game：显示场景主相机画面 + HUD，但**脚本不 tick、物理不步进**
+            //   （`WorldSource::Preview`）—— Unity 的 Game 视图预览语义。
+            // - Play + Scene：编辑器相机画编辑世界，游戏在后台继续跑，不画 HUD。
+            // - Play + Game：不注入编辑器相机，运行画面由 game.update / 兜底渲染。
+            let scene_view = self.editor.scene_view_active();
+            let game_view = self.editor.is_game_tab();
+            // HUD 只属于 Game 视图：Scene 标签一律不贴世界 UI（现象 1 的根治点）。
+            self.edit_render.world_ui_visible = game_view;
+            let editor_view = if scene_view {
                 self.editor.editor_camera_descriptor()
+            } else {
+                None
             };
             let editor_near_far = self.game.editor_viewpoint_near_far();
             // Play 态：3D 场景只允许画在场景视图矩形里（Unity Game 视图语义）。
@@ -1503,9 +2031,19 @@ impl App {
             // 直显（direct_present）下主帧 CPU 像素写入会被丢弃，Play 态游戏 HUD
             // （2D 文字/矩形）必须落在 HUD overlay 透明层，才能随 swap 合成上屏
             // （与 play.rs 独立 exe 同一口径）。Edit 态游戏不画 HUD，无需开层。
-            if playing {
+            if game_view {
                 self.fb.begin_hud_overlay();
             }
+            let world_source = if game_view {
+                if playing {
+                    crate::game::WorldSource::Game
+                } else {
+                    crate::game::WorldSource::Preview
+                }
+            } else {
+                crate::game::WorldSource::Scene
+            };
+            sec.tick(SEC_UPDATE);
             {
                 let mut ctx = FrameCtx {
                     dt,
@@ -1522,46 +2060,205 @@ impl App {
                     request_resume: false,
                     request_settlement: false,
                     editor_gizmo_drag: self.editor.is_gizmo_dragging(),
+                    world_source,
                     editor_view,
                     editor_near_far,
                 };
                 self.game.update(&mut ctx);
             }
-            if playing {
+            sec.tick(SEC_UPDATE);
+            // BECF_EDITOR_PHYS2D=1：无头/编辑器预览可选推进 2D 物理（默认关闭）。
+            // 位置在本帧编辑器世界渲染之前，因此抓帧能看到刚体下落。不设该环境变量时
+            // `editor_phys2d_enabled()` 为 false，整个 if 体一行都不执行，编辑器行为与
+            // 历史完全一致（默认路径零副作用由 physics2d 单测锁定）。
+            if crate::physics2d::editor_phys2d_enabled() {
+                if let Some(world) = self.editor.editor_entity_world_mut() {
+                    let _ = crate::physics2d::step_world_logged(world, dt);
+                }
+            }
+            sec.tick(SEC_UPDATE);
+            // Edit 态场景渲染（Unity Scene 语义）：引擎按 `EditorModel.world` 自己出图，
+            // 不依赖宿主画世界；随后给选中实体画黄色 GPU 反向壳剪影（贴模型边缘）。
+            // 位置在宿主 update 之后、`reset_clip` 之前：吃到视口裁剪，也不与 Play 自绘叠加。
+            if let Some(cam) = editor_view {
+                let mut icon_screens: Vec<(u64, f32, f32)> = Vec::new();
+                if let Some(world) = self.editor.editor_entity_world() {
+                    self.edit_render
+                        .draw(&mut self.fb, world, cam, vp_rect, editor_near_far);
+                    // P0-E：场景图标 GPU overlay（世界之后、剪影之前 →
+                    // 图标压在世界之上但不遮黄色剪影与 gizmo；Play 态不进这段）。
+                    let icons = self.editor.icon_instances();
+                    if self.editor.icon_visible() {
+                        self.edit_render.draw_icons(
+                            &mut self.fb,
+                            cam,
+                            vp_rect,
+                            editor_near_far,
+                            &icons,
+                        );
+                        icon_screens = self.edit_render.icon_screens().to_vec();
+                    }
+                    if let Some(sel) = self.editor.selection_ids().first().copied() {
+                        self.edit_render.draw_silhouette(
+                            &mut self.fb,
+                            world,
+                            sel,
+                            cam,
+                            vp_rect,
+                            editor_near_far,
+                        );
+                    }
+                }
+                // 借用结束后回执图标位置（拾取下一帧用；图标关时清空）。
+                self.editor.set_icon_screens(icon_screens);
+            }
+            // Play 态兜底：宿主未提供游戏相机时（如编辑器内置 EmptyGame），
+            // 用编辑器静态网格渲染器绘制权威实体世界，保证“进入 Play 能看到模型”。
+            // 真实宿主若提供 game_camera 并自行绘制 3D，则不叠加，避免双重绘制。
+            // 仅静态 OBJ 网格；SkinnedMesh/Animator 运行时仍未接线（见验收说明）。
+            // Game 标签且宿主未提供游戏相机时，用静态网格渲染器兜底；
+            // Scene 标签下 editor_view 已在上面绘制，不能再叠加一次（同帧混画）。
+            // 2026-12-14：Play 态优先画**运行时世界**（`SceneRuntime` 里脚本/物理/相机
+            // 推进后的那一份），并用场景主相机（2D 正交 + 跟随已写回）当机位；
+            // 编辑器世界只在 Edit/无运行时时用，避免"Play 了但画面是编辑态"。
+            if game_view && self.game.game_camera().is_none() {
+                // 机位优先级（显式，不再靠 `editor_view.is_some()` 猜）：
+                //   Play  → 运行时场景主相机（脚本每帧写回，含 2D 跟随）→ 无则编辑器相机兜底；
+                //   Edit  → 编辑世界里的场景主相机（预览）；**无则真空 + "No cameras rendering"**，
+                //           绝不拿编辑器自由相机顶替（Unity 不会这么做）。
+                let play_cam = if self.editor.is_playing() {
+                    self.editor.play_camera_descriptor()
+                } else {
+                    self.editor.preview_camera_descriptor()
+                };
+                let fallback_cam = if self.editor.is_playing() && play_cam.is_none() {
+                    self.editor.editor_camera_descriptor()
+                } else {
+                    None
+                };
+                let (cam, cam_src) = match (play_cam, fallback_cam) {
+                    (Some(c), _) => (Some(c), if self.editor.is_playing() { "game" } else { "preview" }),
+                    (None, Some(c)) => (Some(c), "editor"),
+                    (None, None) => (None, "none"),
+                };
+                let world = self
+                    .editor
+                    .play_world()
+                    .or_else(|| self.editor.editor_entity_world());
+                if let (Some(world), Some(cam)) = (world, cam) {
+                    self.edit_render.draw(
+                        &mut self.fb,
+                        world,
+                        cam,
+                        vp_rect,
+                        editor_near_far,
+                    );
+                    // 2026-12-14（3D 收口批 I）：回执本帧真实机位，供证据 JSON 断言
+                    // 「Play 用游戏相机、不是编辑器自由相机」。
+                    if self.editor.is_playing() {
+                        self.editor.note_play_render_cam(cam_src, cam);
+                    }
+                }
+                // 证据/UI：Game 视图没有主相机要明说（视口里画 "No cameras rendering"）。
+                self.editor.set_game_view_no_camera(cam_src == "none");
+                self.editor.set_world_source(cam_src);
+            } else if scene_view {
+                self.editor.set_world_source("scene");
+            } else {
+                self.editor.set_world_source("host");
+            }
+            if game_view {
                 self.fb.end_hud_overlay();
             }
             self.fb.reset_clip();
+            sec.tick(SEC_SCENE);
+            // 2026-12-14（3D 收口批 I）：Play 的脚本输入必须走与 LevelGame / headless
+            // 完全同一入口（`script_input::set`）。必须在 `step_play_physics`（内含
+            // `rt.update`）之前喂进去，否则脚本这一帧读到的还是空快照。
+            self.editor.feed_play_input(
+                &self.input,
+                Rect::new(l.center.x, l.center.y, l.center.w, l.center.h),
+                game_view,
+            );
             // B21：最小刚体积分只在 Play 态推进；Edit 不调用，Stop 由快照恢复。
+            static PLAY_FRAME_DBG: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            let _pfn = if self.editor.is_playing() {
+                Some(PLAY_FRAME_DBG.fetch_add(
+                    1,
+                    std::sync::atomic::Ordering::Relaxed,
+                ))
+            } else {
+                None
+            };
+            if let Some(n) = _pfn {
+                if n < 8 && std::env::var_os("BECF_PLAY_TRACE").is_some() {
+                    eprintln!("[play-bracket] app step_physics BEGIN play_frame={n}");
+                }
+            }
             self.editor.step_play_physics(dt);
+            if self.editor.is_playing() {
+                // Play 里程碑 6/6：第一帧真正推进模拟（每轮 Play 仅一次）。
+                crate::stall::first_game_frame();
+            }
+            if let Some(n) = _pfn {
+                if n < 8 && std::env::var_os("BECF_PLAY_TRACE").is_some() {
+                    eprintln!("[play-bracket] app step_physics END play_frame={n}");
+                }
+            }
+            sec.tick(SEC_UPDATE);
 
+            // 面板/overlay/文字 chrome 阶段：softbuffer 下强制 CPU 2D（方案 a）。
+            // 先把 3D 场景的 GPU 帧回读到 pixels（若尚未回读），否则之后首个 CPU 矩形
+            // 触发的延迟 glReadPixels 会把先画的 CPU 文字覆盖掉。gpu_pending=false 时
+            // flush 是 no-op，不会产生额外回读。
+            if cpu_ui_force {
+                self.fb.flush_external();
+            }
+            self.fb.set_cpu_2d_force(cpu_ui_force);
             {
                 let mut ui = crate::ui::Ui::new(
                     &mut self.fb,
                     &mut self.font,
                     &self.input,
                     &mut self.ui_state,
-                );
+                )
+                .with_glyph_quads(&mut self.text_atlas, &mut self.text_batch);
                 if gpu_chrome {
-                    // 保留游戏 HUD 内容，编辑器 chrome 画在其上（中心留 alpha=0 透出 3D）。
-                    //
-                    // G6.1 钩子（编辑器线用）：本区间内可 `ui.fb.ui_batch().push(UiQuad{..})`
-                    // 把 HUD/chrome 的字形四边形灌进矢量批次（`becf-core/src/framebuffer.rs`
-                    // 的 `UiQuad` + `ui_batch/ui_batch_len/take_ui_batch`）。该批次当前只收集、
-                    // 不上屏，`begin_hud_overlay_keep` 的像素路径与行为完全不变。
-                    ui.fb.begin_hud_overlay_keep();
-                    let game = &mut *self.game;
-                    actions_out = Some(self.editor.draw_chrome(
-                        &mut ui,
-                        game,
-                        &l,
-                        self.editor.is_playing(),
-                        false,
-                        self.fps,
-                        self.editor.mode_3d,
-                    ));
+                    // 每帧全清 HUD/chrome 透明层后重画：禁止 begin_hud_overlay_keep 保留
+                    // 上一帧像素（那会让 Play 态消失的 Scene 工具条/坐标轴残留成鬼影）。
+                    // 游戏 HUD 已在前面的 game_view 区间独立 begin/end 合成，不受此清空影响。
+                    ui.fb.begin_hud_overlay();
                 }
+                // Unity z-order：中心 Scene/Game 视口内容与视口内叠加层（gizmo/选框/网格，
+                // 严格 clip 到 center）先画；停靠面板/弹窗等 chrome 最后绘制，从而在几何
+                // 重叠或浮层覆盖时由不透明面板盖住 gizmo，而不是箭头压在 UI 上。
                 self.editor
                     .draw_overlay(&mut ui, &mut *self.game, &l, is_3d);
+                // 进入 chrome 前恢复全屏裁剪（overlay 内部可能把 clip 留在 center）。
+                ui.fb.reset_clip();
+                // GPU 路径：draw_chrome 内部画透明中心背景 + 面板（Full）。
+                // CPU 路径：世界已在前面渲染，这里只画输入+面板（PanelsOnly，跳过清屏）。
+                let phase = if gpu_chrome {
+                    crate::editor::ChromePhase::Full
+                } else {
+                    crate::editor::ChromePhase::PanelsOnly
+                };
+                // G6.1 钩子（编辑器线用）：本区间内可 `ui.fb.ui_batch().push(UiQuad{..})`
+                // 把 HUD/chrome 的字形四边形灌进矢量批次（`becf-core/src/framebuffer.rs`
+                // 的 `UiQuad` + `ui_batch/ui_batch_len/take_ui_batch`）。该批次当前只收集、
+                // 不上屏，HUD 层的像素路径与行为完全不变。
+                let game = &mut *self.game;
+                actions_out = Some(self.editor.draw_chrome(
+                    &mut ui,
+                    game,
+                    &l,
+                    self.editor.is_playing(),
+                    false,
+                    self.fps,
+                    self.editor.mode_3d,
+                    phase,
+                ));
                 if self.editor.cap_panel.open {
                     // 能力面板是全屏模态：必须解除编辑器 chrome 收尾设置的
                     // `set_clip(l.center)`，否则遮罩只覆盖视口、面板本体被裁掉。
@@ -1576,6 +2273,21 @@ impl App {
                     );
                 }
             }
+
+            // HUD/chrome 区间收尾：chrome + draw_overlay（+ 能力面板）都写完后必须 end，
+            // 呈现层才会把本帧的 HUD 层上传/回贴。少了这一步，直显(swap)路径会一直用
+            // 上一次 end 时的旧纹理 —— 表现为「Play 态『本地｜吸附』工具条/坐标轴残留、
+            // 一亮一灭」。softbuffer 路径走 composite_hud_overlay 直接合成 CPU 缓冲，
+            // 所以只有直显会露出这个问题。
+            self.fb.end_hud_overlay();
+            if let Some(n) = _pfn {
+                if n < 8 && std::env::var_os("BECF_PLAY_TRACE").is_some() {
+                    eprintln!("[play-bracket] app end_hud_overlay PLAY frame={n}");
+                }
+            }
+            // chrome/UI 阶段结束：复位 CPU-2D 强制，帧尾呈现与下一帧场景恢复原路径。
+            self.fb.set_cpu_2d_force(false);
+            sec.tick(SEC_UI);
 
             // 两条路径必有一条调用过 draw_chrome（GPU chrome 时延后到游戏之后）。
             let actions = actions_out.expect("draw_chrome 每帧必须调用一次");
@@ -1633,11 +2345,13 @@ impl App {
                     .nav_trace_event("play_stop_game_cam", &format!(r#"{json},"source":"{source}""#));
             }
             self.was_playing = playing_now;
+            sec.tick(SEC_MISC);
         } else {
             self.fb.clear(BG_DEEP);
             let want_resume;
             let want_exit;
             let want_settlement;
+            sec.tick(SEC_INPUT);
             {
                 let mut ctx = FrameCtx {
                     dt,
@@ -1654,6 +2368,8 @@ impl App {
                     request_resume: false,
                     request_settlement: false,
                     editor_gizmo_drag: false,
+                    // 非编辑器模式：主画面归宿主（独立游戏 / release-only 包）。
+                    world_source: crate::game::WorldSource::Host,
                     editor_view: None,
                     editor_near_far: (0.1, 1000.0),
                 };
@@ -1681,13 +2397,22 @@ impl App {
                 if self.cfg.release_only {
                     std::process::exit(0);
                 }
-                self.mode.escape_to_editor();
-                self.editor.log(&stamp, LogLevel::Info, "返回编辑器");
-                self.game.reset();
+                // P0（2026-12-14）：编辑器内的 Play **不走这里**。Unity 语义：Play 中
+                // Esc 只释放鼠标捕获（光标记可见），`playing` 不动、视图不切、不 reset。
+                // 编辑器 Play 的 Esc 已在 `Editor::draw_chrome` 的浮层优先级链末端处理。
+                if self.editor.is_playing() {
+                    self.editor.release_play_cursor(&stamp);
+                } else {
+                    self.mode.escape_to_editor();
+                    self.editor.log(&stamp, LogLevel::Info, "返回编辑器");
+                    self.game.reset();
+                }
             }
             if self.input.just_pressed(Key::P) {
                 self.mode.toggle_pause();
             }
+            // 模式刚变化（Esc/暂停/结算重开）：立刻同步光标，不留一帧"锁定但已退出"。
+            self.sync_play_cursor_grab();
 
             if self.mode == AppMode::Paused || self.mode == AppMode::Settlement {
                 self.ui_state.begin();
@@ -1696,7 +2421,8 @@ impl App {
                     &mut self.font,
                     &self.input,
                     &mut self.ui_state,
-                );
+                )
+                .with_glyph_quads(&mut self.text_atlas, &mut self.text_batch);
                 ui.process_focus_keys();
 
                 if self.mode == AppMode::Paused {
@@ -1726,9 +2452,11 @@ impl App {
                     }
                 }
             }
+            sec.tick(SEC_UPDATE);
         }
 
         // C++ 后端队列里的 3D 三角形在呈现前统一落盘（2D 直写已在图元入口 flush）。
+        sec.tick(SEC_MISC);
         self.fb.flush_external();
 
         // C18：--capture 永远离屏回读、不走直显；把 HUD 透明层回贴主帧，
@@ -1737,9 +2465,98 @@ impl App {
             self.fb.composite_hud_overlay();
         }
 
+        // 验收专用：连续多帧 PNG dump（BECF_EDITOR_DUMP_FRAMES="a,b,c"，
+        // BECF_EDITOR_DUMP_DIR=目录）。在 HUD 回贴之后、present/退出之前写盘，
+        // 用于 Play 后相邻帧哈希/像素差，证明无闪烁。默认不设置则零开销。
+        if let Some(dump_dir) = std::env::var_os("BECF_EDITOR_DUMP_DIR") {
+            static DUMP_FRAME: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let n = DUMP_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let want: Vec<u64> = std::env::var("BECF_EDITOR_DUMP_FRAMES")
+                .ok()
+                .map(|s| {
+                    // 支持逗号分隔的精确帧与 a-b 闭区间，如 "95-115,200-202"。
+                    s.split(',')
+                        .flat_map(|tok| {
+                            let t = tok.trim();
+                            if let Some((a, b)) = t.split_once('-') {
+                                match (a.trim().parse::<u64>(), b.trim().parse::<u64>()) {
+                                    (Ok(a), Ok(b)) if b >= a => (a..=b).collect::<Vec<_>>(),
+                                    _ => Vec::new(),
+                                }
+                            } else {
+                                t.parse::<u64>().ok().into_iter().collect::<Vec<_>>()
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if want.contains(&n) {
+                let path = std::path::Path::new(&dump_dir)
+                    .join(format!("dump_f{n:05}.png"));
+                // A 取证修复（2026-12-14）：窗口 dump 不能在帧**中段**写。
+                // 此时精灵/网格刚被画进 GPU 纹理，`fb.pixels` 里只有 CPU 侧底色
+                // 与 chrome —— 早期版本因此拍出「纯黑/只有面板底色」的假证据。
+                // 改为记账，等本帧 present（内部做 resolve/回读）之后再落盘。
+                self.dump_pending = Some((n, path));
+            }
+            // I（3D 收口）：按**模拟时间**抓帧（`BECF_EDITOR_DUMP_ELAPSED="3.2,3.25"`）。
+            // Play 暂停后 `play_elapsed` 冻结，桌面帧号仍在涨 —— 只按帧号抓不到
+            // "暂停后连续两帧"。这里用 play_elapsed 跨过阈值的那一帧记账。
+            if let Ok(spec) = std::env::var("BECF_EDITOR_DUMP_ELAPSED") {
+                let t = self.editor.play_elapsed_secs();
+                let mut crossed: Vec<f32> = spec
+                    .split(',')
+                    .filter_map(|x| x.trim().parse::<f32>().ok())
+                    .filter(|at| t >= *at && t < at + 0.05)
+                    .collect();
+                crossed.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                if let Some(at) = crossed.first() {
+                    let path = std::path::Path::new(&dump_dir)
+                        .join(format!("dump_el{at:.2}.png"));
+                    self.dump_pending = Some((n, path));
+                }
+            }
+            // I（3D 收口）：暂停态连续 N 帧抓帧（`BECF_EDITOR_DUMP_PAUSED_FRAMES=2`）。
+            // 用来证明 Pause 真冻结：窗口帧号在涨、画面像素一致。
+            if let Ok(spec) = std::env::var("BECF_EDITOR_DUMP_PAUSED_FRAMES") {
+                static PAUSED_N: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let want_n = spec.trim().parse::<u32>().unwrap_or(0);
+                if want_n > 0 && self.editor.play_paused() {
+                    let k = PAUSED_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if k <= u64::from(want_n) {
+                        let path = std::path::Path::new(&dump_dir)
+                            .join(format!("dump_pause_{k}_f{n:05}.png"));
+                        self.dump_pending = Some((n, path));
+                    }
+                }
+            }
+            // I（3D 收口）：**单步之后**抓帧（`BECF_EDITOR_DUMP_STEP_FRAMES=1`）。
+            // 判据：暂停两帧像素差 ≤1，Step 之后的帧必须与暂停帧不同。
+            if let Ok(spec) = std::env::var("BECF_EDITOR_DUMP_STEP_FRAMES") {
+                static STEP_DONE: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let want_n = spec.trim().parse::<u32>().unwrap_or(0);
+                let steps = self.editor.play_step_count();
+                if want_n > 0 && self.editor.play_paused() && steps > 0 {
+                    let k = STEP_DONE.load(std::sync::atomic::Ordering::Relaxed);
+                    if k < steps && k < u64::from(want_n) {
+                        STEP_DONE.store(steps, std::sync::atomic::Ordering::Relaxed);
+                        let path = std::path::Path::new(&dump_dir)
+                            .join(format!("dump_step{steps}_f{n:05}.png"));
+                        self.dump_pending = Some((n, path));
+                    }
+                }
+            }
+        }
+
         // G 线诊断抓帧：仅在 --capture 启用时会话才存在；默认 None，此处只有一个 Option 判断。
         if let Some(session) = self.capture.as_mut() {
-            if session.tick() {
+            if self.capture_settle > 0 {
+                // 刚切到另一个视图：让 game.update / 相机先跑一两帧再抓。
+                self.capture_settle -= 1;
+            } else if session.tick() {
                 // gpu_kind/external_backend 均为 Option<&str>；write_capture 收 &str。
                 let backend = self
                     .fb
@@ -1748,12 +2565,45 @@ impl App {
                     .unwrap_or("rust")
                     .to_string();
                 let source = self.game.capture_source();
-                match session.write_capture(&mut self.fb, source, &backend) {
+                // CLI/env 未显式给相机时，把编辑器当前相机写进报告（2D 视图 eye 在 +Z、
+                // target 原点）；显式相机在 write_capture 内优先，不会被覆盖。
+                let editor_camera = self
+                    .editor
+                    .editor_camera_descriptor()
+                    .map(|cam| cam.to_capture_array());
+                let view = self
+                    .capture_views
+                    .first()
+                    .copied()
+                    .unwrap_or(crate::capture::CaptureView::Scene);
+                let dimension = match std::env::var("BECF_CAPTURE_DIM") {
+                    // 打包目录（只有 `scenes/*.level`、没有 `project.json`）时模板判不出
+                    // 维度（日志会打 `dimension=empty`），允许显式声明，避免报告里写错。
+                    Ok(v) if v.trim() == "2d" => "2d",
+                    Ok(v) if v.trim() == "3d" => "3d",
+                    _ => {
+                        if self.editor.mode_3d {
+                            "3d"
+                        } else {
+                            "2d"
+                        }
+                    }
+                };
+                match session.write_capture_tagged(
+                    &mut self.fb,
+                    source,
+                    &backend,
+                    editor_camera,
+                    view.tag(),
+                    dimension,
+                ) {
                     Ok(art) => {
                         eprintln!(
-                            "[capture] frame={} backend={} png={} json={}",
+                            "[capture] frame={} backend={} view={} dim={} png={} json={}",
                             art.frame,
                             art.backend,
+                            view.tag(),
+                            dimension,
                             art.png.display(),
                             art.json.display()
                         );
@@ -1764,30 +2614,79 @@ impl App {
                                 art.frame
                             );
                         }
-                        // 出帧即退（默认开，`--capture-hold` 可保留进程）：
-                        // 抓帧是离屏一次性会话，进程常驻只会堆内存/占 mainstream.dll，
-                        // 导致后续 cargo build 报 "failed to remove ... mainstream.dll"。
-                        let hold = std::env::args().any(|a| a == "--capture-hold");
-                        if !hold {
-                            eprintln!("[capture] 出帧即退（--capture-hold 可保留进程）");
-                            std::process::exit(0);
+                        // 队列里还有视图：切视口标签、重新武装、空转两帧再抓。
+                        self.capture_views.remove(0);
+                        if let Some(next) = self.capture_views.first().copied() {
+                            eprintln!(
+                                "[capture] 切到 {} 视图继续（队列剩余 {}）",
+                                next.tag(),
+                                self.capture_views.len()
+                            );
+                            self.editor.set_viewport_tab(match next {
+                                crate::capture::CaptureView::Game => {
+                                    crate::editor::ViewportTab::Game
+                                }
+                                _ => crate::editor::ViewportTab::Scene,
+                            });
+                            session.rearm();
+                            self.capture_settle = 2;
+                        } else {
+                            // 出帧即退（默认开，`--capture-hold` 可保留进程）：
+                            // 抓帧是离屏一次性会话，进程常驻只会堆内存/占 mainstream.dll，
+                            // 导致后续 cargo build 报 "failed to remove ... mainstream.dll"。
+                            let hold = std::env::args().any(|a| a == "--capture-hold");
+                            if !hold {
+                                eprintln!("[capture] 出帧即退（--capture-hold 可保留进程）");
+                                std::process::exit(0);
+                            }
                         }
                     }
-                    Err(e) => eprintln!("[capture] 抓帧失败: {e}"),
+                    Err(e) => {
+                        eprintln!("[capture] 抓帧失败（view={}）: {e}", view.tag());
+                        // 抓帧失败不吞：抓完这一张就退出，避免“失败也当成功”的假绿。
+                        std::process::exit(4);
+                    }
                 }
             }
         }
 
         self.handle_gpu_fatal();
         self.report_render_stats();
+        sec.tick(SEC_MISC);
         // G6.1/P0-2：直显是**默认且唯一**的 GPU 呈现路径（编辑器模式同样适用，
         // 编辑器 chrome/HUD 走透明 RGBA 层 + 全屏四边形叠加后 swap）。失败即 fatal，
         // 不再静默回退 CPU 合成。--capture 永远离屏回读，不 swap。
         let elapsed = now.elapsed();
+        // B22：「Play 态『本地｜吸附』工具条闪烁」的修法不在这里改呈现路径，而是让
+        // Play 态在**同一位置**继续画一个「Game 视图」标签条（见 `draw_overlay`）。
+        // 原因：直显(swap) 路径复用 HUD 透明层纹理，一个元素「上一帧画、这一帧不画」
+        // 时会以旧像素残留，并在 swap/softbuffer 交替时表现为一闪一闪
+        // （`logs/gui/play2` 三帧区域均值 38.9 / 162.3 / 38.9）；同位置改画新内容
+        // 就没有「消失的元素」，残留与闪烁一起消失，且与 Unity Game 视图顶部有信息条一致。
+        static PLAY_TAIL_DBG: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+        let _ptn = if self.editor.is_playing() {
+            Some(PLAY_TAIL_DBG.fetch_add(
+                1,
+                std::sync::atomic::Ordering::Relaxed,
+            ))
+        } else {
+            None
+        };
+        if let Some(n) = _ptn {
+            if n < 8 && std::env::var_os("BECF_PLAY_TRACE").is_some() {
+                eprintln!("[play-bracket] tail before try_direct_present n={n}");
+            }
+        }
         let direct_handled = self.direct_present_enabled
             && self.direct_available
             && self.capture.is_none()
             && self.try_direct_present();
+        if let Some(n) = _ptn {
+            if n < 8 && std::env::var_os("BECF_PLAY_TRACE").is_some() {
+                eprintln!("[play-bracket] tail after try_direct_present n={n} handled={direct_handled}");
+            }
+        }
         // 呈现路径归属（用于 [fr] 日志与 mode-switch 告警）。
         let new_mode: &'static str = if self.capture.is_some() {
             "offscreen"
@@ -1796,6 +2695,8 @@ impl App {
         } else {
             "softbuffer"
         };
+        // 状态栏 fps 后缀 / 诊断自曝：每帧同步实际呈现路径。
+        crate::stall::set_present(new_mode);
         if !direct_handled {
             let direct_expected = self.direct_present_enabled
                 && self.capture.is_none()
@@ -1819,14 +2720,359 @@ impl App {
             }
             // C18：非直显（含 BECF_DIRECT_PRESENT 关闭）把 HUD 透明层回贴主帧，
             // softbuffer 才能显示 HUD。capture 帧已在上方回贴并清空，这里是幂等 no-op。
+            if let Some(n) = _ptn {
+                if n < 8 && std::env::var_os("BECF_PLAY_TRACE").is_some() {
+                    eprintln!("[play-bracket] tail before composite/present n={n}");
+                }
+            }
             self.fb.composite_hud_overlay();
             // G6.1：帧末把真实 CPU 合成计数与 HWND 交给 L 的 present 钩子（只读上报）。
             // --capture 帧在上方已写 PNG/JSON，这里不 emit、不 swap，保持离屏回读原样。
             self.emit_frame_present();
             self.present();
+            if let Some(n) = _ptn {
+                if n < 8 && std::env::var_os("BECF_PLAY_TRACE").is_some() {
+                    eprintln!("[play-bracket] tail after softbuffer present n={n}");
+                }
+            }
         }
+        if let Some(n) = _ptn {
+            if n < 8 && std::env::var_os("BECF_PLAY_TRACE").is_some() {
+                eprintln!("[play-bracket] tail after present block n={n}");
+            }
+        }
+        sec.tick(SEC_PRESENT);
+        // 帧末落盘：present 之后 GPU 内容已回读到 `fb.pixels`（CPU 呈现路径），
+        // 这时写 PNG 才是「窗口里真实看到的那一帧」。
+        self.flush_frame_dump();
+        sec.tick(SEC_MISC);
+        // 汇总本帧分段耗时与累积计数，供 log_frame→feed_runlog 写入 [frame] 行。
+        let mut sections = sec.finish(
+            self.text_batch.quads,
+            self.text_batch.glyphs,
+            self.text_atlas.cells_len(),
+            self.text_atlas.baked(),
+            self.fb.ui_batch_len(),
+        );
+        // GPU 场景通道细分耗时（阴影 / 反射 / 水面）：只有接管帧才有数，其余保持 0。
+        let gs = self.edit_render.gpu_stats;
+        sections.shadow_ms = gs.shadow_ms;
+        sections.reflect_ms = gs.reflect_ms;
+        sections.water_ms = gs.water_ms;
+        sections.water_on = gs.water;
+        // previewr 复刻后端（OceanScene）的分段数字：只有它接管时才有值。
+        sections.ocean_on = gs.ocean;
+        sections.ocean_ms = gs.ocean_ms;
+        sections.ocean_water_ms = gs.ocean_water_ms;
+        sections.ocean_shadow_ms = gs.ocean_shadow_ms;
+        sections.ocean_tris = gs.tris;
+        sections.ocean_draws = gs.ocean_draws;
+        sections.passes = if gs.active { gs.passes } else { 0 };
+        self.last_sections = Some(sections);
         self.log_frame(new_mode, direct_handled, elapsed);
         self.input.begin_frame();
+        // 无人值守/诊断：BECF_MAX_FRAMES=N 或命令行 `--exit-after N` 跑满 N 帧后干净退出
+        // （A/B、600 帧曲线、抓图/诊断实例）。`--exit-after` 是给自动化脚本的确定性帧上限，
+        // 与外部 30s 超时兜底叠加，避免诊断窗口在用户桌面残留。
+        let max_frames = std::env::var("BECF_MAX_FRAMES")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .or(self.exit_after_frames);
+        if let Some(n) = max_frames {
+            if n > 0 && self.frame_no >= n {
+                crate::runlog::finish(0, "max-frames");
+                std::process::exit(0);
+            }
+        }
+    }
+
+    /// 验收自动化：按时间轴脚本化鼠标/键盘（`BECF_EDITOR_AUTO_UI`）。
+    ///
+    /// 语法：`<毫秒>:<op>[:<参数>]`，多条用 `|` 分隔；时间从进程启动算起（墙钟）。
+    /// 支持的 op：`move:x,y`（逻辑像素，粘性保持）、`down`、`up`、`rclick`、
+    /// `key:<名字>`（同 `script_input::key_from_name`）、`text:<要输入的字符>`。
+    ///
+    /// 为什么不用外部注入：本环境 `omni_device_use` 在子层不可用，而窗口级
+    /// 注入又会污染真实输入；这里在**帧首**改 `self.input`，编辑器随后照常走
+    /// `hit_hierarchy` / 拖拽生命周期 / 上下文菜单，全程不绕过任何分支。
+    fn apply_auto_ui_script(&mut self) {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        static STEPS: std::sync::OnceLock<Vec<(f32, String)>> = std::sync::OnceLock::new();
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static LAST_MOUSE: std::sync::OnceLock<std::sync::Mutex<Option<Vec2>>> =
+            std::sync::OnceLock::new();
+        let Ok(spec) = std::env::var("BECF_EDITOR_AUTO_UI") else {
+            return;
+        };
+        let last_mouse = LAST_MOUSE.get_or_init(|| std::sync::Mutex::new(None));
+        // 粘性鼠标位置：窗口没有真实移动事件时，注入的坐标每帧都要保持，
+        // 否则 hover/拖拽落点会被上一帧的清零状态带偏。
+        if let Ok(g) = last_mouse.lock() {
+            if let Some(m) = *g {
+                self.input.mouse = m;
+            }
+        }
+        let steps = STEPS.get_or_init(|| {
+            spec.split('|')
+                .filter_map(|tok| {
+                    let t = tok.trim();
+                    if t.is_empty() {
+                        return None;
+                    }
+                    let (t0, op) = t.split_once(':')?;
+                    let t0 = t0.trim().parse::<f32>().ok()?;
+                    Some((t0, op.trim().to_string()))
+                })
+                .collect::<Vec<_>>()
+        });
+        let start = START.get_or_init(std::time::Instant::now);
+        let now = start.elapsed().as_secs_f32() * 1000.0;
+        loop {
+            let i = NEXT.load(std::sync::atomic::Ordering::Relaxed);
+            if i >= steps.len() {
+                break;
+            }
+            let (t0, op) = &steps[i];
+            if now < *t0 {
+                break;
+            }
+            NEXT.store(i + 1, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("[auto-ui] t={:.0}ms op={op}", now);
+            if let Some(arg) = op.strip_prefix("move:") {
+                let mut it = arg.split(',');
+                if let (Some(x), Some(y)) = (it.next(), it.next()) {
+                    if let (Ok(x), Ok(y)) = (x.trim().parse::<f32>(), y.trim().parse::<f32>()) {
+                        let p = Vec2::new(x, y);
+                        self.input.mouse = p;
+                        if let Ok(mut g) = last_mouse.lock() {
+                            *g = Some(p);
+                        }
+                    }
+                }
+            } else if op == "down" {
+                self.input.mouse_down[0] = true;
+                self.input.mouse_pressed[0] = true;
+            } else if op == "up" {
+                self.input.mouse_down[0] = false;
+                self.input.mouse_pressed[0] = false;
+            } else if op == "rclick" {
+                self.input.mouse_down[1] = true;
+                self.input.mouse_pressed[1] = true;
+            } else if op == "rrelease" {
+                self.input.mouse_down[1] = false;
+                self.input.mouse_pressed[1] = false;
+            } else if let Some(name) = op.strip_prefix("key:") {
+                if let Some(k) = crate::script_input::key_from_name(name.trim()) {
+                    self.input.press(k);
+                }
+            } else if let Some(name) = op.strip_prefix("keyup:") {
+                // 松键：`Input::press` 只在"键之前没按下"时置 just_pressed，
+                // 连续两次 `key:down` 只有第一次生效 —— 自动化切条目必须配对 keyup。
+                if let Some(k) = crate::script_input::key_from_name(name.trim()) {
+                    self.input.release(k);
+                }
+            } else if let Some(txt) = op.strip_prefix("text:") {
+                self.input.text.push_str(txt);
+            } else if let Some(d) = op.strip_prefix("wheel:") {
+                // 教程面板取证：滚轮与真滚轮同一条通道（`Input::wheel` 帧内累加）。
+                if let Ok(v) = d.trim().parse::<f32>() {
+                    self.input.wheel += v;
+                }
+            } else if op == "guides" {
+                // 等价于「帮助 → 教程」：打开教程面板（与脚本编辑器同一条输入通道）。
+                let stamp = format!("{:02}:{:02}", (self.time as u32) / 60, (self.time as u32) % 60);
+                self.editor.open_guide_panel(&stamp);
+            } else if let Some(arg) = op.strip_prefix("drop:") {
+                // L（3D 收口）：等价 OS 拖放（`WindowEvent::DroppedFile`）——
+                // 进同一条 `flush_dropped_files` 通道，走的还是编辑器真实导入逻辑。
+                for s in arg.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    self.dropped_files.push(std::path::PathBuf::from(s));
+                }
+                eprintln!("[auto-ui] drop queued arg={arg}");
+            } else if let Some(rel) = op.strip_prefix("model:") {
+                // L（3D 收口）：等价项目面板双击模型（实例化到相机前方地面）。
+                let stamp = format!("{:02}:{:02}", (self.time as u32) / 60, (self.time as u32) % 60);
+                if self
+                    .editor
+                    .instantiate_model_at_ground(&stamp, rel.trim())
+                    .is_some()
+                {
+                    self.editor.save_entity_scene(&stamp);
+                }
+            } else if op == "save" {
+                // 验收钩子：等价 Ctrl+S（保存当前场景），用于"拖拽/改父后落盘"的证据。
+                let stamp = format!("{:02}:{:02}", (self.time as u32) / 60, (self.time as u32) % 60);
+                self.editor.save_entity_scene(&stamp);
+            } else if op == "pickfiles" {
+                // 验收钩子：等价右键「导入资产文件…」（弹原生多选对话框）。
+                let stamp = format!("{:02}:{:02}", (self.time as u32) / 60, (self.time as u32) % 60);
+                self.editor.open_import_files_dialog(&stamp);
+            } else if let Some(arg) = op.strip_prefix("import:") {
+                // 2D 收口：无原生对话框的自动化入口 —— 直接把路径喂进导入落盘路径。
+                let stamp = format!("{:02}:{:02}", (self.time as u32) / 60, (self.time as u32) % 60);
+                let paths = arg
+                    .split(';')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .collect::<Vec<_>>();
+                self.editor.project_import_files(&stamp, &paths);
+            } else if let Some(rel) = op.strip_prefix("sprite:") {
+                // 2D 收口：等价于项目面板右键「创建 Sprite 实体」。
+                let stamp = format!("{:02}:{:02}", (self.time as u32) / 60, (self.time as u32) % 60);
+                if self.editor.create_sprite_from_texture(&stamp, rel.trim()).is_some() {
+                    self.editor.save_entity_scene(&stamp);
+                }
+            } else if let Some(name) = op.strip_prefix("newscene:") {
+                // 2D 收口：等价于场景菜单「新建场景…」+ 命名确认。
+                let stamp = format!("{:02}:{:02}", (self.time as u32) / 60, (self.time as u32) % 60);
+                match self.editor.new_scene(&stamp, name.trim()) {
+                    Ok(rel) => eprintln!("[auto-ui] 新建场景 {rel}"),
+                    Err(e) => eprintln!("[auto-ui] 新建场景失败: {e}"),
+                }
+            } else {
+                eprintln!("[auto-ui] 未知 op：{op}");
+            }
+        }
+    }
+
+    /// 2D 收口（2026-12-14）：处理本帧收到的拖拽文件（`WindowEvent::DroppedFile`）。
+    ///
+    /// 空列表时零开销。导入走编辑器同一条 `project_import_files`：目录递归展开、
+    /// 重名自动改名、源文件不动，日志口径与「Import Asset Files…」对话框一致。
+    fn flush_dropped_files(&mut self) {
+        if self.dropped_files.is_empty() {
+            return;
+        }
+        let paths = std::mem::take(&mut self.dropped_files);
+        let stamp = format!("{:02}:{:02}", (self.time as u32) / 60, (self.time as u32) % 60);
+        eprintln!("[drop] files={} first={}", paths.len(), paths[0].display());
+        let out = self.editor.project_import_files(&stamp, &paths);
+        eprintln!("[drop] imported={}", out.len());
+    }
+
+    /// 把本帧待写的验收 dump 落盘（`BECF_EDITOR_DUMP_FRAMES/DIR`）。
+    ///
+    /// 必须在 `present()` 之后调用：直显路径不回读，`pixels_for_read` 会明确
+    /// 拒绝陈旧缓冲并打一行说明，而不是写出黑图当证据。
+    fn flush_frame_dump(&mut self) {
+        let Some((n, path)) = self.dump_pending.take() else {
+            return;
+        };
+        let (w, h) = (self.fb.width, self.fb.height);
+        match self.fb.pixels_for_read("editor-dump") {
+            Ok(px) => match crate::capture::write_png(&path, w, h, px) {
+                Ok(()) => eprintln!("[dump] frame={n} -> {}", path.display()),
+                Err(e) => eprintln!("[dump] 写帧失败 {}: {e}", path.display()),
+            },
+            Err(e) => eprintln!(
+                "[dump] frame={n} 跳过 {}：{e}（直显模式不回读，请用 BECF_DIRECT_PRESENT=0）",
+                path.display()
+            ),
+        }
+    }
+
+    /// 运行日志逐帧喂入（runlog 内部决定采样间隔；未启动时零开销）。
+    fn feed_runlog(&mut self, present_now: &'static str) {
+        let f = self.frame_no;
+        let (w, h) = (self.fb.width, self.fb.height);
+        let backend = self
+            .fb
+            .gpu_backend()
+            .or_else(|| self.fb.external_backend())
+            .unwrap_or("rust")
+            .to_string();
+        // 本帧实际直显状态（帧尾 try_direct_present 成功才为 true）。
+        let direct_actual = self.fb.direct_present();
+        // 配置/探测门控口径（保留给 headless 验收解析 direct_present=1）。
+        let direct_gate =
+            self.direct_present_enabled && self.direct_available && self.capture.is_none();
+        crate::runlog::render_info(
+            &backend,
+            &self.fb.gpu_info_line().unwrap_or_default(),
+            w,
+            h,
+            self.fb.aa_resolve_mode(),
+            direct_actual,
+            direct_gate,
+            present_now,
+        );
+        // GPU 场景通道接管时，framebuffer 的旧统计是 0：先取通道自报的数字，
+        // 否则 [frame] 一直 tris=0 draws=0（假数据，排查时误导）。
+        let gs_now = self.edit_render.gpu_stats;
+        let (tris, draws) = if self.edit_render.gpu_active && gs_now.tris > 0 {
+            (gs_now.tris, gs_now.ocean_draws as u64)
+        } else if let Some(s) = self.fb.gpu_last_stats() {
+            (s.tris, self.fb.gpu_draw_calls())
+        } else if let Some(s) = self.fb.external_last_stats() {
+            (s.tris, 0)
+        } else {
+            (0, 0)
+        };
+        let cam = if self.mode == AppMode::Editor {
+            self.editor.editor_camera_descriptor()
+        } else {
+            self.game.game_camera()
+        };
+        // 像素统计只在采样帧做（默认每 10 帧），且只在 CPU 像素有效时。
+        let luma = if f <= 1 || f % 10 == 0 {
+            self.fb
+                .pixels_for_read("runlog")
+                .ok()
+                .map(|px| {
+                    let step = (px.len() / 20_000).max(1);
+                    let (mut sum, mut n, mut nonbg) = (0f64, 0u64, 0u64);
+                    for c in px.iter().step_by(step) {
+                        let r = (c >> 16) & 0xFF;
+                        let g = (c >> 8) & 0xFF;
+                        let b = c & 0xFF;
+                        sum += 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
+                        n += 1;
+                        // 引擎清屏底色（BG_DEEP）视为背景。
+                        if *c != 0 && *c != 0x000B_0D10 {
+                            nonbg += 1;
+                        }
+                    }
+                    let n = n.max(1) as f64;
+                    ((sum / n) as f32, (nonbg as f64 / n) as f32)
+                })
+        } else {
+            None
+        };
+        let mode_str: &'static str = if self.hub.is_some() {
+            "hub"
+        } else {
+            match self.mode {
+                AppMode::Editor => "editor",
+                AppMode::Playing => "play",
+                AppMode::Paused => "paused",
+                AppMode::Settlement => "settlement",
+            }
+        };
+        // 用本帧帧尾判定的呈现路径（present_now），而不是上一帧的 self.present_mode，
+        // 这样首帧/切换帧的 [frame] 行也能立即反映 softbuffer/swap。
+        let present: &'static str = if self.capture.is_some() {
+            "offscreen"
+        } else {
+            present_now
+        };
+        crate::runlog::frame(crate::runlog::FrameSample {
+            frame: f,
+            mode: mode_str,
+            present,
+            direct: direct_actual,
+            width: w,
+            height: h,
+            tris,
+            draws,
+            fps: self.fps,
+            cam_eye: cam.as_ref().map(|c| [c.eye.x, c.eye.y, c.eye.z]),
+            cam_target: cam.as_ref().map(|c| [c.target.x, c.target.y, c.target.z]),
+            cam_fov: cam.as_ref().map(|c| c.fov_y.to_degrees()),
+            pixels_valid: self.fb.pixels_valid(),
+            luma,
+            sections: self.last_sections,
+        });
     }
 
     /// 帧级呈现日志 `[fr]`：默认开启（`BECF_FRAME_LOG=0` 关），每 10 帧一行，
@@ -1834,6 +3080,9 @@ impl App {
     /// 呈现路径上出现的故障，不能只在调试开关打开时才输出。
     fn log_frame(&mut self, mode: &'static str, direct_handled: bool, elapsed: std::time::Duration) {
         self.frame_no = self.frame_no.wrapping_add(1);
+        // P1 运行日志（默认开）：帧号 / draw call / 三角数 / 相机 / 黑屏检测。
+        // 与界面无关，只读上报；`BECF_RUNLOG=0` 关闭。
+        self.feed_runlog(mode);
         if !self.frame_log {
             return;
         }
@@ -1865,11 +3114,12 @@ impl App {
         }
         let (ow, oh) = (self.last_overlay.0, self.last_overlay.1);
         eprintln!(
-            "[fr] frame={} mode={} attach_ok={} swap_ok={} resolve_ssaa={} readback_px={} \
+            "[fr] frame={} mode={} direct={} attach_ok={} swap_ok={} resolve_ssaa={} readback_px={} \
              overlay={}x{} overlay_writes={} chrome={} pixels_valid={} glErr={} \
              submit_ms={:.2} frame_ms={:.2}",
             self.frame_no,
             mode,
+            if direct_handled { 1 } else { 0 },
             self.last_attach_ok,
             self.last_swap_ok,
             self.fb.aa_resolve_mode(),
@@ -1937,7 +3187,77 @@ impl App {
     }
 
     /// `BECF_RENDER_STATS=1` 时每 60 帧打印一次后端统计（验收对比用）。
+    fn render_diag_frame(&mut self) {
+        // 编辑器复选框 + `BECF_RENDER_LOG` 取或；两者都关时这里立刻返回。
+        self.render_diag
+            .set_enabled(self.editor.render_log_checkbox());
+        if !self.render_diag.is_enabled() {
+            return;
+        }
+        // 近/远裁面与真实出图用的世界/相机口径必须和上面的绘制分支一致：
+        // Game 标签优先运行时世界 + 场景主相机，其余走编辑器世界/机位。
+        let (near, far) = if self.editor.is_playing() {
+            (0.1f32, 1000.0f32)
+        } else {
+            self.game.editor_viewpoint_near_far()
+        };
+        let game_view = self.editor.is_game_tab();
+        let mats = {
+            let (world, cam) = if game_view {
+                (
+                    self.editor
+                        .play_world()
+                        .or_else(|| self.editor.editor_entity_world()),
+                    if self.editor.is_playing() {
+                        self.editor
+                            .play_camera_descriptor()
+                            .or_else(|| self.editor.editor_camera_descriptor())
+                    } else {
+                        // Edit + Game：诊断也按预览机位（无主相机则没有 cam，跳过采样）。
+                        self.editor.preview_camera_descriptor()
+                    },
+                )
+            } else {
+                (
+                    self.editor.editor_entity_world(),
+                    self.editor.editor_camera_descriptor(),
+                )
+            };
+            match world {
+                Some(w) => {
+                    self.render_diag.sample_world(w, cam.as_ref(), near, far)
+                }
+                None => (0, 0, 0, 0, 0, 0, 0, 0),
+            }
+        };
+        let sample = crate::render_diag::FrameSample {
+            fps: self.fps,
+            backend: self.fb.gpu_kind().unwrap_or("cpu").to_string(),
+            draw_calls: self.fb.gpu_draw_calls(),
+            quads_2d: self.edit_render.sprite_quads,
+            sprites_tex: mats.0,
+            sprites_flat: mats.1,
+            tiles_tex: mats.2,
+            tiles_flat: mats.3,
+            part_tex: mats.4,
+            part_flat: mats.5,
+            mesh_drawn: self.edit_render.drawn_mesh_ids().len(),
+            mesh_hidden: self.edit_render.hidden_mesh_ids().len(),
+            mesh_missing: self.edit_render.missing_mesh_ids().len(),
+            cull_near: mats.6,
+            cull_far: mats.7,
+            near,
+            far,
+        };
+        if let Some(line) = self.render_diag.note_frame(sample) {
+            self.editor.push_render_diag_line(&line);
+        }
+    }
+
     fn report_render_stats(&mut self) {
+        // C（2026-12-14）：可开关的渲染诊断，每帧采样、每秒汇总一行。
+        // 关闭时只是一次 bool 判断 + 一次 return，不影响帧率。
+        self.render_diag_frame();
         if std::env::var_os("BECF_RENDER_STATS").is_none() {
             return;
         }
@@ -1994,6 +3314,15 @@ impl App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            eprintln!(
+                "[loop] resumed n={n} window_present={}",
+                self.window.is_some()
+            );
+        }
         if self.window.is_some() {
             return;
         }
@@ -2054,6 +3383,16 @@ impl ApplicationHandler for App {
         }
         match event {
             WindowEvent::CloseRequested => el.exit(),
+            // 2D 收口（2026-12-14）：把文件/文件夹**拖进窗口**即导入到 `assets/imported/`。
+            // 与「Import Asset Files…」对话框共用 `Editor::project_import_files`，
+            // 落盘口径（重名自动改名、源文件不动）完全一致。
+            WindowEvent::DroppedFile(path) => {
+                self.dropped_files.push(path);
+                // 拖放是平台事件，可能一次来多个；这一帧末统一处理（见 `flush_dropped_files`）。
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
                     let _ = size;
@@ -2067,6 +3406,15 @@ impl ApplicationHandler for App {
                 self.sync_size();
             }
             WindowEvent::RedrawRequested => {
+                #[cfg(target_os = "android")]
+                {
+                    static N: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n <= 3 || n % 30 == 0 {
+                        eprintln!("[loop] redraw n={n}");
+                    }
+                }
                 self.frame();
                 if self.exit_requested {
                     el.exit();
@@ -2098,13 +3446,25 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                // 注入回放期间不累计绝对坐标差、也不更新位移基准（见 device_event
+                // 的同款说明）：位移唯一来源是时间线里的 `move`/`delta`。这里只
+                // 更新指针位置，保证 UI 命中/悬停口径仍然可用。
+                if self.dev_input.is_some() {
+                    self.input.mouse = becf_core::math::Vec2::new(
+                        position.x as f32 / self.scale,
+                        position.y as f32 / self.scale,
+                    );
+                    return;
+                }
                 let pos = becf_core::math::Vec2::new(
                     position.x as f32 / self.scale,
                     position.y as f32 / self.scale,
                 );
-                // 帧内累计鼠标位移（右键拖拽轨道相机用）；begin_frame 会清零。
+                // 帧内累计鼠标位移：编辑器右键轨道/Play 的**回退**来源。
+                // Play 抓取态优先用原始位移（device_event），且抓取时过滤回中大跳。
                 if let Some(prev) = self.last_mouse {
-                    self.input.mouse_delta = self.input.mouse_delta + (pos - prev);
+                    let win = (self.fb.width as f32, self.fb.height as f32);
+                    self.input.cursor_motion(pos - prev, win, self.play_grab);
                 }
                 self.last_mouse = Some(pos);
                 self.input.mouse = pos;
@@ -2127,10 +3487,15 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                self.input.wheel = match delta {
+                // E（2026-12-14）：一帧内多格滚轮必须**累加**，不能覆盖赋值。
+                // 旧实现 `=` 会让同一帧的第 2..n 个 wheel 事件冲掉第 1 个，
+                // 快速滚动的幅度全丢，表现为"脚本编辑器经常滚不动"。
+                // `input.clear()` 每帧清零，所以这里是"帧内累计"。
+                let d = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
+                self.input.wheel += d;
             }
             _ => {}
         }
@@ -2139,6 +3504,41 @@ impl ApplicationHandler for App {
     /// 失焦/切窗口：清空按键位图、退出右键视角、恢复光标、相机速度归零。
     /// 注意：winit 的 `ApplicationHandler` 没有同名回调，故放在 `impl App`（:2261）内。
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 3 || n % 30 == 0 {
+                eprintln!(
+                    "[loop] about_to_wait n={n} window_present={}",
+                    self.window.is_some()
+                );
+            }
+        }
+        // Android 生命周期兜底（仅 android）：入口 EGL 探针在 winit EventLoop 创建前
+        // 调用 poll_events，消费了 InitWindow/Resume。winit 0.30.9 仅在 InitWindow 时
+        // 发 Resumed（mod.rs:214），且 RedrawRequested 受内部 running（Resume 置位，
+        // mod.rs:332/274）门控，因此 resumed()/RedrawRequested 都不会触发。
+        // EGL surface/context 已由 App::new 的 android_egl 单例建好，这里在
+        // about_to_wait（始终派发，mod.rs:360）按 ~60fps 直接驱动 frame()，绕过缺失的
+        // winit 重绘事件。winit 窗口仅用于输入/尺寸，EGL 直显不依赖它。
+        #[cfg(target_os = "android")]
+        {
+            if self.window.is_none() {
+                let now = Instant::now();
+                if now.duration_since(self.last).as_millis() >= 16 {
+                    self.frame();
+                    if self.exit_requested {
+                        el.exit();
+                        return;
+                    }
+                }
+                el.set_control_flow(ControlFlow::WaitUntil(
+                    now + Duration::from_millis(8),
+                ));
+                return;
+            }
+        }
         // 开发模式事件注入：文件可在窗口启动后写入；首次读取成功后按时间线投递。
         if self.dev_input.is_none() {
             if let Some(path) = self.dev_input_path.clone() {
@@ -2155,7 +3555,7 @@ impl ApplicationHandler for App {
         }
 
         let due_actions = if let Some(script) = self.dev_input.as_mut() {
-            script.due_actions()
+            script.due_actions_at_frame(self.frame_no)
         } else {
             Vec::new()
         };
@@ -2185,15 +3585,20 @@ impl ApplicationHandler for App {
                             self.window_event(el, window_id, event);
                         }
                         DevInputAction::MoveDelta(dx, dy) => {
-                            let scale = self.scale as f64;
-                            let nx = self.input.mouse.x + dx as f32;
-                            let ny = self.input.mouse.y + dy as f32;
-                            eprintln!("[dev-input] CursorDelta=({dx:.1},{dy:.1}) -> logical=({nx:.1},{ny:.1})");
-                            let event = WindowEvent::CursorMoved {
-                                device_id: DeviceId::dummy(),
-                                position: PhysicalPosition::new(nx as f64 * scale, ny as f64 * scale),
-                            };
-                            self.window_event(el, window_id, event);
+                            eprintln!("[dev-input] CursorDelta=({dx:.1},{dy:.1}) 逻辑坐标保持({:.1},{:.1})", self.input.mouse.x, self.input.mouse.y);
+                            // 注入位移一律按「原始设备位移」处理，与真机锁定光标同语义：
+                            // 真机 Play 下视角只认 `DeviceEvent::MouseMotion`（raw_delta），
+                            // 而离屏抓帧既没有设备事件、又没有 `last_mouse` 基准
+                            // （`Input::cursor_motion` 要求有上一位置才产生位移），
+                            // 若走绝对坐标差就恒为零 → 抓帧里鼠标视角永远不动。
+                            // 因此这里直接调 `raw_motion`：写入 raw_delta 并同步
+                            // mouse_delta（脚本 `mouse_delta()` / 编辑器视角读到的就是它）。
+                            //
+                            // **不移动逻辑指针**：锁定光标语义下指针是固定的，只有位移量。
+                            // 旧版把 delta 也累加到 `input.mouse`，指针很快被推到视口外，
+                            // 编辑器右键视角的 `mouse_in_vp` 判据随即失败，注入的拖拽
+                            // 直接被忽略（表现为"拖 Scene 没反应"）。位置请用 `move x y`。
+                            self.input.raw_motion(dx as f32, dy as f32);
                         }
                         DevInputAction::MouseButtonDown(btn) => {
                             let button = match btn {
@@ -2236,11 +3641,43 @@ impl ApplicationHandler for App {
             }
         }
 
+        // Android：winit 官方建议用 Poll（WaitUntil 在部分设备上被判定空闲而挂起，
+        // 且本循环末尾本就 request_redraw）。Windows 保持 8.3ms 定时，逐行不动。
+        #[cfg(target_os = "android")]
+        el.set_control_flow(ControlFlow::Poll);
+        #[cfg(not(target_os = "android"))]
         el.set_control_flow(ControlFlow::WaitUntil(
             Instant::now() + Duration::from_micros(8_300),
         ));
         if let Some(w) = &self.window {
             w.request_redraw();
+        }
+    }
+
+    /// 原始鼠标位移（`WM_INPUT` 通道）。
+    ///
+    /// 这是 Play 抓取态唯一可信的位移来源：不受窗口裁剪、光标回中、绝对坐标
+    /// 跳变影响。`delta` 是物理像素，先除以 DPI 缩放再交给 [`Input`]，与
+    /// `mouse`/`mouse_delta` 的逻辑像素口径一致。
+    ///
+    /// 无窗口（headless）或驱动不提供该事件时不会到达这里，此时
+    /// `mouse_delta` 退回绝对坐标差（见 [`Input::cursor_motion`]）。
+    fn device_event(
+        &mut self,
+        _el: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            // 注入回放期间忽略真实设备位移：抓帧时桌面上真实鼠标的任何抖动都会
+            // 混进视角（曾经把 `fire` 轮次的 pitch 拽到 -0.26，导致同一批帧
+            // 不可复现）。回放期唯一输入源是时间线文件。
+            if self.dev_input.is_some() {
+                return;
+            }
+            let s = if self.scale > 0.01 { self.scale } else { 1.0 };
+            self.input
+                .raw_motion((delta.0 as f32) / s, (delta.1 as f32) / s);
         }
     }
 }
@@ -2266,6 +3703,10 @@ fn run_impl(
     hub: Option<Hub>,
     factory: Option<GameFactory>,
 ) -> Result<(), String> {
+    // 无头资产验收：`--rig-probe <bf> <clip> [t...]` 在创建窗口/初始化渲染前直接运行并退出。
+    if let Some(code) = crate::rig_probe_cli::handle_cli_if_present() {
+        std::process::exit(code);
+    }
     let _ = theme::BG_DEEP;
     // CLI 渲染覆盖（`--render-scale` / `--res` / `--aa`）：必须在**所有**启动汇合点生效。
     // 此前只有 play.rs（game-only 正式外壳）解析写进它自己的 AppConfig，mainstream
@@ -2298,7 +3739,26 @@ fn run_impl(
         env_aa,
         cli.aa
     );
+    // Android：winit 要求用 EventLoopBuilderExtAndroid 注入 android-activity 的 AndroidApp，
+    // 否则 EventLoop::new() 会在 winit android 后端 panic（"An AndroidApp ... is required"）。
+    // 与 play.rs 同一套桥；Windows 路径保持 EventLoop::new() 不变。
+    #[cfg(not(target_os = "android"))]
     let el = EventLoop::new().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "android")]
+    let el = {
+        use winit::platform::android::EventLoopBuilderExtAndroid;
+        let app = crate::android_bridge::take_android_app().ok_or_else(|| {
+            "AndroidApp 未注入：android_main 未调用 becf_engine::android_bridge::set_android_app"
+                .to_string()
+        })?;
+        winit::event_loop::EventLoopBuilder::new()
+            .with_android_app(app)
+            .build()
+            .map_err(|e| e.to_string())?
+    };
+    #[cfg(target_os = "android")]
+    el.set_control_flow(ControlFlow::Poll);
+    #[cfg(not(target_os = "android"))]
     el.set_control_flow(ControlFlow::WaitUntil(
         Instant::now() + Duration::from_millis(8),
     ));
@@ -2424,14 +3884,79 @@ impl App {
 
     /// 失焦/切窗口：清空按键位图、退出右键视角、恢复光标、相机速度归零。
     fn handle_window_focus_lost(&mut self) {
-        self.input.clear_all();
+        // 自动化注入（`BECF_DEV_INPUT_FILE`）时不允许失焦清理：离屏抓帧窗口
+        // 经常拿不到前台焦点，winit 会在中途补一条 `Focused(false)`，一旦清空
+        // 按键位图与位移，注入的 `down`/`keydown`/`delta` 就被抹掉，表现为
+        // "同一动作有时生效、有时画面完全不变"（像素差恒 0）。注入回放期间
+        // 输入的唯一来源是时间线文件，因此这里保留位图。
+        if self.dev_input.is_some() {
+            eprintln!("[dev-input] 收到失焦事件：注入回放中，保留按键位图与鼠标位移");
+        } else {
+            self.input.clear_all();
+        }
         self.alt_down = false;
         self.editor.on_editor_focus_lost();
         self.last_mouse = None;
+        // Play 抓取态一并复位：回到前台后由 `sync_play_cursor_grab` 重新抓。
+        self.play_grab = false;
         if let Some(window) = &self.window {
             use winit::window::CursorGrabMode;
             let _ = window.set_cursor_visible(true);
             let _ = window.set_cursor_grab(CursorGrabMode::None);
         }
     }
+
+    /// Play 态光标抓取/恢复（每帧幂等调用）。
+    ///
+    /// 语义（Unity Play 同口径）：
+    /// * 进入 Play **且停在 Game 标签** → 隐藏光标 + `CursorGrabMode::Locked`，
+    ///   鼠标位移只由原始位移（`DeviceEvent::MouseMotion`）提供；
+    /// * Play 但停在 Scene 标签 → **不抓光标**，鼠标完整交给编辑器 Scene 导航，
+    ///   游戏脚本也拿不到 Scene 的鼠标/键盘（LevelGame 侧按 `editor_view` 门控）；
+    /// * 退出 Play / 暂停 / 结算 / 回编辑器 → 光标可见 + `CursorGrabMode::None`；
+    /// * `BECF_EDITOR_NO_CURSOR_LOCK=1`（无头/注入自动化）→ 一律不抓，只打一行
+    ///   `play_grab=skipped`，保证抓帧进程不会被 OS 光标锁定影响；
+    /// * 无窗口（`--headless`）→ 直接返回。
+    ///
+    /// 判据有两个来源：
+    /// * `editor.is_playing() && editor.is_game_tab()`：编辑器态 Play 的 Game 标签；
+    /// * `AppMode::Playing`：release-only 包直接进游戏（`start_in_editor=false`）。
+    fn sync_play_cursor_grab(&mut self) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let editor_game_tab = self.editor.is_playing()
+            && self.editor.is_game_tab()
+            && !self.editor.play_cursor_released();
+        let want = editor_game_tab || self.mode == AppMode::Playing;
+        let skipped = std::env::var_os("BECF_EDITOR_NO_CURSOR_LOCK").is_some();
+        let want = want && !skipped;
+        if want == self.play_grab {
+            return;
+        }
+        use winit::window::CursorGrabMode;
+        let _ = window.set_cursor_visible(!want);
+        let _ = window.set_cursor_grab(if want {
+            CursorGrabMode::Locked
+        } else {
+            CursorGrabMode::None
+        });
+        self.play_grab = want;
+        // 抓取切换必然伴随光标位置跳变：丢掉上一帧位置，防止把跳变当位移。
+        self.last_mouse = None;
+        self.input.mouse_delta = Vec2::ZERO;
+        self.input.raw_delta = Vec2::ZERO;
+        self.input.raw_seen = false;
+        eprintln!(
+            "[input] play_grab={}{}",
+            if want { "locked" } else { "released" },
+            if skipped {
+                " (BECF_EDITOR_NO_CURSOR_LOCK=1 skipped)"
+            } else {
+                ""
+            }
+        );
+    }
 }
+
+
