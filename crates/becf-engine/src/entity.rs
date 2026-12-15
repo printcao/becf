@@ -1461,6 +1461,12 @@ pub struct Rigidbody2DComp {
     pub gravity_scale: f32,
     pub velocity_x: f32,
     pub velocity_y: f32,
+    /// 角速度（弧度/秒，绕 Z；与 `Transform.yaw` 同单位/同符号）。
+    pub angular_velocity: f32,
+    /// 锁定旋转：true 时碰撞不产生/不积分角速度（老场景默认，行为不变）。
+    pub lock_rotation: bool,
+    /// 连续碰撞检测（CCD）：快速刚体按上一帧→本帧扫掠，避免穿透。
+    pub ccd: bool,
     pub mass: f32,
     /// 每秒线性阻尼（`v *= 1/(1+drag*dt)`）。
     pub drag: f32,
@@ -1476,6 +1482,9 @@ impl Default for Rigidbody2DComp {
             gravity_scale: 1.0,
             velocity_x: 0.0,
             velocity_y: 0.0,
+            angular_velocity: 0.0,
+            lock_rotation: true,
+            ccd: false,
             mass: 1.0,
             drag: 0.0,
             grounded: false,

@@ -13,6 +13,14 @@ flate2 = "1.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 jpeg-decoder = { version = "0.3", default-features = false }
+# KHR_draco_mesh_compression 解码（2026-12-16）：纯 Rust 实现（无 C++/cmake），
+# 只开解码相关 feature；编码器/点云编码不编入。真实样本 Box/Duck 已验证。
+draco-core = { version = "2.6.0", default-features = false, features = [
+    "decoder",
+    "point_cloud_decode",
+    "edgebreaker_valence_decode",
+    "legacy_bitstream_decode",
+] }
 # Ogg/Opus 解码（2026-12-11）：源音频实测全部是 Opus，lewton 解不了。
 opus-pure = { workspace = true }
 # 195 个源 ogg 里有 1 个是真 Vorbis（sfx_broom_tailwind.ogg），必须两种都解。

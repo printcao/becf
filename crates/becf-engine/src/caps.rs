@@ -449,14 +449,19 @@ impl CapabilityRegistry {
                 "纹理过滤",
                 CapabilityCategory::Texture,
                 ApplyMode::Immediate,
-                false,
-                "becf-core 纹理采样支持过滤模式，但房间/家具贴图与 Game 注入尚未接通；F 线纹理烘焙后生效。",
-                &["becf-core::texture", "becf-assets"],
+                true,
+                "能力面板值写 render.tex_filter 并即时同步 GPU 采样器（nearest/linear）：gl_fixed（2D/HUD 贴图）走全局覆盖、scene_gl（GPU 场景 albedo）按覆盖重设 min/mag filter；未配置跟随纹理自身 filter。",
+                &[
+                    "becf_gpu::set_tex_filter_override",
+                    "becf_gpu::gl_fixed::FixedGl::sync_tex_filter_override",
+                    "becf_gpu::scene_gl::SceneGl::sync_tex_filter_override",
+                ],
                 vec![ParamSchema::new(
                     "filter",
                     "过滤方式",
                     ParamKind::Enum(vec!["nearest".into(), "linear".into()]),
-                    ParamValue::Str("nearest".into()),
+                    // 默认 linear = 放行前引擎的实际行为（改前默认 nearest 但无消费方）。
+                    ParamValue::Str("linear".into()),
                     Some("render.tex_filter"),
                 )],
             ),
@@ -537,10 +542,14 @@ impl CapabilityRegistry {
                 "render.stats_overlay",
                 "渲染统计覆盖层",
                 render,
-                ApplyMode::NeedsReload,
-                false,
-                "当前仅支持启动时设置 BECF_RENDER_STATS=1 输出日志；编辑器内覆盖层尚未接线。",
-                &["BECF_RENDER_STATS", "App::report_render_stats"],
+                ApplyMode::Immediate,
+                true,
+                "编辑器视口左上角实时统计覆盖层（fps / 后端 / draw calls / tris / gpu µs）；面板勾选写 render.stats_overlay.enabled，BECF_RENDER_STATS=1 仍可强制开启。",
+                &[
+                    "editor.rs::stats_overlay_enabled_for",
+                    "editor.rs::stats_overlay_lines",
+                    "App::report_render_stats",
+                ],
                 vec![ParamSchema::new(
                     "enabled",
                     "显示统计",
@@ -935,6 +944,19 @@ pub struct CapabilityState {
     values: BTreeMap<String, ParamValue>,
     config: ConfigStore,
     pub warnings: Vec<String>,
+}
+
+/// 把「可即时生效」的渲染能力配置应用到 GPU 运行时。
+///
+/// 目前覆盖：`render.tex_filter` → `becf_gpu::set_tex_filter_override`
+/// （gl_fixed 与 scene_gl 的采样器在下次上传或覆盖值变化时同步）。
+/// 编辑器每帧 UI 与启动时调用（幂等，纯比较）。
+pub fn apply_runtime_overrides(state: &CapabilityState) {
+    let tf = state.get("render.tex_filter", "filter").and_then(|v| match v {
+        ParamValue::Str(s) => Some(s.as_str()),
+        _ => None,
+    });
+    becf_gpu::set_tex_filter_override(becf_gpu::tex_filter_override_from_cap_str(tf));
 }
 
 impl CapabilityState {

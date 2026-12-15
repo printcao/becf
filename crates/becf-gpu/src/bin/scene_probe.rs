@@ -337,6 +337,8 @@ fn textured_cube() -> GpuMesh {
         normals,
         uvs,
         indices,
+        skin_weights: Vec::new(),
+        skin_joints: Vec::new(),
     }
 }
 
@@ -383,6 +385,8 @@ fn grid_ground(half: f32, cells: usize) -> GpuMesh {
         normals,
         uvs,
         indices,
+        skin_weights: Vec::new(),
+        skin_joints: Vec::new(),
     }
 }
 
@@ -414,6 +418,8 @@ fn box_mesh(sx: f32, sy: f32, sz: f32) -> GpuMesh {
         normals,
         uvs,
         indices,
+        skin_weights: Vec::new(),
+        skin_joints: Vec::new(),
     }
 }
 
@@ -454,6 +460,8 @@ fn sphere_mesh(r: f32, seg: usize, rings: usize) -> GpuMesh {
         normals,
         uvs,
         indices,
+        skin_weights: Vec::new(),
+        skin_joints: Vec::new(),
     }
 }
 

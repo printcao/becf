@@ -67,6 +67,37 @@ pub struct PlaySettings {
     pub enabled: bool,
 }
 
+/// 进程级「Animator → 渲染」姿态发布表（实体 id → 每关节蒙皮矩阵）。
+///
+/// 这是 Animator → GPU 接缝的传输通道：`AnimatorDirector::update_world` 每帧
+/// 发布，`editor_render::EditorSceneRenderer::skin_matrices_for_entity` 消费。
+/// 用进程级是因为编辑器 Scene 视图与 LevelGame 各自持有渲染器（两个实例）。
+fn pose_slot() -> &'static std::sync::Mutex<HashMap<u64, Vec<[f32; 16]>>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, Vec<[f32; 16]>>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// 发布本帧全部受驱动实体的骨骼矩阵（整体替换）。
+pub fn publish_poses(map: HashMap<u64, Vec<[f32; 16]>>) {
+    if let Ok(mut g) = pose_slot().lock() {
+        *g = map;
+    }
+}
+
+/// 读某实体最近一次发布的骨骼矩阵；没有返回 `None`。
+pub fn published_pose(entity: u64) -> Option<Vec<[f32; 16]>> {
+    pose_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&entity).cloned())
+}
+
+/// 清空发布表（离开 Play / reset / 单测隔离）。
+pub fn clear_published_poses() {
+    publish_poses(HashMap::new());
+}
+
 /// 组件驱动的动画导演：按实体缓存 `SkinRuntime`，模板按模型 key 缓存。
 #[derive(Default)]
 pub struct AnimatorDirector {
@@ -99,6 +130,7 @@ impl AnimatorDirector {
     /// 清空实体播放状态（离开 Play / reset 时调用）；模板保留。
     pub fn clear_states(&mut self) {
         self.states.clear();
+        publish_poses(HashMap::new());
     }
 
     /// 当前已驱动的实体数。
@@ -299,6 +331,18 @@ impl AnimatorDirector {
             }
         }
 
+        // ── Animator → GPU 接缝（2026-12-16）──
+        // 把本帧每个受驱动实体的骨骼矩阵发布到进程级姿态表，供
+        // `editor_render::EditorSceneRenderer::skin_matrices_for_entity` 取用：
+        // 它优先于 `.level` skin/<id> 路径，CPU 顶点蒙皮与 GPU `u_bones[]` 共用。
+        let published: HashMap<u64, Vec<[f32; 16]>> = self
+            .states
+            .iter()
+            .filter(|(id, _)| world.get(**id).map(|e| e.active).unwrap_or(false))
+            .map(|(id, st)| (id.as_u64(), st.runtime.pose_matrices()))
+            .collect();
+        publish_poses(published);
+
         for msg in events {
             self.push_event(msg);
         }
@@ -424,7 +468,7 @@ pub fn enumerate_level_clips(model_id: &str) -> Option<Vec<ClipInfo>> {
 /// 按项目根 + volume/segment 解析 GLB 字节。
 ///
 /// 支持：绝对路径、项目相对路径、`assets/models/<stem>/<stem>.glb` 等常见布局。
-fn resolve_glb_bytes(project_root: &Path, volume: &str, segment: &str) -> Option<Vec<u8>> {
+pub(crate) fn resolve_glb_bytes(project_root: &Path, volume: &str, segment: &str) -> Option<Vec<u8>> {
     let seg = segment.replace('\\', "/");
     let vol = volume.trim().replace('\\', "/");
     let mut candidates: Vec<PathBuf> = Vec::new();

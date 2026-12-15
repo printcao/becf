@@ -30,7 +30,7 @@ pub const GUIDES: &[Guide] = &[
     Guide {
         id: "2d-editor",
         title: "2D 编辑器使用教程",
-        summary: "GUI 口径：新建 2D 项目、导入精灵图三种路径、PNG 一键建 Sprite、图集与动画、相机、脚本、Play、打包",
+        summary: "GUI 口径：新建 2D 项目、五格式贴图（png/jpg/jpeg/bmp/tga、魔数优先）、SpriteMask、Tilemap 染色/自动拼接、Camera2D、screen_to_world、触发事件、图集动画、Play 与打包",
         body: include_str!("../../../docs/2d/2D编辑器使用教程-20261214.md"),
     },
     Guide {
@@ -42,7 +42,7 @@ pub const GUIDES: &[Guide] = &[
     Guide {
         id: "2d-api",
         title: "2D 组件与 API 参考",
-        summary: "Sprite / SpriteAnimation / Collider2D / Rigidbody2D 等组件字段契约与脚本 API",
+        summary: "Sprite / SpriteAnimation / SpriteMask / Tilemap / Collider2D / Rigidbody2D（angular_velocity/lock_rotation/ccd）字段契约、screen_to_world 坐标反算与脚本 API",
         body: include_str!("../../../docs/2d/2D组件与API参考.md"),
     },
     Guide {
@@ -81,6 +81,32 @@ pub const GUIDES: &[Guide] = &[
         title: "2D 物理与碰撞：Collider2D / Rigidbody2D 全链路",
         summary: "六段贯通（能加/能编/能拖/能看/能存/能跑能测）：字段表、body_type 分流、层与掩码、碰撞事件收件箱、raycast2d、自适应子步防穿透、编辑器线框与拖手柄、像素↔世界同一投影快照（往返 ≤0.5px）",
         body: include_str!("../../../docs/2d/2D物理与碰撞-20261215.md"),
+    },
+
+    // ── 2026-12-16 第二轮文档线新增（id 均不以 `2d-` 开头，避免破坏前缀档测试）──
+    Guide {
+        id: "3d-tutorial",
+        title: "3D 编辑器使用教程（20261216 对齐版）",
+        summary: "新建 3D 工程到太阳光/平台/方块阴影/水面/Play/打包；Mesh LOD 距离选段、Draco 解码、Animator→GPU 蒙皮、相机 yaw/pitch 朝向坑、--pipeline 新建场景黑屏现状、无头抓帧",
+        body: include_str!("../../../docs/tutorial/3D编辑器使用教程-20261216.md"),
+    },
+    Guide {
+        id: "errors-v2",
+        title: "常见错误对照表（20261216 补充版）",
+        summary: "五格式贴图、瓦片碰撞、circle 推出/trigger、相机 yaw/pitch、Draco 解码、LOD、Animator 蒙皮、打包最小暴露与抓帧全黑的现象/根因/修法",
+        body: include_str!("../../../docs/tutorial/常见错误对照表-20261216.md"),
+    },
+    Guide {
+        id: "component-fields",
+        title: "组件字段参考（2D 与 3D，20261216）",
+        summary: "全部组件字段名/默认值/范围的代码核对表：Tilemap tile_tints/autotile、Rigidbody2D angular_velocity/lock_rotation/ccd、Mesh lod1/lod2 距离段、Animator 姿态发布与 GPU 蒙皮、Camera pitch 符号",
+        body: include_str!("../../../docs/tutorial/组件字段参考-2D与3D-20261216.md"),
+    },
+    Guide {
+        id: "gap2d-closeout",
+        title: "2D 缺口收口报告（20261216）",
+        summary: "SpriteMask 七字段几何裁剪、瓦片碰撞、Camera2D 接线、BMP/TGA 加载、编辑器 Play 触发事件派发、无头真实 aspect 的实测证据与提交",
+        body: include_str!("../../../docs/2d/2D缺口收口-20261216.md"),
     },
 ];
 
@@ -455,6 +481,25 @@ mod tests {
     }
 
     #[test]
+    fn round2_new_guides_registered_and_id_safe() {
+        // 第二轮新增的 4 篇：id 必须存在、正文非空，且不能以 `2d-` 开头
+        // （否则会破坏 rank_prefix_hits_all_2d_guides 的精确前缀断言），
+        // 也不能含 `api` 子串（否则 rank("api") 不再唯一命中 2d-api）。
+        for id in ["3d-tutorial", "errors-v2", "component-fields", "gap2d-closeout"] {
+            let g = find(id).unwrap_or_else(|| panic!("缺少 guide: {id}"));
+            assert!(!g.body.trim().is_empty(), "{id} 正文为空");
+            assert!(!id.starts_with("2d-"), "{id} 不能以 2d- 开头");
+            assert!(!id.contains("api"), "{id} 不能含 api 子串");
+        }
+        // 旧 errors / 3d-editor 保留为独立 guide。
+        assert!(find("errors").is_some());
+        assert!(find("3d-editor").is_some());
+        // `--guide 3d` 至少能命中新 3D 教程（前缀档多命中时由 CLI 列候选）。
+        let ids: Vec<&str> = rank("3d").iter().map(|h| h.guide.id).collect();
+        assert!(ids.contains(&"3d-tutorial"), "3d 前缀应命中新教程：{ids:?}");
+    }
+
+    #[test]
     fn rank_exact_id_beats_everything() {
         // "pack" 在别的正文里也出现过，但 id 精确必须独占（不降级到正文档）。
         let hits = rank("pack");
@@ -472,11 +517,17 @@ mod tests {
     }
 
     #[test]
-    fn rank_body_substring_finds_screen_to_world() {
+    fn rank_screen_to_world_ranks_2d_api_first() {
         let hits = rank("screen_to_world");
-        assert!(!hits.is_empty(), "2d-api 的正文必须含 screen_to_world");
-        assert_eq!(hits[0].guide.id, "2d-api", "正文出现次数最多的那篇排第一");
-        assert_eq!(hits[0].tier, 4);
+        assert!(!hits.is_empty(), "2d-api 必须能被 screen_to_world 命中");
+        assert_eq!(hits[0].guide.id, "2d-api", "正文/简介出现次数最多的那篇排第一");
+        // 第二轮把 screen_to_world 写进了 2d-api 简介，命中档由纯正文 tier4 提升到
+        // 标题/简介 tier3；两者都算正确，关键是首条仍是 2d-api。
+        assert!(
+            matches!(hits[0].tier, 3 | 4),
+            "应落在标题/简介(3)或正文(4)档，实际 tier={}",
+            hits[0].tier
+        );
     }
 
     #[test]

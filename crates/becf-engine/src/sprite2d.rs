@@ -9,7 +9,7 @@
 //!   因此半透明边缘不会互相挡住。
 //! * 动画只推进 `frame` / 换 `texture`（多文件序列），不改其它组件。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use becf_core::framebuffer::Framebuffer;
@@ -137,10 +137,13 @@ impl SpriteQuad {
 
 /// 统一排序/提交的 2D 绘制条目：单个精灵（可能展开成 1/9 个四边形）或瓦片地图
 /// （展开成 N 个格子四边形）。排序键都来自各自的 `sorting_layer/order`。
+///
+/// `Tilemap` 携带该地图在实体 `tilemaps` 中的下标：同一实体的多个 Tilemap
+/// 排序键（层/order/y/id）完全相同时，按下标稳定决胜。
 #[derive(Clone, Debug)]
 pub enum DrawEntry {
     Sprite(SpriteComp),
-    Tilemap(TilemapComp),
+    Tilemap(TilemapComp, usize),
 }
 
 /// 把一个四边形方案以两个三角形提交给 GPU（深度写关闭、alpha 混合）。
@@ -424,12 +427,13 @@ impl SpriteRenderer2D {
                 .then(a.1.cmp(&b.1))
                 .then(a.2.cmp(&b.2))
                 .then(a.3.cmp(&b.3))
+                .then(a.4.cmp(&b.4))
         });
 
         // 2D 精灵不参与深度竞争：层级由 `sorting_layer/order/y/id` 的画序保证，
         // 残留的深度测试（天空/后一遍 pass 写过深度）只会把精灵整块判掉。
         fb.set_depth_test(false);
-        for (_, _, _, _, pos, scale, entry, mask) in list {
+        for (_, _, _, _, _, pos, scale, entry, mask) in list {
             // 纹理缓存借用与 fb 不冲突：先把需要的信息读出来。
             let (texture_key, quads) = match &entry {
                 DrawEntry::Sprite(s) => {
@@ -458,7 +462,7 @@ impl SpriteRenderer2D {
                     };
                     (s.texture.clone(), quads)
                 }
-                DrawEntry::Tilemap(t) => {
+                DrawEntry::Tilemap(t, _index) => {
                     let Some(tex) = self.texture(&t.texture) else {
                         stats.skipped += 1;
                         stats.load_errors += 1;
@@ -972,18 +976,23 @@ fn uv_rect(s: &SpriteComp, tw: f32, th: f32) -> Option<(f32, f32, f32, f32)> {
     Some((col as f32 * cw, row as f32 * ch, cw, ch))
 }
 
-/// 收集结果条目：`(layer_rank, order, sort_y, entity_id, world_pos, scale, 绘制内容, 遮罩)`。
+/// 收集结果条目：`(layer_rank, order, sort_y, entity_id, sub_index, world_pos, scale, 绘制内容, 遮罩)`。
 ///
 /// `sort_y` = `-y`（1/16 单位量化）：y 越大（越靠世界里侧/越远）越先画，
 /// 于是同一层同一 order 的精灵按「远→近」叠放（俯视 2D 的 y-sort）。
 /// y 相同再按实体 id，保证顺序稳定可复现。
 ///
+/// `sub_index` 是同实体决胜键：精灵固定 0；Tilemap 为 `1 + tilemap 下标`，
+/// 于是同一实体的多个 Tilemap 在层/order/y/id 全相同时按下标稳定排序，
+/// 且精灵始终排在该实体的瓦片之前。
+///
 /// 遮罩只对 `DrawEntry::Sprite` 生效（九宫格同样裁剪）；瓦片地图不挂遮罩。
 pub(crate) type DrawItem = (
-    u8,
+    i32,
     i32,
     i32,
     u64,
+    u32,
     [f32; 3],
     [f32; 3],
     DrawEntry,
@@ -1003,6 +1012,14 @@ fn sort_key_y(y: f32) -> i32 {
 pub(crate) fn collect_draw_entries(world: &EntityWorld) -> (Vec<DrawItem>, usize) {
     let mut list: Vec<DrawItem> = Vec::new();
     let mut skipped = 0usize;
+    // 先汇总本帧所有 Sprite/Tilemap 的排序层，生成「内建固定秩 + 自定义字典序」表，
+    // 再用 layer_rank_with 查秩；未知自定义层不再被硬坍缩成 Default。
+    let mut all_layers: Vec<String> = Vec::new();
+    for e in &world.entities {
+        all_layers.extend(e.sprites.iter().map(|s| s.sorting_layer.clone()));
+        all_layers.extend(e.tilemaps.iter().map(|t| t.sorting_layer.clone()));
+    }
+    let layer_table = layer_order_table(&all_layers);
     for e in &world.entities {
         if !e.active || !e.visible {
             continue;
@@ -1028,10 +1045,11 @@ pub(crate) fn collect_draw_entries(world: &EntityWorld) -> (Vec<DrawItem>, usize
                     .find(|m| m.enabled)
                     .cloned();
                 list.push((
-                    layer_rank(&s.sorting_layer),
+                    layer_rank_with(&s.sorting_layer, &layer_table),
                     s.order,
                     sort_key_y(pos[1]),
                     e.id.as_u64(),
+                    0,
                     pos,
                     scale,
                     DrawEntry::Sprite(s.clone()),
@@ -1040,18 +1058,23 @@ pub(crate) fn collect_draw_entries(world: &EntityWorld) -> (Vec<DrawItem>, usize
             }
         }
         if has_tilemap {
-            let t = &e.tilemaps[0];
-            if !t.enabled || t.texture.trim().is_empty() {
-                skipped += 1;
-            } else {
+            // 遍历该实体**所有**启用且纹理非空的 Tilemap（不再只取 [0]）；
+            // 各自带自己的 sorting_layer/order 与 tilemap 下标，同键时按下标决胜。
+            // 空 tiles/全 -1 是合法 0 格，仍提交（不计 skipped）。
+            for (ti, t) in e.tilemaps.iter().enumerate() {
+                if !t.enabled || t.texture.trim().is_empty() {
+                    skipped += 1;
+                    continue;
+                }
                 list.push((
-                    layer_rank(&t.sorting_layer),
+                    layer_rank_with(&t.sorting_layer, &layer_table),
                     t.order,
                     sort_key_y(pos[1]),
                     e.id.as_u64(),
+                    1 + ti as u32,
                     pos,
                     scale,
-                    DrawEntry::Tilemap(t.clone()),
+                    DrawEntry::Tilemap(t.clone(), ti),
                     None,
                 ));
             }
@@ -1060,14 +1083,150 @@ pub(crate) fn collect_draw_entries(world: &EntityWorld) -> (Vec<DrawItem>, usize
     (list, skipped)
 }
 
-fn layer_rank(name: &str) -> u8 {
+/// 内建排序层规范名与固定秩（相对顺序不变：Background < Default < Foreground < UI）。
+pub const BUILTIN_LAYER_RANKS: [(&str, i32); 4] = [
+    ("Background", 0),
+    ("Default", 1),
+    ("Foreground", 2),
+    ("UI", 3),
+];
+
+/// 把任意写法的内建层名（大小写/简写/中文别名/空串）归一到 `(规范名, 固定秩)`。
+fn builtin_layer(name: &str) -> Option<(&'static str, i32)> {
     match name.trim().to_ascii_lowercase().as_str() {
-        "background" | "bg" | "背景" => 0,
-        "default" | "" | "默认" => 100,
-        "foreground" | "fg" | "前景" => 150,
-        "ui" => 200,
-        _ => 100,
+        "background" | "bg" | "背景" => Some(("Background", 0)),
+        "default" | "" | "默认" => Some(("Default", 1)),
+        "foreground" | "fg" | "前景" => Some(("Foreground", 2)),
+        "ui" => Some(("UI", 3)),
+        _ => None,
     }
+}
+
+/// 由世界中实际出现的层名生成稳定排序表：
+///
+/// * 内建层固定秩 `Background=0 / Default=1 / Foreground=2 / UI=3`（未出现的不进表，
+///   但秩不重排，保证自定义层始终在 UI 之后）；
+/// * 自定义层按名字字典序（先按小写、再按原串兜底）从 4 开始连续编号；
+/// * 大小写别名（`default`/`Default`）与简写（`bg`）归一到同一规范名。
+pub fn layer_order_table(layers: &[String]) -> Vec<(String, i32)> {
+    let mut builtins: Vec<(String, i32)> = Vec::new();
+    let mut custom: BTreeSet<String> = BTreeSet::new();
+    for raw in layers {
+        let name = raw.trim();
+        if let Some((canon, rank)) = builtin_layer(name) {
+            if !builtins.iter().any(|(n, _)| n == canon) {
+                builtins.push((canon.to_string(), rank));
+            }
+        } else {
+            custom.insert(name.to_string());
+        }
+    }
+    builtins.sort_by_key(|(_, rank)| *rank);
+
+    let mut custom: Vec<String> = custom.into_iter().collect();
+    custom.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+
+    let mut out = builtins;
+    for (i, name) in custom.into_iter().enumerate() {
+        out.push((name, 4 + i as i32));
+    }
+    out
+}
+
+/// 按 [`layer_order_table`] 查层秩：精确匹配 → 大小写不敏感匹配 → 内建别名固定秩；
+/// 表中确实缺失的自定义层返回 [`i32::MAX`]（排到最后）。
+pub fn layer_rank_with(name: &str, table: &[(String, i32)]) -> i32 {
+    let trimmed = name.trim();
+    if let Some((_, rank)) = table.iter().find(|(n, _)| n == trimmed) {
+        return *rank;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some((_, rank)) = table.iter().find(|(n, _)| n.to_ascii_lowercase() == lower) {
+        return *rank;
+    }
+    if let Some((_, rank)) = builtin_layer(trimmed) {
+        return rank;
+    }
+    i32::MAX
+}
+
+/// 无表便捷查询：内建层返回固定秩 0..3；未知自定义层返回 [`i32::MAX`]。
+///
+/// 正式收集路径（[`collect_draw_entries`]）使用 [`layer_order_table`] +
+/// [`layer_rank_with`]，以便自定义层按字典序稳定定序；本函数不做自定义层排序。
+pub fn layer_rank(name: &str) -> i32 {
+    builtin_layer(name).map(|(_, rank)| rank).unwrap_or(i32::MAX)
+}
+
+/// 校验世界中所有 Sprite/Tilemap 的 `sorting_layer`，返回可读告警（去重、稳定排序）。
+///
+/// 检查三类问题：
+/// 1. 与内建规范名仅大小写不同（如 `default` vs `Default`）：会按内建层排序，建议统一；
+/// 2. 非内建自定义层名：提示其按字典序排在 UI 之后，若项目有层注册表请确认拼写；
+/// 3. 两个自定义名仅大小写不同（如 `MyLayer`/`mylayer`）：会被当作两个层分别定序。
+///
+/// 空串按 Default 处理，也给出提示。无问题时返回空 `Vec`。
+pub fn validate_sorting_layers(world: &EntityWorld) -> Vec<String> {
+    // 精确层名 → Sprite/Tilemap 使用次数。
+    let mut used: BTreeMap<String, usize> = BTreeMap::new();
+    for e in &world.entities {
+        for s in &e.sprites {
+            *used.entry(s.sorting_layer.trim().to_string()).or_default() += 1;
+        }
+        for t in &e.tilemaps {
+            *used.entry(t.sorting_layer.trim().to_string()).or_default() += 1;
+        }
+    }
+
+    let mut warnings: Vec<String> = Vec::new();
+    // 自定义名按小写分组，用于检测仅大小写不同的冲突。
+    let mut custom_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for (name, count) in &used {
+        if name.is_empty() {
+            warnings.push(format!(
+                "排序层为空（{count} 处）：将按内建 \"Default\" 排序，建议显式填写 \"Default\"。"
+            ));
+            continue;
+        }
+        if let Some((canon, _)) = builtin_layer(name) {
+            // 仅大小写不同才算大小写不一致；bg/背景 等是受支持的别名，不告警。
+            if name != canon && name.to_ascii_lowercase() == canon.to_ascii_lowercase() {
+                warnings.push(format!(
+                    "排序层 \"{name}\" 与内建规范名 \"{canon}\" 仅大小写不同（{count} 处），将按 \"{canon}\" 排序；建议统一写作 \"{canon}\"。"
+                ));
+            }
+        } else {
+            warnings.push(format!(
+                "排序层 \"{name}\" 不是内建层（Background/Default/Foreground/UI，{count} 处）：将作为自定义层按名字字典序排在 UI 之后；若项目有排序层注册表，请确认名称拼写。"
+            ));
+            custom_groups
+                .entry(name.to_ascii_lowercase())
+                .or_default()
+                .push(name.clone());
+        }
+    }
+
+    for (_lower, variants) in custom_groups {
+        if variants.len() > 1 {
+            let joined = variants
+                .iter()
+                .map(|s| format!("\"{s}\""))
+                .collect::<Vec<_>>()
+                .join("、");
+            warnings.push(format!(
+                "自定义排序层 {joined} 仅大小写不同，会被当作两个不同层分别定序；建议统一大小写。"
+            ));
+        }
+    }
+
+    warnings.sort();
+    warnings.dedup();
+    warnings
 }
 
 pub fn split_list(s: &str) -> Vec<String> {
@@ -1230,9 +1389,153 @@ mod tests {
 
     #[test]
     fn layer_order_is_stable() {
+        // 内建相对顺序不变：Background < Default < Foreground < UI（新表固定 0..3）。
         assert!(layer_rank("Background") < layer_rank("Default"));
-        assert!(layer_rank("Default") < layer_rank("UI"));
-        assert_eq!(layer_rank("随便写的"), 100);
+        assert!(layer_rank("Default") < layer_rank("Foreground"));
+        assert!(layer_rank("Foreground") < layer_rank("UI"));
+        assert_eq!(layer_rank("Background"), 0);
+        assert_eq!(layer_rank("Default"), 1);
+        assert_eq!(layer_rank("Foreground"), 2);
+        assert_eq!(layer_rank("UI"), 3);
+        // 无表时未知自定义层不再坍缩成 Default，而是排最后（正式路径走 layer_order_table）。
+        assert_eq!(layer_rank("随便写的"), i32::MAX);
+    }
+
+    #[test]
+    fn layer_order_table_builtins_fixed_and_custom_lexicographic() {
+        let layers = vec![
+            "UI".to_string(),
+            "background".to_string(),
+            "Zeta".to_string(),
+            "beta".to_string(),
+            "Default".to_string(),
+        ];
+        let table = layer_order_table(&layers);
+        let got: Vec<(&str, i32)> = table
+            .iter()
+            .map(|(n, r)| (n.as_str(), *r))
+            .collect();
+        // Foreground 未出现故不进表，但已出现的内建秩保持固定；自定义按小写字典序。
+        assert_eq!(
+            got,
+            vec![
+                ("Background", 0),
+                ("Default", 1),
+                ("UI", 3),
+                ("beta", 4),
+                ("Zeta", 5),
+            ]
+        );
+
+        // 重复/别名去重；空串归一到 Default。
+        let table2 = layer_order_table(&[
+            "default".to_string(),
+            "默认".to_string(),
+            "".to_string(),
+            "Default".to_string(),
+        ]);
+        assert_eq!(table2, vec![("Default".to_string(), 1)]);
+    }
+
+    #[test]
+    fn layer_rank_with_exact_case_alias_and_missing() {
+        let table = layer_order_table(&[
+            "Background".to_string(),
+            "MyLayer".to_string(),
+        ]);
+        assert_eq!(layer_rank_with("Background", &table), 0);
+        assert_eq!(layer_rank_with("background", &table), 0); // 大小写不敏感
+        assert_eq!(layer_rank_with("bg", &table), 0); // 简写别名
+        assert_eq!(layer_rank_with("MyLayer", &table), 4);
+        assert_eq!(layer_rank_with("mylayer", &table), 4); // 大小写不敏感命中
+        assert_eq!(layer_rank_with("NotThere", &table), i32::MAX);
+    }
+
+    #[test]
+    fn collect_custom_layers_ordered_after_builtins_lexicographically() {
+        let mut world = EntityWorld::default();
+        for layer in ["Zeta", "Alpha", "UI"] {
+            let id = world.insert(layer, layer, EntityKind::Sprite);
+            let e = world.get_mut(id).unwrap();
+            let mut sp = SpriteComp::default();
+            sp.texture = "a.png".into();
+            sp.sorting_layer = layer.to_string();
+            e.sprites.push(sp);
+        }
+        let (mut list, _) = collect_draw_entries(&world);
+        list.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.1.cmp(&b.1))
+                .then(a.2.cmp(&b.2))
+                .then(a.3.cmp(&b.3))
+                .then(a.4.cmp(&b.4))
+        });
+        let names: Vec<String> = list
+            .iter()
+            .map(|it| match &it.7 {
+                DrawEntry::Sprite(s) => s.sorting_layer.clone(),
+                _ => panic!("应为精灵条目"),
+            })
+            .collect();
+        // UI(3) 在前；自定义 Alpha(4) < Zeta(5)。
+        assert_eq!(names, vec!["UI", "Alpha", "Zeta"]);
+    }
+
+    #[test]
+    fn validate_sorting_layers_detects_case_custom_and_collision() {
+        let mut world = EntityWorld::default();
+
+        let id = world.insert("a", "A", EntityKind::Sprite);
+        {
+            let e = world.get_mut(id).unwrap();
+            let mut s = SpriteComp::default();
+            s.texture = "a.png".into();
+            s.sorting_layer = "default".into(); // 大小写不一致
+            e.sprites.push(s);
+        }
+        let id2 = world.insert("b", "B", EntityKind::Sprite);
+        {
+            let e = world.get_mut(id2).unwrap();
+            let mut s = SpriteComp::default();
+            s.texture = "b.png".into();
+            s.sorting_layer = "MyLayer".into(); // 自定义
+            e.sprites.push(s);
+        }
+        let id3 = world.insert("c", "C", EntityKind::Sprite);
+        {
+            let e = world.get_mut(id3).unwrap();
+            let mut tm = TilemapComp::default();
+            tm.texture = "c.png".into();
+            tm.sorting_layer = "mylayer".into(); // 与 MyLayer 仅大小写不同
+            e.tilemaps.push(tm);
+        }
+
+        let warnings = validate_sorting_layers(&world);
+        let joined = warnings.join("\n");
+        assert!(joined.contains("default"), "应报告 default 大小写：{joined}");
+        assert!(joined.contains("Default"));
+        assert!(joined.contains("MyLayer"), "应报告自定义层：{joined}");
+        assert!(joined.contains("mylayer"));
+        assert!(
+            joined.contains("仅大小写不同"),
+            "应报告自定义层大小写冲突：{joined}"
+        );
+
+        // 规范内建名与受支持别名（bg/背景）不告警。
+        let mut clean = EntityWorld::default();
+        let cid = clean.insert("ok", "OK", EntityKind::Sprite);
+        for layer in ["Background", "bg", "背景"] {
+            let e = clean.get_mut(cid).unwrap();
+            let mut s = SpriteComp::default();
+            s.texture = "a.png".into();
+            s.sorting_layer = layer.to_string();
+            e.sprites.push(s);
+        }
+        assert!(
+            validate_sorting_layers(&clean).is_empty(),
+            "规范名/别名不应告警：{:?}",
+            validate_sorting_layers(&clean)
+        );
     }
 
     #[test]
@@ -1619,13 +1922,116 @@ mod tests {
         let (list, skipped) = collect_draw_entries(&world);
         assert_eq!(list.len(), 1);
         assert_eq!(skipped, 0);
-        assert!(matches!(list[0].6, DrawEntry::Tilemap(_)));
+        assert!(matches!(list[0].7, DrawEntry::Tilemap(_, 0)));
 
         // 空 tiles/全 -1 是合法 0 格：仍在列表里（不 skipped），几何展开为 0 个 quad。
         world.get_mut(id).unwrap().tilemaps[0].tiles = "-1,-1".into();
         let (list, skipped) = collect_draw_entries(&world);
         assert_eq!(list.len(), 1);
         assert_eq!(skipped, 0);
+    }
+
+    /// 同一实体挂 2 个 Tilemap：都进提交列表、各自带正确下标，且都能展开四边形。
+    #[test]
+    fn multiple_tilemaps_all_collected_with_index_and_quads() {
+        let mut world = EntityWorld::default();
+        let id = world.insert("tm", "T", EntityKind::Sprite);
+        {
+            let e = world.get_mut(id).unwrap();
+            for tiles in ["0,1", "2,3"] {
+                let mut tm = TilemapComp::default();
+                tm.texture = "tiles.png".into();
+                tm.tile_w = 16;
+                tm.tile_h = 16;
+                tm.columns = 4;
+                tm.rows = 1;
+                tm.pixels_per_unit = 16.0;
+                tm.tiles = tiles.into();
+                e.tilemaps.push(tm);
+            }
+        }
+        let (list, skipped) = collect_draw_entries(&world);
+        assert_eq!(skipped, 0);
+        assert_eq!(list.len(), 2, "两个启用 Tilemap 都必须提交");
+
+        // 收集顺序即 tilemap 下标顺序；条目携带下标 0/1。
+        assert!(matches!(list[0].7, DrawEntry::Tilemap(_, 0)));
+        assert!(matches!(list[1].7, DrawEntry::Tilemap(_, 1)));
+        assert_eq!(list[0].4, 1); // 精灵占 0，tilemap0 = 1
+        assert_eq!(list[1].4, 2);
+
+        // 每个 Tilemap 都能独立展开成 2 个格子四边形（不依赖纹理缓存）。
+        let basis = CameraBasis::front();
+        for item in &list {
+            let (pos, scale) = (item.5, item.6);
+            if let DrawEntry::Tilemap(t, _) = &item.7 {
+                let quads = tilemap2d::plan_tilemap(t, 64.0, 16.0, pos, scale, &basis);
+                assert_eq!(quads.len(), 2);
+            } else {
+                panic!("应为 Tilemap 条目");
+            }
+        }
+    }
+
+    /// 多个 Tilemap 排序键（层/order/y/id）完全相同时，以 tilemap 下标稳定决胜。
+    #[test]
+    fn multiple_tilemaps_same_sort_key_uses_index_tiebreak() {
+        let mut world = EntityWorld::default();
+        let id = world.insert("tm", "T", EntityKind::Sprite);
+        {
+            let e = world.get_mut(id).unwrap();
+            for _ in 0..3 {
+                let mut tm = TilemapComp::default();
+                tm.texture = "tiles.png".into();
+                tm.sorting_layer = "Default".into();
+                tm.order = 0;
+                tm.tiles = "0".into();
+                e.tilemaps.push(tm);
+            }
+        }
+        let (mut list, _) = collect_draw_entries(&world);
+        list.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.1.cmp(&b.1))
+                .then(a.2.cmp(&b.2))
+                .then(a.3.cmp(&b.3))
+                .then(a.4.cmp(&b.4))
+        });
+        let indices: Vec<usize> = list
+            .iter()
+            .map(|it| match &it.7 {
+                DrawEntry::Tilemap(_, i) => *i,
+                _ => panic!(),
+            })
+            .collect();
+        assert_eq!(indices, vec![0, 1, 2]);
+    }
+
+    /// 同一实体上禁用/空纹理的 Tilemap 各自计 skipped，不影响其它启用地图。
+    #[test]
+    fn multiple_tilemaps_skip_disabled_and_empty_texture_individually() {
+        let mut world = EntityWorld::default();
+        let id = world.insert("tm", "T", EntityKind::Sprite);
+        {
+            let e = world.get_mut(id).unwrap();
+            let mut ok = TilemapComp::default();
+            ok.texture = "ok.png".into();
+            ok.tiles = "0".into();
+            e.tilemaps.push(ok);
+
+            let mut disabled = TilemapComp::default();
+            disabled.texture = "d.png".into();
+            disabled.enabled = false;
+            e.tilemaps.push(disabled);
+
+            let mut no_tex = TilemapComp::default();
+            no_tex.texture = "  ".into();
+            e.tilemaps.push(no_tex);
+        }
+        let (list, skipped) = collect_draw_entries(&world);
+        assert_eq!(list.len(), 1);
+        assert_eq!(skipped, 2, "禁用与空纹理各计一次 skipped");
+        assert!(matches!(list[0].7, DrawEntry::Tilemap(_, 0)));
     }
 
     /// Sprite 与 Tilemap 共用 (layer_rank, order, entity_id) 排序：
@@ -1657,8 +2063,8 @@ mod tests {
         });
         assert_eq!(list.len(), 2);
         // Background(rank0) 在前，Default(rank100) 在后。
-        assert!(matches!(list[0].6, DrawEntry::Tilemap(_)));
-        assert!(matches!(list[1].6, DrawEntry::Sprite(_)));
+        assert!(matches!(list[0].7, DrawEntry::Tilemap(_, _)));
+        assert!(matches!(list[1].7, DrawEntry::Sprite(_)));
     }
 
     /// 同层同 order 内按 y 从远到近（y 大的先画），y 相同回落到实体 id。
@@ -1863,11 +2269,11 @@ mod tests {
         }
         let (list, _) = collect_draw_entries(&world);
         assert_eq!(list.len(), 1);
-        assert!(list[0].7.is_some(), "启用遮罩必须随条目带出");
+        assert!(list[0].8.is_some(), "启用遮罩必须随条目带出");
 
         world.get_mut(id).unwrap().masks2d[0].enabled = false;
         let (list, _) = collect_draw_entries(&world);
-        assert!(list[0].7.is_none(), "禁用遮罩不应带出");
+        assert!(list[0].8.is_none(), "禁用遮罩不应带出");
     }
 
     // ── 非 PNG 贴图链路（2026-12-16 收口）──────────────────────────

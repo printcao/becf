@@ -12,6 +12,20 @@
 //!
 //! `tiles` 行方向（本引擎写死）：`;` 或换行分隔多行，**第一行 = 网格最底行**
 //! （Y 向上），每行内逗号分隔的帧下标从左到右对应 X 递增；`-1`/空 token 是空格。
+//!
+//! 逐格染色（`TilemapComp.tile_tints`）：空白分隔的 token 与 `tiles` 的逗号格
+//! **按同一行列顺序对齐**（`-1`/空 tile 也占一个染色位）；`-`/缺 token/非法 token
+//! 都按不染色（白 `1,1,1,1`）处理，非法格式可用 [`validate_tile_tints`] 报出行列。
+//! `RRGGBB` 解析为 8bit 归一化 RGB（alpha 缺省 1），`RRGGBBAA` 额外带 alpha；
+//! 颜色乘到该格顶点色（`SpriteQuad.tint`），纹理采样结果再与它相乘。
+//!
+//! 自动拼接（`TilemapComp.autotile`）：`off`（默认）时帧号完全由 `tiles` 决定；
+//! `mask4` 时对每个实心格（帧 `>=0`）按四邻实心情况取 4bit 掩码作为图集帧，
+//! 位定义写死为 **bit0=上、bit1=右、bit2=下、bit3=左**，即
+//! `frame = (上?1:0)|(右?2:0)|(下?4:0)|(左?8:0)`（0..15，行主序图集）。
+//!
+//! 实体缩放：格子世界尺寸与 `origin` 偏移都乘实体 `Transform.scale` 的 x/y
+//! （`pixels_per_unit` 只负责像素→单位，不参与缩放）；`tile_aabbs` 同口径。
 
 use becf_core::math::Vec3;
 
@@ -59,6 +73,26 @@ impl TileGrid {
             .filter(|v| v.is_some())
             .count()
     }
+}
+
+/// mask4 自动拼接：计算实心格 `(gx,gy)` 的四邻掩码（图集帧号 0..15）。
+///
+/// 位定义（写死，勿改）：**bit0=上、bit1=右、bit2=下、bit3=左**，
+/// 即 `frame = (上?1:0) | (右?2:0) | (下?4:0) | (左?8:0)`。
+/// 邻格为 `-1`/空/非法帧（[`TileGrid::cell`] 返回 `None`）或越界时视为不实心。
+/// 调用方应先确认当前格自身实心（帧 `>=0`）；空格调用返回 0。
+pub fn mask4_frame(grid: &TileGrid, gx: usize, gy: usize) -> i32 {
+    let up = gy
+        .checked_add(1)
+        .and_then(|y| grid.cell(gx, y))
+        .is_some();
+    let down = gy.checked_sub(1).and_then(|y| grid.cell(gx, y)).is_some();
+    let right = gx
+        .checked_add(1)
+        .and_then(|x| grid.cell(x, gy))
+        .is_some();
+    let left = gx.checked_sub(1).and_then(|x| grid.cell(x, gy)).is_some();
+    (up as i32) | ((right as i32) << 1) | ((down as i32) << 2) | ((left as i32) << 3)
 }
 
 /// 非法瓦片帧 token 的明确错误（带行列；行号从 0 起，第一行=最底行）。
@@ -158,6 +192,128 @@ pub fn parse_tiles(text: &str) -> TileGrid {
     TileGrid { rows }
 }
 
+/// 非法逐格染色 token 的明确错误（行列与 `tiles` 同一套：行号从 0 起，第一行=最底行）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TileTintError {
+    pub row: usize,
+    pub col: usize,
+    pub token: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for TileTintError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "tile_tints 第 {} 行第 {} 列的染色 token 非法：{:?}（{}）",
+            self.row + 1,
+            self.col + 1,
+            self.token,
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for TileTintError {}
+
+/// 解析单个染色 token：
+/// * 空串或 `-` → `Ok(None)`（不染色）；
+/// * `RRGGBB`（6 位）→ `Ok(Some([r,g,b,1]))`；`RRGGBBAA`（8 位）→ 带 alpha；
+/// * 其它长度/非十六进制 → `Err(原因)`（调用方按不染色兜底）。
+pub fn parse_tint_token(token: &str) -> Result<Option<[f32; 4]>, String> {
+    let t = token.trim();
+    if t.is_empty() || t == "-" {
+        return Ok(None);
+    }
+    if t.len() != 6 && t.len() != 8 {
+        return Err(format!(
+            "应为 RRGGBB 或 RRGGBBAA（6/8 位十六进制），实际 {} 位",
+            t.len()
+        ));
+    }
+    let mut bytes = [0u8; 4];
+    for (i, chunk) in t.as_bytes().chunks(2).enumerate() {
+        let s = std::str::from_utf8(chunk)
+            .map_err(|_| "含非 ASCII 字符".to_string())?;
+        bytes[i] = u8::from_str_radix(s, 16).map_err(|_| "含非十六进制字符".to_string())?;
+    }
+    let alpha = if t.len() == 8 { bytes[3] } else { 255 };
+    Ok(Some([
+        bytes[0] as f32 / 255.0,
+        bytes[1] as f32 / 255.0,
+        bytes[2] as f32 / 255.0,
+        alpha as f32 / 255.0,
+    ]))
+}
+
+/// 与 [`parse_tiles`] 同序的逐格染色表：`rows[gy][gx]`；
+/// `None` 表示不染色（`-`/缺 token/非法 token）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TileTints {
+    pub rows: Vec<Vec<Option<[f32; 4]>>>,
+}
+
+/// 把 `tile_tints` 按 `tiles` 的逗号格行列对齐解析（宽松：非法/缺失都退化为不染色）。
+///
+/// 对齐口径：`tiles` 每行的逗号位置（含 `-1`/空 token 占位）各消耗一个染色 token；
+/// 染色 token 按空白（空格/制表/换行）切分。token 不足时后续格为 `None`（白），
+/// 多出的 token 忽略。需要明确报错用 [`validate_tile_tints`]。
+pub fn parse_tile_tints(tiles: &str, tints: &str) -> TileTints {
+    let grid = parse_tiles(tiles);
+    let tokens: Vec<&str> = tints.split_whitespace().collect();
+    let mut ti = 0usize;
+    let mut rows = Vec::with_capacity(grid.row_count());
+    for gy in 0..grid.row_count() {
+        let len = grid.rows[gy].len();
+        let mut row = Vec::with_capacity(len);
+        for _gx in 0..len {
+            let color = tokens
+                .get(ti)
+                .and_then(|tok| parse_tint_token(tok).ok())
+                .flatten();
+            ti += 1;
+            row.push(color);
+        }
+        rows.push(row);
+    }
+    TileTints { rows }
+}
+
+/// 严格校验 `tile_tints`：按 `tiles` 的行列顺序逐个 token 解析，
+/// 遇到第一个非法颜色返回带行列的 [`TileTintError`]。
+///
+/// 缺失 token（数量少于格子数）合法：剩余格按不染色处理。
+/// 空 `tints`（或 `tiles` 为空）直接通过。
+pub fn validate_tile_tints(tiles: &str, tints: &str) -> Result<(), TileTintError> {
+    let grid = parse_tiles(tiles);
+    let tokens: Vec<&str> = tints.split_whitespace().collect();
+    let mut ti = 0usize;
+    for gy in 0..grid.row_count() {
+        for gx in 0..grid.rows[gy].len() {
+            let Some(tok) = tokens.get(ti) else {
+                // 后续格缺 token：合法（按白处理）。
+                return Ok(());
+            };
+            if let Err(reason) = parse_tint_token(tok) {
+                return Err(TileTintError {
+                    row: gy,
+                    col: gx,
+                    token: tok.to_string(),
+                    reason,
+                });
+            }
+            ti += 1;
+        }
+    }
+    Ok(())
+}
+
+/// 归一化 RGBA（0..1）→ `0xAARRGGBB`（顶点色）。
+fn rgba_to_u32(c: [f32; 4]) -> u32 {
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (byte(c[3]) << 24) | (byte(c[0]) << 16) | (byte(c[1]) << 8) | byte(c[2])
+}
+
 /// 图集像素尺寸与列/行数（`columns/rows=0` 时按纹理宽高/tile 尺寸推导）。
 fn atlas_dims(t: &TilemapComp, tex_w: f32, tex_h: f32) -> (f32, f32, i32, i32) {
     let cw = if t.tile_w > 0 {
@@ -207,8 +363,8 @@ pub fn cell_center_local(t: &TilemapComp, gx: i32, gy: i32) -> (f32, f32) {
 /// 收集实体上所有**启用** Tilemap 的非空格世界 AABB（每格一个，半尺寸=格世界尺寸/2）。
 ///
 /// 口径与渲染 [`plan_tilemap`] 完全一致：
-/// * 格中心 = 实体 `transform.pos` + `origin` + `(gx+0.5)*cell_w`、`(gy+0.5)*cell_h`
-///   （实体缩放不放大格尺寸，与精灵渲染相同）；
+/// * 格中心 = `transform.pos*scale` + `(origin + (gx+0.5)*cell_w)*scale`
+///   （实体 `scale` 的 x/y 同时放大格子尺寸与 origin 偏移；本引擎 Transform 无旋转）；
 /// * `-1`/空 token/非法帧不产生 AABB；`enabled=false` 的 Tilemap 整体跳过；
 /// * 输出 `Vec` 按非空格数预分配，逐格写入，**不在循环内每格 alloc**；
 /// * 超过 [`MAX_TILE_COLLIDERS`] 时只取前 N 个（按行优先、从底行到顶行）。
@@ -232,14 +388,20 @@ pub fn tile_aabbs_with_limit(e: &Entity, limit: usize) -> (Vec<Aabb2>, bool) {
     let mut out = Vec::with_capacity(filled_total.min(limit));
     let mut truncated = false;
 
+    // 实体缩放：格子世界尺寸与 origin 都乘 scale（负缩放时半尺寸取绝对值）。
+    let sx = e.transform.scale[0];
+    let sy = e.transform.scale[1];
+
     'maps: for tm in &e.tilemaps {
         if !tm.enabled {
             continue;
         }
         let grid = parse_tiles(&tm.tiles);
-        let (cell_w, cell_h) = cell_world_size(tm);
-        let hx = cell_w * 0.5;
-        let hy = cell_h * 0.5;
+        let (base_w, base_h) = cell_world_size(tm);
+        let cell_w = base_w * sx;
+        let cell_h = base_h * sy;
+        let hx = cell_w.abs() * 0.5;
+        let hy = cell_h.abs() * 0.5;
         for gy in 0..grid.row_count() {
             for gx in 0..grid.cols() {
                 if grid.cell(gx, gy).is_none() {
@@ -249,9 +411,11 @@ pub fn tile_aabbs_with_limit(e: &Entity, limit: usize) -> (Vec<Aabb2>, bool) {
                     truncated = true;
                     break 'maps;
                 }
-                // 与 cell_center_local 同公式；再加实体世界平移（本引擎 Transform 无旋转）。
-                let cx = e.transform.pos[0] + tm.origin_x + (gx as f32 + 0.5) * cell_w;
-                let cy = e.transform.pos[1] + tm.origin_y + (gy as f32 + 0.5) * cell_h;
+                // 与 plan_tilemap 同公式：pos*scale 为实体原点，局部偏移（含 origin）随 scale。
+                let local_x = tm.origin_x + (gx as f32 + 0.5) * base_w;
+                let local_y = tm.origin_y + (gy as f32 + 0.5) * base_h;
+                let cx = e.transform.pos[0] * sx + local_x * sx;
+                let cy = e.transform.pos[1] * sy + local_y * sy;
                 out.push(Aabb2 { cx, cy, hx, hy });
             }
         }
@@ -263,7 +427,11 @@ pub fn tile_aabbs_with_limit(e: &Entity, limit: usize) -> (Vec<Aabb2>, bool) {
 ///
 /// 空格（`-1`）与越界帧号不产生四边形；调用方负责纹理加载与 GPU 提交。
 /// `pos/scale` 与 [`crate::sprite2d::plan_quad`] 同口径：`pos*scale` 作为
-/// 实体原点，局部偏移按 `basis.right/up` 展开（scale 不放大格尺寸，与精灵一致）。
+/// 实体原点；格子世界尺寸（像素/PPU）与 `origin` 局部偏移都再乘 `scale.x/y`，
+/// 即实体 scale 会放大格子（origin 是相对 Transform 的偏移，随实体一起缩放）。
+///
+/// `autotile="mask4"` 时实心格的图集帧改由 [`mask4_frame`] 的四邻掩码决定；
+/// 其它值（含默认 `off`）完全沿用 `tiles` 里的帧号。
 pub fn plan_tilemap(
     t: &TilemapComp,
     tex_w: f32,
@@ -276,6 +444,8 @@ pub fn plan_tilemap(
     if grid.filled_count() == 0 || tex_w <= 0.0 || tex_h <= 0.0 {
         return Vec::new();
     }
+    // 逐格染色与 tiles 同序对齐；非法/缺失格在 parse 阶段已退化为 None（白）。
+    let tints = parse_tile_tints(&t.tiles, &t.tile_tints);
     let (cw, ch, cols, rows) = atlas_dims(t, tex_w, tex_h);
     if cw <= 0.0 || ch <= 0.0 || cols <= 0 || rows <= 0 {
         return Vec::new();
@@ -285,8 +455,11 @@ pub fn plan_tilemap(
     } else {
         32.0
     };
-    let cell_w = cw / ppu;
-    let cell_h = ch / ppu;
+    // 格子世界尺寸随实体 scale 放大；origin 是相对 Transform 的局部偏移，同样缩放。
+    let cell_w = cw / ppu * scale[0];
+    let cell_h = ch / ppu * scale[1];
+    let origin_x = t.origin_x * scale[0];
+    let origin_y = t.origin_y * scale[1];
     let total = (cols * rows).max(1);
 
     let bias = basis.forward * -0.01;
@@ -299,8 +472,15 @@ pub fn plan_tilemap(
     let mut out = Vec::with_capacity(grid.filled_count());
     for gy in 0..grid.row_count() {
         for gx in 0..grid.cols() {
-            let Some(frame) = grid.cell(gx, gy) else {
+            let Some(raw_frame) = grid.cell(gx, gy) else {
                 continue;
+            };
+            // mask4：帧号由四邻实心掩码决定（bit0上/bit1右/bit2下/bit3左）；
+            // off（默认）或任何未知值都沿用 tiles 原始帧，行为与旧版完全一致。
+            let frame = if t.autotile.trim().eq_ignore_ascii_case("mask4") {
+                mask4_frame(&grid, gx, gy)
+            } else {
+                raw_frame
             };
             let f = frame.rem_euclid(total);
             let col = f % cols;
@@ -313,12 +493,21 @@ pub fn plan_tilemap(
             let va = py / tex_h;
             let vb = (py + ch) / tex_h;
 
-            // 格左下（局部）= origin + 格索引*格尺寸；中心再补半格。
-            let cx = t.origin_x + gx as f32 * cell_w + cell_w * 0.5;
-            let cy = t.origin_y + gy as f32 * cell_h + cell_h * 0.5;
+            // 格左下（局部）= 缩放后 origin + 格索引*缩放格尺寸；中心再补半格。
+            let cx = origin_x + gx as f32 * cell_w + cell_w * 0.5;
+            let cy = origin_y + gy as f32 * cell_h + cell_h * 0.5;
             let hw = cell_w * 0.5;
             let hh = cell_h * 0.5;
 
+            // 逐格染色：None（`-`/缺失/非法）= 不透明白；否则乘到顶点色。
+            let tint = tints
+                .rows
+                .get(gy)
+                .and_then(|r| r.get(gx))
+                .copied()
+                .flatten()
+                .map(rgba_to_u32)
+                .unwrap_or(0xFFFF_FFFF);
             out.push(SpriteQuad {
                 corners: [
                     corner(cx, cy, -hw, -hh),
@@ -332,8 +521,7 @@ pub fn plan_tilemap(
                     [u1, va],
                     [u0, va],
                 ],
-                // 瓦片不支持 tint 字段：不透明白（alpha 只来自纹理）。
-                tint: 0xFFFF_FFFF,
+                tint,
             });
         }
     }
@@ -551,5 +739,238 @@ mod tests {
         let (zero, truncated) = tile_aabbs_with_limit(e, 0);
         assert!(zero.is_empty());
         assert!(truncated);
+    }
+
+    // ── 逐格染色 tile_tints ──────────────────────────────────────────────
+
+    #[test]
+    fn tint_token_parsing_normal_and_invalid() {
+        assert_eq!(parse_tint_token("-").unwrap(), None);
+        assert_eq!(parse_tint_token("   ").unwrap(), None);
+        assert_eq!(
+            parse_tint_token("FF0000").unwrap(),
+            Some([1.0, 0.0, 0.0, 1.0])
+        );
+        // 0x80 = 128/255 ≈ 0.50196。
+        let c = parse_tint_token("00FF0080").unwrap().unwrap();
+        assert!((c[0] - 0.0).abs() < 1e-6);
+        assert!((c[1] - 1.0).abs() < 1e-6);
+        assert!((c[2] - 0.0).abs() < 1e-6);
+        assert!((c[3] - 128.0 / 255.0).abs() < 1e-6);
+
+        // 长度不对 / 非十六进制都报错（调用方按不染色兜底）。
+        assert!(parse_tint_token("12345").is_err());
+        assert!(parse_tint_token("GG0000").is_err());
+        assert!(parse_tint_token("FF00").is_err());
+    }
+
+    #[test]
+    fn tile_tints_align_by_grid_cells_and_validate_reports_position() {
+        // 3 个逗号格（中间 -1 空格）；染色 token 仍按行列占位对齐。
+        let tints = parse_tile_tints("0,-1,2", "FF0000 00FF00 0000FF");
+        assert_eq!(tints.rows.len(), 1);
+        assert_eq!(tints.rows[0].len(), 3);
+        assert_eq!(tints.rows[0][0], Some([1.0, 0.0, 0.0, 1.0]));
+        assert_eq!(tints.rows[0][1], Some([0.0, 1.0, 0.0, 1.0]));
+        assert_eq!(tints.rows[0][2], Some([0.0, 0.0, 1.0, 1.0]));
+        assert!(validate_tile_tints("0,-1,2", "FF0000 00FF00 0000FF").is_ok());
+
+        // 非法 token：第 2 行（index 1）第 2 列（index 1）。
+        let err = validate_tile_tints("0,1;2,3", "FF0000 00FF00 0000FF GG0000").unwrap_err();
+        assert_eq!(err.row, 1);
+        assert_eq!(err.col, 1);
+        assert_eq!(err.token, "GG0000");
+        assert!(err.to_string().contains("第 2 行"));
+        assert!(err.to_string().contains("第 2 列"));
+
+        // token 不足：缺失格按白（None），validate 不报错；空串全白。
+        let partial = parse_tile_tints("0,1,2", "FF0000");
+        assert_eq!(partial.rows[0][0], Some([1.0, 0.0, 0.0, 1.0]));
+        assert_eq!(partial.rows[0][1], None);
+        assert_eq!(partial.rows[0][2], None);
+        assert!(validate_tile_tints("0,1,2", "FF0000").is_ok());
+        let empty = parse_tile_tints("0,1", "");
+        assert!(empty.rows[0].iter().all(|c| c.is_none()));
+
+        // 非法 token 在宽松解析里退化为 None，不 panic。
+        let bad = parse_tile_tints("0,1", "GG0000 FF0000");
+        assert_eq!(bad.rows[0][0], None);
+        assert_eq!(bad.rows[0][1], Some([1.0, 0.0, 0.0, 1.0]));
+    }
+
+    #[test]
+    fn plan_tilemap_applies_tint_per_cell_and_falls_back_white() {
+        let basis = CameraBasis::front();
+        let mut t = TilemapComp::default();
+        t.tile_w = 16;
+        t.tile_h = 16;
+        t.columns = 2;
+        t.rows = 1;
+        t.pixels_per_unit = 16.0;
+        t.tiles = "0,1".into();
+
+        // 第 0 格纯红不透明；第 1 格纯绿 alpha=0x80。
+        t.tile_tints = "FF0000 00FF0080".into();
+        let qs = plan_tilemap(&t, 32.0, 16.0, [0.0; 3], [1.0; 3], &basis);
+        assert_eq!(qs.len(), 2);
+        assert_eq!(qs[0].tint, 0xFFFF_0000);
+        assert_eq!(qs[1].tint, 0x8000_FF00);
+
+        // 非法 token 与缺失 token 都退化为不透明白。
+        t.tile_tints = "GG0000".into();
+        let qs = plan_tilemap(&t, 32.0, 16.0, [0.0; 3], [1.0; 3], &basis);
+        assert_eq!(qs[0].tint, 0xFFFF_FFFF);
+        assert_eq!(qs[1].tint, 0xFFFF_FFFF);
+
+        // 空染色串：全部白（与旧行为一致）。
+        t.tile_tints = String::new();
+        let qs = plan_tilemap(&t, 32.0, 16.0, [0.0; 3], [1.0; 3], &basis);
+        assert!(qs.iter().all(|q| q.tint == 0xFFFF_FFFF));
+
+        // `-` 显式不染色。
+        t.tile_tints = "- -".into();
+        let qs = plan_tilemap(&t, 32.0, 16.0, [0.0; 3], [1.0; 3], &basis);
+        assert!(qs.iter().all(|q| q.tint == 0xFFFF_FFFF));
+    }
+
+    // ── mask4 自动拼接 ─────────────────────────────────────────────────
+
+    #[test]
+    fn mask4_frame_bits_and_neighbors() {
+        // 孤立格：四邻都空 → 0。
+        let g = parse_tiles("0");
+        assert_eq!(mask4_frame(&g, 0, 0), 0);
+
+        // 单行 "0,0"：左格有右邻（bit1=2），右格有左邻（bit3=8）。
+        let g = parse_tiles("0,0");
+        assert_eq!(mask4_frame(&g, 0, 0), 2);
+        assert_eq!(mask4_frame(&g, 1, 0), 8);
+
+        // 单列 "0;0"（第一行=底行）：底格有上邻（bit0=1），顶格有下邻（bit2=4）。
+        let g = parse_tiles("0;0");
+        assert_eq!(mask4_frame(&g, 0, 0), 1);
+        assert_eq!(mask4_frame(&g, 0, 1), 4);
+
+        // 十字：中心有上/右/下三邻（缺左）= 1|2|4 = 7。
+        // 行序（底→顶）：底 "0,0,0"，中 "0,0,0"，顶 "0,0,0"。
+        let g = parse_tiles("0,0,0;0,0,0;0,0,0");
+        assert_eq!(mask4_frame(&g, 1, 1), 15); // 满邻
+        // 中心在 3×3 全满时当然是 15；另取一个三邻场景：
+        // 只保留上/右/下：中行为 "0,0,0"，但左列挖空。
+        let g3 = parse_tiles("0,0,0;-1,0,0;0,0,0");
+        // (1,1) 左邻为空，上/右/下实心 → 7。
+        assert_eq!(mask4_frame(&g3, 1, 1), 7);
+
+        // 非法帧 token 视为空格，不参与邻接。
+        let gbad = parse_tiles("0,xx");
+        assert_eq!(mask4_frame(&gbad, 0, 0), 0);
+    }
+
+    #[test]
+    fn plan_tilemap_mask4_uses_neighbor_frame_and_off_keeps_raw() {
+        let basis = CameraBasis::front();
+        let mut t = TilemapComp::default();
+        t.tile_w = 16;
+        t.tile_h = 16;
+        t.columns = 4;
+        t.rows = 4;
+        t.pixels_per_unit = 16.0;
+        // 3×3 全实心；中心 (gx1,gy1) 四邻齐全 → 掩码 15（帧 15 = col3,row3）。
+        t.tiles = "0,0,0;0,0,0;0,0,0".into();
+
+        // off（默认）：每格都用原始帧 0，UV 落在图集左上角。
+        let qs_off = plan_tilemap(&t, 64.0, 64.0, [0.0; 3], [1.0; 3], &basis);
+        assert_eq!(qs_off.len(), 9);
+        assert!(qs_off.iter().all(|q| near(q.uv[0][0], 0.0) && near(q.uv[2][0], 0.25)));
+
+        // mask4：中心格（行优先下标 4）取帧 15 的 UV（u .75..1，v .75..1）。
+        t.autotile = "mask4".into();
+        let qs = plan_tilemap(&t, 64.0, 64.0, [0.0; 3], [1.0; 3], &basis);
+        assert_eq!(qs.len(), 9);
+        let center = &qs[4];
+        assert!(near(center.uv[0][0], 0.75) && near(center.uv[2][0], 1.0));
+        assert!(near(center.uv[0][1], 1.0) && near(center.uv[2][1], 0.75));
+
+        // 未知 autotile 值按 off 处理（不 panic、不改帧）。
+        t.autotile = "something-else".into();
+        let qs_unknown = plan_tilemap(&t, 64.0, 64.0, [0.0; 3], [1.0; 3], &basis);
+        assert!(qs_unknown.iter().all(|q| near(q.uv[0][0], 0.0)));
+
+        // 大小写不敏感："MASK4" 同样生效。
+        t.autotile = "MASK4".into();
+        let qs_upper = plan_tilemap(&t, 64.0, 64.0, [0.0; 3], [1.0; 3], &basis);
+        assert!(near(qs_upper[4].uv[0][0], 0.75));
+    }
+
+    // ── 实体 scale 放大格子 ────────────────────────────────────────────
+
+    #[test]
+    fn plan_tilemap_scale_multiplies_cell_size_origin_and_position() {
+        let basis = CameraBasis::front();
+        let mut t = TilemapComp::default();
+        t.tile_w = 16;
+        t.tile_h = 16;
+        t.columns = 1;
+        t.rows = 1;
+        t.pixels_per_unit = 16.0; // 1 格 = 1 世界单位
+        t.origin_x = 1.0;
+        t.origin_y = 2.0;
+        t.tiles = "0".into();
+
+        // scale=(2,3,1)、pos=(10,20)：
+        // 实体原点 p=(20,60)；origin 缩放为 (2,6)；格尺寸 2×3。
+        // 格中心局部 = (2+1, 6+1.5)=(3,7.5)，左下/右上 = (2,6)/(4,9)。
+        let qs = plan_tilemap(
+            &t,
+            16.0,
+            16.0,
+            [10.0, 20.0, 0.0],
+            [2.0, 3.0, 1.0],
+            &basis,
+        );
+        assert_eq!(qs.len(), 1);
+        let q = &qs[0];
+        assert!(near(q.corners[0][0], 22.0) && near(q.corners[0][1], 66.0));
+        assert!(near(q.corners[2][0], 24.0) && near(q.corners[2][1], 69.0));
+
+        // scale=1 时与旧口径完全一致（回归）。
+        let qs1 = plan_tilemap(
+            &t,
+            16.0,
+            16.0,
+            [10.0, 20.0, 0.0],
+            [1.0, 1.0, 1.0],
+            &basis,
+        );
+        assert!(near(qs1[0].corners[0][0], 11.0) && near(qs1[0].corners[0][1], 22.0));
+        assert!(near(qs1[0].corners[2][0], 12.0) && near(qs1[0].corners[2][1], 23.0));
+    }
+
+    #[test]
+    fn tile_aabbs_scale_multiplies_size_origin_and_position() {
+        let mut w = EntityWorld::new("tile_scale");
+        let id = w.insert("t", "T", EntityKind::Other);
+        {
+            let e = w.get_mut(id).unwrap();
+            e.transform.pos = [10.0, 20.0, 0.0];
+            e.transform.scale = [2.0, 3.0, 1.0];
+            let mut tm = TilemapComp::default();
+            tm.tile_w = 16;
+            tm.tile_h = 16;
+            tm.pixels_per_unit = 16.0;
+            tm.origin_x = 1.0;
+            tm.origin_y = 2.0;
+            tm.tiles = "0".into();
+            e.tilemaps.push(tm);
+        }
+        let aabbs = tile_aabbs(&w.entities[0]);
+        assert_eq!(aabbs.len(), 1);
+        let a = &aabbs[0];
+        // 中心 = pos*scale + (origin+0.5)*scale = (20+3, 60+7.5) = (23,67.5)；
+        // 半尺寸 = 1×1.5。
+        assert!((a.cx - 23.0).abs() < 1e-5);
+        assert!((a.cy - 67.5).abs() < 1e-5);
+        assert!((a.hx - 1.0).abs() < 1e-5);
+        assert!((a.hy - 1.5).abs() < 1e-5);
     }
 }

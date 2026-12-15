@@ -336,6 +336,12 @@ pub struct EditorSceneRenderer {
     skin_clock: Option<Instant>,
     /// 已打印过读取日志的模型 id，避免每帧刷屏。
     skin_logged: HashSet<String>,
+    /// 外部骨骼矩阵提供者（实体 id → 每关节蒙皮矩阵 `G·IBM`，列主序）。
+    ///
+    /// 供 `animator_runtime::AnimatorDirector` 等外部动画源把算好的骨骼矩阵直接
+    /// 送进渲染（CPU 路径 `deform_*` 与 GPU 路径 `u_bones[]` 共用同一份）。
+    /// 未命中的实体回落到 `skin/<id>`（`.level` SKN1/ANM1）路径。
+    external_poses: HashMap<u64, Vec<[f32; 16]>>,
     /// P0-ICON：本帧真正画出了几何的实体（这些不叠图标，几何本身就是标识）。
     drawn_meshes: HashSet<u64>,
     /// P0-ICON：本帧「有 Mesh 组件但资产没解析出来」的实体（图标要变告警色）。
@@ -439,6 +445,7 @@ impl EditorSceneRenderer {
             skin_states: HashMap::new(),
             skin_clock: None,
             skin_logged: HashSet::new(),
+            external_poses: HashMap::new(),
             drawn_meshes: HashSet::new(),
             missing_meshes: HashSet::new(),
             hidden_meshes: HashSet::new(),
@@ -453,6 +460,21 @@ impl EditorSceneRenderer {
             scene_time: 0.0,
             gpu_active: false,
         }
+    }
+
+    /// 外部骨骼矩阵提供者接口：整体替换本渲染器的外部姿态表。
+    ///
+    /// 键 = 实体 id（`EntityId::as_u64()`），值 = 每关节蒙皮矩阵（`[f32;16]`
+    /// 列主序，与 `becf_assets::deform_positions` 的 `skin_mats` 同布局）。
+    /// 传空表即清空。渲染器对表中命中的蒙皮实体优先使用这里的矩阵，
+    /// 不再走 `.level` 的 `skin/<id>` 路径；CPU 与 GPU 两条渲染路径一致。
+    pub fn set_external_poses(&mut self, poses: HashMap<u64, Vec<[f32; 16]>>) {
+        self.external_poses = poses;
+    }
+
+    /// 当前外部姿态表条目数（诊断/单测）。
+    pub fn external_pose_count(&self) -> usize {
+        self.external_poses.len()
     }
 
     /// 设置是否允许动画时间推进（编辑器 Edit 态应冻结在 bind pose）。
@@ -925,8 +947,16 @@ impl EditorSceneRenderer {
             let Some((pos, yaw, scale)) = world.world_transform(e.id) else {
                 continue;
             };
-            let key = format!("{}|{}", mesh.volume, mesh.segment);
-            let loaded = self.resolve(&key, mesh.volume.as_str(), mesh.segment.as_str());
+            let seg = select_lod_segment(
+                mesh.segment.as_str(),
+                mesh.lod1_segment.as_str(),
+                mesh.lod1_distance,
+                mesh.lod2_segment.as_str(),
+                mesh.lod2_distance,
+                camera_distance(cam, pos),
+            );
+            let key = format!("{}|{}", mesh.volume, seg);
+            let loaded = self.resolve(&key, mesh.volume.as_str(), seg);
             let Some(loaded) = loaded else {
                 missing += 1;
                 self.missing_meshes.insert(e.id.as_u64());
@@ -1337,8 +1367,16 @@ impl EditorSceneRenderer {
         let Some((pos, yaw, scale)) = world.world_transform(id) else {
             return false;
         };
-        let key = format!("{}|{}", mesh.volume, mesh.segment);
-        let Some(loaded) = self.resolve(&key, mesh.volume.as_str(), mesh.segment.as_str()) else {
+        let seg = select_lod_segment(
+            mesh.segment.as_str(),
+            mesh.lod1_segment.as_str(),
+            mesh.lod1_distance,
+            mesh.lod2_segment.as_str(),
+            mesh.lod2_distance,
+            camera_distance(cam, pos),
+        );
+        let key = format!("{}|{}", mesh.volume, seg);
+        let Some(loaded) = self.resolve(&key, mesh.volume.as_str(), seg) else {
             return false;
         };
         let mvp = Self::view_proj(cam, vp, near_far, fb);
@@ -1385,7 +1423,6 @@ impl EditorSceneRenderer {
         entity: u64,
         loaded: &LoadedMesh,
     ) -> Option<Vec<[f32; 16]>> {
-        let id = loaded.skin_id.clone()?;
         let weighted = loaded
             .parts
             .iter()
@@ -1394,6 +1431,17 @@ impl EditorSceneRenderer {
         if weighted == 0 {
             return None;
         }
+
+        // 外部骨骼矩阵提供者优先：本渲染器实例显式注入的表 → 进程级发布表
+        // （`animator_runtime` 每帧发布的 Animator/Animation 姿态）。
+        if let Some(m) = self.external_poses.get(&entity) {
+            return Some(m.clone());
+        }
+        if let Some(m) = crate::animator_runtime::published_pose(entity) {
+            return Some(m);
+        }
+
+        let id = loaded.skin_id.clone()?;
 
         if !self.skin_assets.contains_key(&id) {
             let asset = self.load_skin_asset(&id);
@@ -1507,6 +1555,25 @@ impl EditorSceneRenderer {
             } else {
                 vec![[0.0, 0.0]; n]
             };
+            // GPU 蒙皮：权重/关节下标随网格上传（与 positions 等长才有效）。
+            let (skin_weights, skin_joints) = if p.skins.len() == n {
+                p.skins
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.weights,
+                            [
+                                s.joints[0] as f32,
+                                s.joints[1] as f32,
+                                s.joints[2] as f32,
+                                s.joints[3] as f32,
+                            ],
+                        )
+                    })
+                    .unzip()
+            } else {
+                (Vec::new(), Vec::new())
+            };
             parts.push(GpuPartPack {
                 key: gpu_part_key(key, i),
                 mesh: Rc::new(becf_gpu::scene_gl::GpuMesh {
@@ -1514,6 +1581,8 @@ impl EditorSceneRenderer {
                     normals,
                     uvs,
                     indices: p.indices.clone(),
+                    skin_weights,
+                    skin_joints,
                 }),
                 // MTL `Kd` → 线性 albedo；默认 roughness 0.8 / 非金属（与旧 CPU 路径的
                 // 纯 Lambert 观感接近；金属度留给场景显式指定）。
@@ -1548,6 +1617,8 @@ impl EditorSceneRenderer {
             parts: Rc<Vec<GpuPartPack>>,
             model: Mat4,
             cast_shadow: bool,
+            /// GPU 蒙皮矩阵（实体级；None = 非蒙皮 / bind 姿态）。
+            bones: Option<Vec<[f32; 16]>>,
         }
         let mut plan: Vec<PlanItem> = Vec::new();
         for e in &world.entities {
@@ -1561,16 +1632,23 @@ impl EditorSceneRenderer {
             let Some((pos, yaw, scale)) = world.world_transform(e.id) else {
                 continue;
             };
-            let key_s = format!("{}|{}", mesh.volume, mesh.segment);
-            let Some(loaded) = self.resolve(&key_s, mesh.volume.as_str(), mesh.segment.as_str())
+            let seg = select_lod_segment(
+                mesh.segment.as_str(),
+                mesh.lod1_segment.as_str(),
+                mesh.lod1_distance,
+                mesh.lod2_segment.as_str(),
+                mesh.lod2_distance,
+                camera_distance(cam, pos),
+            );
+            let key_s = format!("{}|{}", mesh.volume, seg);
+            let Some(loaded) = self.resolve(&key_s, mesh.volume.as_str(), seg)
             else {
                 continue;
             };
-            // 蒙皮网格（骨骼动画）GPU 通道暂未接线：整帧回退旧路径，绝不出错位模型。
-            if loaded.skin_id.is_some() {
-                self.gpu_active = false;
-                return false;
-            }
+            // GPU 蒙皮（Animator → GPU 接缝）：外部骨骼矩阵（外部提供者接口 /
+            // animator_runtime 发布的姿态）或 `.level` skin/<id> 路径，矩阵随
+            // 绘制指令进 `u_bones[]`，顶点着色器按权重混合。无矩阵 = bind 姿态。
+            let bones = self.skin_matrices_for_entity(e.id.as_u64(), &loaded);
             let model = Mat4::translation(Vec3::new(pos[0], pos[1], pos[2]))
                 .mul(&Mat4::rotation_y(yaw))
                 .mul(&Mat4::scale(Vec3::new(scale[0], scale[1], scale[2])));
@@ -1580,6 +1658,7 @@ impl EditorSceneRenderer {
                 parts,
                 model,
                 cast_shadow: mesh.cast_shadow,
+                bones,
             });
         }
         // 空场景也可能要出图：`BECF_OCEAN=1` 且场景挂了 Sky/Water/ProceduralMesh 时，
@@ -1602,6 +1681,7 @@ impl EditorSceneRenderer {
                     mat: part.mat,
                     tex: part.tex.as_deref(),
                     cast_shadow: p.cast_shadow,
+                    bones: p.bones.as_deref(),
                 })
             })
             .collect();
@@ -1804,6 +1884,33 @@ fn find_asset(rel: &str) -> Option<PathBuf> {
     None
 }
 
+/// 同 [`find_asset`]，但目标是**目录**（`load_bf` 用它定位 `assets/bf`；
+/// 之前误用 `find_asset` 的 `is_file()` 判定，导致不在项目 cwd 下时 bf 必丢）。
+fn find_asset_dir(rel: &str) -> Option<PathBuf> {
+    let rel_path = Path::new(rel);
+    if rel_path.is_dir() {
+        return Some(rel_path.to_path_buf());
+    }
+    for root in asset_roots() {
+        let cand = root.join(rel);
+        if cand.is_dir() {
+            return Some(cand);
+        }
+        if let Ok(rd) = std::fs::read_dir(&root) {
+            for g in rd.flatten() {
+                if !g.path().is_dir() {
+                    continue;
+                }
+                let cand = g.path().join(rel);
+                if cand.is_dir() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// 载入一个 `MeshRef(volume,segment)`。
 fn load_mesh(volume: &str, segment: &str) -> Option<LoadedMesh> {
     let vol = volume.trim();
@@ -1820,7 +1927,47 @@ fn load_mesh(volume: &str, segment: &str) -> Option<LoadedMesh> {
     if is_obj {
         return load_obj(seg);
     }
-    load_bf(vol, seg)
+    if let Some(m) = load_bf(vol, seg) {
+        return Some(m);
+    }
+    // 3D 渲染线（2026-12-16）：GLB 直读（带动画的 GLB 资产可被 Animator 驱动 +
+    // 蒙皮渲染，无需先烘焙成 .level / .bf）。
+    load_glb_mesh(vol, seg)
+}
+
+/// 从项目资源根读取 GLB 并转成渲染用 `LoadedMesh`（带 skins 权重；无骨骼也能画）。
+fn load_glb_mesh(volume: &str, segment: &str) -> Option<LoadedMesh> {
+    let bytes = asset_roots()
+        .into_iter()
+        .find_map(|r| crate::animator_runtime::resolve_glb_bytes(&r, volume, segment))?;
+    let meshes = becf_assets::import::load_glb(&bytes).ok()?;
+    let mut parts = Vec::new();
+    for m in meshes {
+        if m.indices.is_empty() || m.positions.is_empty() {
+            continue;
+        }
+        let n = m.positions.len();
+        parts.push(Part {
+            positions: m.positions,
+            normals: if m.normals.len() == n {
+                m.normals
+            } else {
+                vec![[0.0, 1.0, 0.0]; n]
+            },
+            indices: m.indices,
+            skins: m.skins,
+            color: 0x00c8_c8d0,
+            uvs: m.uvs,
+            tex: None,
+        });
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(LoadedMesh {
+        parts,
+        skin_id: None,
+    })
 }
 
 /// 解码贴图字节为引擎纹理；模型贴图用 Repeat + Linear（地面平铺 + 远景不闪）。
@@ -1947,7 +2094,7 @@ fn load_obj_file(obj_path: &std::path::Path) -> Option<LoadedMesh> {
 }
 
 fn load_bf(volume: &str, segment: &str) -> Option<LoadedMesh> {
-    let bf_root = find_asset("assets/bf")
+    let bf_root = find_asset_dir("assets/bf")
         .and_then(|p| p.parent().map(|x| x.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("assets/bf"));
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -1999,6 +2146,48 @@ pub fn mesh_tri_count(volume: &str, segment: &str) -> Option<usize> {
     load_mesh(volume, segment).map(|m| m.tri_count())
 }
 
+/// LOD 选段（纯函数）：按相机到实体的距离选 原段 / LOD1 / LOD2。
+///
+/// 规则（自细到粗，先命中先返回）：
+/// 1. `lod2_distance > 0`、`lod2_segment` 非空且 `dist >= lod2_distance` → LOD2；
+/// 2. `lod1_distance > 0`、`lod1_segment` 非空且 `dist >= lod1_distance` → LOD1；
+/// 3. 否则原 `segment`。
+///
+/// 空段名 / 阈值 ≤0 / NaN 的档位视为未配置（直接跳过，老场景行为不变）。
+/// 段名都在同一 volume 内解析（`MeshRef.volume`）。
+pub fn select_lod_segment<'a>(
+    segment: &'a str,
+    lod1_segment: &'a str,
+    lod1_distance: f32,
+    lod2_segment: &'a str,
+    lod2_distance: f32,
+    dist: f32,
+) -> &'a str {
+    if dist.is_finite() {
+        if lod2_distance > 0.0
+            && !lod2_segment.trim().is_empty()
+            && dist >= lod2_distance
+        {
+            return lod2_segment;
+        }
+        if lod1_distance > 0.0
+            && !lod1_segment.trim().is_empty()
+            && dist >= lod1_distance
+        {
+            return lod1_segment;
+        }
+    }
+    segment
+}
+
+/// 相机到实体世界位置的距离（LOD 判定用）。
+fn camera_distance(cam: EditorCamera, pos: [f32; 3]) -> f32 {
+    let dx = pos[0] - cam.eye.x;
+    let dy = pos[1] - cam.eye.y;
+    let dz = pos[2] - cam.eye.z;
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
 /// 网格局部 AABB 进程级缓存（F/双击聚焦每帧都会问，不能每帧重读 OBJ）。
 fn bounds_cache() -> &'static std::sync::Mutex<HashMap<String, Option<([f32; 3], [f32; 3])>>> {
     static CACHE: std::sync::OnceLock<
@@ -2048,4 +2237,183 @@ pub fn mesh_bounds(volume: &str, segment: &str) -> Option<([f32; 3], [f32; 3])> 
     bounds
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::component::{get_field, set_field, ComponentKind, FieldValue};
+    use crate::entity::{EntityKind, EntityWorld, MeshRef};
 
+    #[test]
+    fn lod_selects_by_distance_thresholds() {
+        // base=seg, lod1=mid(>=8), lod2=low(>=20)
+        assert_eq!(select_lod_segment("hi", "mid", 8.0, "low", 20.0, 0.0), "hi");
+        assert_eq!(select_lod_segment("hi", "mid", 8.0, "low", 20.0, 7.99), "hi");
+        assert_eq!(select_lod_segment("hi", "mid", 8.0, "low", 20.0, 8.0), "mid");
+        assert_eq!(select_lod_segment("hi", "mid", 8.0, "low", 20.0, 19.99), "mid");
+        assert_eq!(select_lod_segment("hi", "mid", 8.0, "low", 20.0, 20.0), "low");
+        assert_eq!(select_lod_segment("hi", "mid", 8.0, "low", 20.0, 999.0), "low");
+    }
+
+    #[test]
+    fn lod_unconfigured_falls_back_to_base() {
+        // 只配 LOD1，超过 LOD2 阈值也不切（LOD2 段为空）。
+        assert_eq!(select_lod_segment("hi", "mid", 8.0, "", 5.0, 100.0), "mid");
+        // 阈值 0 / 负 / NaN = 未配置。
+        assert_eq!(select_lod_segment("hi", "mid", 0.0, "", 0.0, 100.0), "hi");
+        assert_eq!(select_lod_segment("hi", "mid", -3.0, "", -1.0, 100.0), "hi");
+        assert_eq!(select_lod_segment("hi", "mid", f32::NAN, "", f32::NAN, 100.0), "hi");
+        // 全未配置 = 老场景行为（原段）。
+        assert_eq!(select_lod_segment("hi", "", 0.0, "", 0.0, 3.0), "hi");
+    }
+
+    #[test]
+    fn mesh_lod_fields_roundtrip_through_component_schema() {
+        let mut w = EntityWorld::new("lod");
+        let id = w.insert("LodBot", "LodBot", EntityKind::default());
+        w.get_mut(id).unwrap().mesh = Some(MeshRef::default());
+        let e = w.get(id).unwrap();
+        let m = e.mesh.as_ref().unwrap();
+        assert_eq!(m.lod1_distance, 0.0);
+        assert_eq!(m.lod2_distance, 0.0);
+        assert!(m.lod1_segment.is_empty());
+        let d = crate::component::schema(ComponentKind::Mesh)
+            .fields
+            .iter()
+            .find(|f| f.name == "lod1_distance")
+            .expect("schema 应有 lod1_distance");
+        assert!((d.default_value().as_f32().unwrap_or(-1.0) - 0.0).abs() < 1e-6);
+        // schema 里四字段齐全 + 默认值。
+        let names: Vec<&str> = crate::component::schema(ComponentKind::Mesh)
+            .fields
+            .iter()
+            .map(|f| f.name)
+            .collect();
+        for n in ["lod1_segment", "lod1_distance", "lod2_segment", "lod2_distance"] {
+            assert!(names.contains(&n), "Mesh schema 缺 {n}: {names:?}");
+        }
+        // 写入 → 读回（set_field 走编辑器 Inspector 同一条路径）。
+        {
+            let e = w.get_mut(id).unwrap();
+            set_field(e, ComponentKind::Mesh, 0, "lod1_segment", FieldValue::Text("chair_lod1".into()))
+                .unwrap();
+            set_field(e, ComponentKind::Mesh, 0, "lod1_distance", FieldValue::F32(12.5)).unwrap();
+            set_field(e, ComponentKind::Mesh, 0, "lod2_segment", FieldValue::Text("chair_lod2".into()))
+                .unwrap();
+            set_field(e, ComponentKind::Mesh, 0, "lod2_distance", FieldValue::F32(30.0)).unwrap();
+        }
+        let e = w.get(id).unwrap();
+        let m = e.mesh.as_ref().unwrap();
+        assert_eq!(m.lod1_segment, "chair_lod1");
+        assert!((m.lod1_distance - 12.5).abs() < 1e-6);
+        assert_eq!(m.lod2_segment, "chair_lod2");
+        assert!((m.lod2_distance - 30.0).abs() < 1e-6);
+        assert_eq!(
+            get_field(e, ComponentKind::Mesh, 0, "lod2_segment"),
+            Some(FieldValue::Text("chair_lod2".into()))
+        );
+        // 存盘/读盘（prefab 文本）往返保留 LOD 字段。
+        let text = crate::prefab::Prefab::from_world(&w, id).unwrap().to_text();
+        assert!(text.contains("lod2_distance 30"), "存盘文本应含 lod2_distance 30：\n{text}");
+        assert!(text.contains("chair_lod1"), "存盘文本应含 lod1_segment：\n{text}");
+        let back = crate::prefab::Prefab::from_text(&text).unwrap();
+        let mesh_comp = back.nodes[0]
+            .components
+            .iter()
+            .find(|c| c.kind == ComponentKind::Mesh)
+            .expect("读回应有 Mesh 组件");
+        let fields = crate::component::schema(ComponentKind::Mesh).fields;
+        let get = |name: &str| -> Option<&FieldValue> {
+            let i = fields.iter().position(|f| f.name == name)?;
+            mesh_comp.values.get(i)
+        };
+        assert_eq!(get("lod1_segment"), Some(&FieldValue::Text("chair_lod1".into())));
+        assert_eq!(get("lod2_distance"), Some(&FieldValue::F32(30.0)));
+        // 负阈值钳到 0。
+        {
+            let e = w.get_mut(id).unwrap();
+            set_field(e, ComponentKind::Mesh, 0, "lod1_distance", FieldValue::F32(-5.0)).unwrap();
+        }
+        assert_eq!(w.get(id).unwrap().mesh.as_ref().unwrap().lod1_distance, 0.0);
+    }
+
+    fn one_weighted_mesh() -> LoadedMesh {
+        use becf_assets::SkinWeight;
+        LoadedMesh {
+            parts: vec![Part {
+                positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                normals: vec![[0.0, 0.0, 1.0]; 3],
+                indices: vec![0, 1, 2],
+                skins: vec![SkinWeight { joints: [0, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] }; 3],
+                color: 0x00ff_ffff,
+                uvs: vec![[0.0, 0.0]; 3],
+                tex: None,
+            }],
+            skin_id: None,
+        }
+    }
+
+    fn translate_mat(x: f32, y: f32, z: f32) -> [f32; 16] {
+        [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, z, 1.0,
+        ]
+    }
+
+    #[test]
+    fn external_pose_provider_feeds_skin_matrices_before_level_path() {
+        let mut r = EditorSceneRenderer::new();
+        let loaded = one_weighted_mesh();
+        // 无任何矩阵（skin_id=None 也无 level 段）→ None（走 bind 路径）。
+        assert!(r.skin_matrices_for_entity(424242, &loaded).is_none());
+        // 实例级外部提供者接口。
+        let mat = translate_mat(2.0, 0.0, 0.0);
+        let mut table = HashMap::new();
+        table.insert(424242u64, vec![mat]);
+        r.set_external_poses(table);
+        assert_eq!(r.external_pose_count(), 1);
+        let got = r.skin_matrices_for_entity(424242, &loaded).expect("外部矩阵应生效");
+        assert_eq!(got.len(), 1);
+        assert!((got[0][12] - 2.0).abs() < 1e-6);
+        // 未命中实体仍回落原路径 → None。
+        assert!(r.skin_matrices_for_entity(424243, &loaded).is_none());
+        // 非蒙皮网格即使有外部矩阵也不返回（weighted==0）。
+        let mut plain = one_weighted_mesh();
+        plain.parts[0].skins.clear();
+        assert!(r.skin_matrices_for_entity(424242, &plain).is_none());
+    }
+
+    #[test]
+    fn animator_published_pose_is_consumed_by_renderer() {
+        let loaded = one_weighted_mesh();
+        let mut r = EditorSceneRenderer::new();
+        crate::animator_runtime::publish_poses(HashMap::from([(
+            777001u64,
+            vec![translate_mat(0.0, 3.5, 0.0)],
+        )]));
+        let got = r
+            .skin_matrices_for_entity(777001, &loaded)
+            .expect("发布的骨骼矩阵应被渲染器消费");
+        assert!((got[0][13] - 3.5).abs() < 1e-6);
+        // CPU 顶点蒙皮真的位移：顶点 (0,0,0) → (0,3.5,0)。
+        let moved = deform_positions(
+            &loaded.parts[0].positions,
+            &loaded.parts[0].skins,
+            &got,
+        );
+        assert!((moved[0][1] - 3.5).abs() < 1e-5, "moved={:?}", moved[0]);
+        crate::animator_runtime::clear_published_poses();
+        assert!(r.skin_matrices_for_entity(777001, &loaded).is_none());
+    }
+
+    #[test]
+    fn mesh_ref_lod_defaults_keep_old_scenes_unchanged() {
+        let m = MeshRef::default();
+        assert_eq!(m.lod1_distance, 0.0);
+        assert_eq!(m.lod2_distance, 0.0);
+        assert!(m.lod1_segment.is_empty() && m.lod2_segment.is_empty());
+        // 未配置时选段 = 原段（老场景逐字节等价）。
+        assert_eq!(
+            select_lod_segment(&m.segment, &m.lod1_segment, m.lod1_distance, &m.lod2_segment, m.lod2_distance, 100.0),
+            ""
+        );
+    }
+}

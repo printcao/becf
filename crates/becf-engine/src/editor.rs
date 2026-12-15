@@ -1734,6 +1734,9 @@ pub struct Editor {
     play_snapshot: Option<crate::entity::WorldSnapshot>,
     /// Play 的真实运行时（脚本/UI/精灵帧宿主）；Stop 时丢弃，不进快照。
     play_rt: Option<crate::scene_runtime::SceneRuntime>,
+    /// 3D Animator → GPU 接缝（2026-12-16）：Play 期间推进 Animator/Animation
+    /// 组件；算出的骨骼矩阵经 `animator_runtime::publish_poses` 发布给渲染器。
+    play_anim: crate::animator_runtime::AnimatorDirector,
     /// Play 暂停（冻结模拟；Step 前进一帧）。
     play_paused: bool,
     /// 暂停态下的"前进一帧"请求（消费即清）。
@@ -1961,6 +1964,7 @@ impl Default for Editor {
             menu_debug_logged: false,
             play_snapshot: None,
             play_rt: None,
+        play_anim: crate::animator_runtime::AnimatorDirector::new(),
             play_paused: false,
             play_step_pending: false,
             play_log_cursor: 0,
@@ -2042,6 +2046,8 @@ impl Editor {
     pub fn with_project_config() -> Self {
         let mut editor = Self::default();
         editor.cap_state = CapabilityState::discover(&editor.caps);
+        // 启动即把能力配置里可即时生效的渲染项应用到运行时（tex_filter → GPU 采样器）。
+        crate::caps::apply_runtime_overrides(&editor.cap_state);
         // B20 实体编辑器模型：默认启用（Unity 式 Hierarchy/Inspector/Scene）。
         // 需要回退旧 `game.hierarchy()/inspect()` 路径时显式设 `BECF_EDITOR_ENTITY_MODEL=0`。
         let entity_model_on = std::env::var("BECF_EDITOR_ENTITY_MODEL")
@@ -2593,6 +2599,8 @@ impl Editor {
     /// 丢弃 Play 运行时（Stop / 重进 Play）。
     fn stop_play_runtime(&mut self) {
         self.play_rt = None;
+        // 清空 Animator 播放状态 + 发布的姿态表（Stop 后不再蒙皮驱动）。
+        self.play_anim.clear_states();
         self.play_log_cursor = 0;
         self.play_paused = false;
         self.play_step_pending = false;
@@ -2643,6 +2651,12 @@ impl Editor {
             self.play_step_count += 1;
         }
         let mut run_err: Option<String> = None;
+        // 3D 渲染线（2026-12-16）：Animator/Animation 组件推进 → 发布骨骼矩阵
+        // （编辑器 Scene 视图与 Game 视图两个渲染器都经 published_pose 消费）。
+        // 项目根在借用 play_rt 之前解析（project_root_path 借整个 self）。
+        let anim_root = self
+            .project_root_path()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         if let Some(rt) = self.play_rt.as_mut() {
             if let Err(e) = rt.update(dt_eff) {
                 run_err = Some(format!("脚本运行期错误：{e}"));
@@ -2662,6 +2676,7 @@ impl Editor {
                 .map(|r| if r.h > 0.0 && r.w > 0.0 { r.w / r.h } else { 1.0 })
                 .unwrap_or(1.0);
             crate::camera2d::update_camera_2d_aspect(&mut rt.model.world, dt_eff, aspect);
+            self.play_anim.update_world(&rt.model.world, dt_eff, &anim_root);
         }
         if let Some(msg) = run_err {
             self.note_script_error(stamp, &msg);
@@ -8762,10 +8777,11 @@ impl Editor {
         ui.text_right(w - 68.0, 10.0, &fps_txt, 12.0, TEXT_MUTED);
         ui.fb.circle(Vec2::new(w - 76.0, 16.0), 3.0, OK);
 
+        // render.tex_filter：每帧把能力面板值同步到 GPU 采样器（幂等；变更才重设参数）。
+        crate::caps::apply_runtime_overrides(&self.cap_state);
         // render.stats_overlay：中心视口左上角实时统计覆盖层。
-        // env BECF_RENDER_STATS=1 强制开；否则读能力面板写入的配置值。
-        // 注意：能力注册表 caps.rs 仍把该能力标为 available=false，面板勾选被
-        // panel.rs 禁用；在 caps 线放行前，用户只能用 env 打开（见报告入口核实表）。
+        // 能力面板已放行（caps.rs available=true），勾选写 render.stats_overlay.enabled；
+        // env BECF_RENDER_STATS=1 仍可强制开。
         let stats_on = {
             let env_on = std::env::var_os("BECF_RENDER_STATS").is_some();
             let cfg_on = self

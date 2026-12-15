@@ -49,6 +49,54 @@ pub use scene_gl::{GpuLight, GpuMaterial, GpuMesh, SceneGl, SceneStats, ShadowQu
 pub use scene_ocean::{OceanParams, OceanScene, OceanStats, OceanToggles};
 pub use render_log::{frame_stats, gl_info, shader_log};
 
+// ── 纹理过滤全局覆盖（`render.tex_filter` 能力 → GPU 采样器闭环）──────────────
+//
+// 0 = 未覆盖（跟随纹理自身 FilterMode）
+// 1 = 强制 nearest   2 = 强制 linear
+static TEX_FILTER_OVERRIDE: std::sync::atomic::AtomicI8 =
+    std::sync::atomic::AtomicI8::new(0);
+
+/// `render.tex_filter` 能力 → GPU 采样器：`None`=跟随纹理自身 filter，
+/// `Some(true)`=强制线性（linear），`Some(false)`=强制最近邻（nearest）。
+///
+/// 由引擎在能力面板值变化 / 启动时调用（`editor.rs` / `app.rs`）；
+/// `gl_fixed`（软件/固定管线 2D+HUD）与 `scene_gl`（GPU 场景）都在上传与
+/// 覆盖值变化时把采样器参数同步过去。
+pub fn set_tex_filter_override(linear: Option<bool>) {
+    TEX_FILTER_OVERRIDE.store(
+        match linear {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// 当前全局覆盖值（与 [`set_tex_filter_override`] 同义）。
+pub fn tex_filter_override() -> Option<bool> {
+    match TEX_FILTER_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// 覆盖值的原始编码（供渲染器做“变了才重设采样器参数”的变更检测）。
+pub fn tex_filter_override_raw() -> i8 {
+    TEX_FILTER_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 能力面板字符串 → 覆盖值：`"linear"`→`Some(true)`，`"nearest"`→`Some(false)`，
+/// 其它/空 → `None`（未配置 = 跟随纹理自身 filter，与放行前行为一致）。
+pub fn tex_filter_override_from_cap_str(s: Option<&str>) -> Option<bool> {
+    match s.map(|x| x.trim().to_ascii_lowercase()).as_deref() {
+        Some("linear") => Some(true),
+        Some("nearest") => Some(false),
+        _ => None,
+    }
+}
+
 /// 逐阶段 GL 错误打点（`crate::gl_check!("pass-name")`）。
 ///
 /// * Android：走 `android_gl_diag::checkpoint`，粘性错误一次取净，并记录

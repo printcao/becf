@@ -1021,6 +1021,11 @@ static RIGIDBODY2D_FIELDS: &[FieldDef] = &[
     fld_r("velocity_y", "速度Y", FieldType::F32, FieldValueRef::F32(0.0), -10000.0, 10000.0, 0.1),
     fld_r("mass", "质量", FieldType::F32, FieldValueRef::F32(1.0), 0.0, 10_000.0, 0.1),
     fld_r("drag", "线性阻尼", FieldType::F32, FieldValueRef::F32(0.0), 0.0, 100.0, 0.1),
+    // 旋转/角速度（弧度/秒，与 Transform.yaw 同单位）；锁定旋转默认 true 兼容老场景。
+    fld_r("angular_velocity", "角速度(rad/s)", FieldType::F32, FieldValueRef::F32(0.0), -100.0, 100.0, 0.1),
+    fld("lock_rotation", "锁定旋转", FieldType::Bool, FieldValueRef::Bool(true)),
+    // 连续碰撞检测（快子弹）：按上一帧→本帧扫掠，首次接触即停。
+    fld("ccd", "连续碰撞(CCD)", FieldType::Bool, FieldValueRef::Bool(false)),
     fld("grounded", "接地(运行期)", FieldType::Bool, FieldValueRef::Bool(false)),
     fld("enabled", "启用", FieldType::Bool, FieldValueRef::Bool(true)),
 ];
@@ -1969,6 +1974,9 @@ pub fn get_field(
                 "velocity_y" => FieldValue::F32(b.velocity_y),
                 "mass" => FieldValue::F32(b.mass),
                 "drag" => FieldValue::F32(b.drag),
+                "angular_velocity" => FieldValue::F32(b.angular_velocity),
+                "lock_rotation" => FieldValue::Bool(b.lock_rotation),
+                "ccd" => FieldValue::Bool(b.ccd),
                 "grounded" => FieldValue::Bool(b.grounded),
                 "enabled" => FieldValue::Bool(b.enabled),
                 _ => return None,
@@ -2417,6 +2425,9 @@ pub fn set_field(
                 ("velocity_y", FieldValue::F32(x)) => b.velocity_y = x,
                 ("mass", FieldValue::F32(x)) => b.mass = x,
                 ("drag", FieldValue::F32(x)) => b.drag = x,
+                ("angular_velocity", FieldValue::F32(x)) => b.angular_velocity = x,
+                ("lock_rotation", FieldValue::Bool(x)) => b.lock_rotation = x,
+                ("ccd", FieldValue::Bool(x)) => b.ccd = x,
                 ("grounded", FieldValue::Bool(x)) => b.grounded = x,
                 ("enabled", FieldValue::Bool(x)) => b.enabled = x,
                 _ => unreachable!("schema/type 已校验"),

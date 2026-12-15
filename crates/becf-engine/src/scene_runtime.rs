@@ -1598,6 +1598,7 @@ impl Host for EntityHost<'_> {
                             cast_shadow: true,
                             receive_shadow: true,
                             visible: true,
+                            ..Default::default()
                         });
                         self.log.push(format!(
                             "[script] {}: set_mesh #{} segment={segment}",

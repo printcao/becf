@@ -226,9 +226,10 @@ component 0 Rigidbody2D gravity_scale 0 velocity_x 37.5 velocity_y 0 mass 1 drag
         assert_eq!(w.get(s).unwrap().bodies2d[0].velocity_x, 5.0, "static 速度不该被改");
     }
 
-    /// 圆碰撞体：能查、能命中、不参与分轴推出（文档口径）。
+    /// 圆碰撞体：能查、能命中；`from_entity` 仍是"AABB 专用访问器"（返回 None），
+    /// 但求解器现在通过 `ColliderGeom` 让圆真正参与推出与触发。
     #[test]
-    fn circle_colliders_are_queryable_but_not_solved() {
+    fn circle_colliders_are_queryable_and_depenetrated() {
         let mut w = EntityWorld::new("circle");
         let id = w.insert("ball", "Ball", EntityKind::Other);
         {
@@ -241,9 +242,35 @@ component 0 Rigidbody2D gravity_scale 0 velocity_x 37.5 velocity_y 0 mass 1 drag
                 ..Collider2DComp::default()
             });
         }
-        assert!(physics2d::from_entity(w.get(id).unwrap()).is_none(), "圆不参与分轴推出");
+        // AABB 专用访问器仍不为圆返回 Aabb2（编辑器/旧脚本口径不变）。
+        assert!(physics2d::from_entity(w.get(id).unwrap()).is_none());
         assert_eq!(physics2d::overlap_circle2d(&w, 0.0, 0.0, 0.5, 0xFF), vec![id]);
         assert!(physics2d::raycast2d(&w, -5.0, 0.0, 1.0, 0.0, 10.0, 0xFF).is_some());
+
+        // 圆动态体落到静态地面上应被托住（半径 1，地面顶面 y=0）。
+        let ground = w.insert("ground", "Ground", EntityKind::Other);
+        {
+            let e = w.get_mut(ground).unwrap();
+            e.transform.pos = [0.0, -0.5, 0.0];
+            e.colliders2d.push(Collider2DComp {
+                size_x: 10.0,
+                size_y: 1.0,
+                ..Collider2DComp::default()
+            });
+        }
+        {
+            let e = w.get_mut(id).unwrap();
+            e.transform.pos = [0.0, 3.0, 0.0];
+            e.bodies2d.push(Rigidbody2DComp {
+                gravity_scale: 1.0,
+                ..Rigidbody2DComp::default()
+            });
+        }
+        for _ in 0..180 {
+            physics2d::step_world(&mut w, FIXED_DT);
+        }
+        let y = w.get(id).unwrap().transform.pos[1];
+        assert!((y - 1.0).abs() < 0.05, "圆应停在地面上 y≈1.0，实际 {y}");
     }
 
     /// 「能存」验收：`body_type` / `friction` / `restitution` / `layer` / `mask`

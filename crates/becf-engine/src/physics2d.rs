@@ -35,6 +35,13 @@ pub const DEFAULT_MASK: u8 = 0xFF;
 pub const MAX_SUBSTEPS_PER_FRAME: u32 = 16;
 /// 法向反弹阈值：|v·n| 低于它不反弹（否则落地会抖）。
 pub const BOUNCE_THRESHOLD: f32 = 0.5;
+/// 旋转判定阈值（弧度）：`|yaw| <= YAW_EPS` 时视为轴对齐，走原 AABB 快路径，
+/// 保证老场景（默认 yaw=0、lock_rotation=true）逐字节不变。
+pub const YAW_EPS: f32 = 1e-4;
+/// 位置修正（Baumgarte）比例：每子步把穿透深度的该比例补回，避免硬推抖动。
+pub const POSITION_PERCENT: f32 = 0.8;
+/// 位置修正容差（米）：小于该穿透深度不修正，避免静止接触抖动。
+pub const POSITION_SLOP: f32 = 0.001;
 
 /// 场景级 2D 物理设置：层碰撞矩阵。随 `.bscene` 存一行 `phys2d matrix=…`。
 ///
@@ -176,11 +183,286 @@ impl Aabb2 {
     }
 }
 
+/// 2D 碰撞几何（世界空间）：轴对齐/旋转盒（OBB）或圆。
+///
+/// 这是求解器与查询共用的"物理矩阵"几何：中心 = `Transform.pos + R(yaw)·offset`，
+/// 盒半尺寸 = `size/2`，圆半径 = `max(size_x,size_y)/2`。`angle` 为 `Transform.yaw`
+/// （弧度，逆时针为正）。老场景 `yaw=0` 且为 Aabb 时，它与 [`Aabb2`] 完全等价。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColliderGeom {
+    pub cx: f32,
+    pub cy: f32,
+    /// 盒半宽/半高；圆时两者都等于半径。
+    pub hx: f32,
+    pub hy: f32,
+    /// 盒旋转角（= yaw）；圆不使用。
+    pub angle: f32,
+    pub circle: bool,
+}
+
+/// 一次接触的窄相结果。`nx,ny` 为单位法向，**由 `other` 指向 `self`**
+/// （即 `self` 应沿 `+n` 被推出）；`depth` 为穿透深度；`px,py` 为接触点世界坐标。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Contact {
+    pub nx: f32,
+    pub ny: f32,
+    pub depth: f32,
+    pub px: f32,
+    pub py: f32,
+}
+
+impl ColliderGeom {
+    /// 由实体 Transform + 碰撞体构造世界几何（offset 随 yaw 旋转）。
+    pub fn from_collider(px: f32, py: f32, yaw: f32, c: &Collider2DComp) -> Self {
+        let (cos, sin) = (yaw.cos(), yaw.sin());
+        let ox = c.offset_x * cos - c.offset_y * sin;
+        let oy = c.offset_x * sin + c.offset_y * cos;
+        if c.shape == Collider2DShape::Circle {
+            let r = c.size_x.max(c.size_y) * 0.5;
+            Self {
+                cx: px + ox,
+                cy: py + oy,
+                hx: r,
+                hy: r,
+                angle: yaw,
+                circle: true,
+            }
+        } else {
+            Self {
+                cx: px + ox,
+                cy: py + oy,
+                hx: c.size_x * 0.5,
+                hy: c.size_y * 0.5,
+                angle: yaw,
+                circle: false,
+            }
+        }
+    }
+
+    /// 实体第一个启用碰撞体的世界几何；无则 `None`。
+    pub fn from_entity(e: &Entity) -> Option<Self> {
+        let c = first_enabled_collider(e)?;
+        Some(Self::from_collider(
+            e.transform.pos[0],
+            e.transform.pos[1],
+            e.transform.yaw,
+            c,
+        ))
+    }
+
+    /// 世界轴对齐包围盒（旋转盒取旋转后的外接 AABB；圆取外接方）。
+    pub fn bounds(&self) -> Aabb2 {
+        if self.circle {
+            return Aabb2 {
+                cx: self.cx,
+                cy: self.cy,
+                hx: self.hx,
+                hy: self.hy,
+            };
+        }
+        let (c, s) = (self.angle.cos(), self.angle.sin());
+        Aabb2 {
+            cx: self.cx,
+            cy: self.cy,
+            hx: self.hx * c.abs() + self.hy * s.abs(),
+            hy: self.hx * s.abs() + self.hy * c.abs(),
+        }
+    }
+
+    /// 两几何是否严格重叠（边相接不算）。
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.contact(other).is_some()
+    }
+
+    /// 窄相接触：返回 `other → self` 的法向、穿透深度与接触点；不重叠为 `None`。
+    pub fn contact(&self, other: &Self) -> Option<Contact> {
+        match (self.circle, other.circle) {
+            (false, false) => self.contact_box_box(other),
+            (true, false) => self.contact_circle_box(other),
+            (false, true) => other.contact_circle_box(self).map(|mut ct| {
+                // 反向：法向改为 self → other。
+                ct.nx = -ct.nx;
+                ct.ny = -ct.ny;
+                ct
+            }),
+            (true, true) => self.contact_circle_circle(other),
+        }
+    }
+
+    /// 圆（self）vs 盒（other）：最近点法；法向由盒指向圆。
+    fn contact_circle_box(&self, b: &Self) -> Option<Contact> {
+        debug_assert!(self.circle && !b.circle);
+        let (ca, sa) = (b.angle.cos(), b.angle.sin());
+        let dx = self.cx - b.cx;
+        let dy = self.cy - b.cy;
+        // 圆心变换到盒局部坐标。
+        let lx = dx * ca + dy * sa;
+        let ly = -dx * sa + dy * ca;
+        let qx = lx.clamp(-b.hx, b.hx);
+        let qy = ly.clamp(-b.hy, b.hy);
+        // 盒上最近点（世界）。
+        let wx = b.cx + qx * ca - qy * sa;
+        let wy = b.cy + qx * sa + qy * ca;
+        let ddx = self.cx - wx;
+        let ddy = self.cy - wy;
+        let dist2 = ddx * ddx + ddy * ddy;
+        let r = self.hx;
+        if dist2 > r * r {
+            return None;
+        }
+        if dist2 > 1e-12 {
+            let dist = dist2.sqrt();
+            return Some(Contact {
+                nx: ddx / dist,
+                ny: ddy / dist,
+                depth: r - dist,
+                px: wx,
+                py: wy,
+            });
+        }
+        // 圆心在盒内部：沿局部最小穿透轴推出。
+        let px = b.hx - lx.abs();
+        let py = b.hy - ly.abs();
+        let (lnx, lny, depth, fx, fy) = if px < py {
+            let sx = if lx >= 0.0 { 1.0 } else { -1.0 };
+            (sx, 0.0, r + px, b.hx * sx, qy)
+        } else {
+            let sy = if ly >= 0.0 { 1.0 } else { -1.0 };
+            (0.0, sy, r + py, qx, b.hy * sy)
+        };
+        let nx = lnx * ca - lny * sa;
+        let ny = lnx * sa + lny * ca;
+        let pxw = b.cx + fx * ca - fy * sa;
+        let pyw = b.cy + fx * sa + fy * ca;
+        Some(Contact {
+            nx,
+            ny,
+            depth,
+            px: pxw,
+            py: pyw,
+        })
+    }
+
+    /// 圆 vs 圆：法向由 other 指向 self。
+    fn contact_circle_circle(&self, o: &Self) -> Option<Contact> {
+        debug_assert!(self.circle && o.circle);
+        let dx = self.cx - o.cx;
+        let dy = self.cy - o.cy;
+        let rs = self.hx + o.hx;
+        let dist2 = dx * dx + dy * dy;
+        if dist2 >= rs * rs {
+            return None;
+        }
+        let (nx, ny) = if dist2 > 1e-12 {
+            let d = dist2.sqrt();
+            (dx / d, dy / d)
+        } else {
+            (1.0, 0.0)
+        };
+        let depth = rs - dist2.sqrt();
+        // 接触点取 other 表面朝向 self 的点。
+        let px = o.cx + nx * o.hx;
+        let py = o.cy + ny * o.hx;
+        Some(Contact {
+            nx,
+            ny,
+            depth,
+            px,
+            py,
+        })
+    }
+
+    /// 盒 vs 盒：SAT（4 条分离轴），最小穿透轴为 MTV；接触点取 self 朝向 other
+    /// 的面中心，并把 other 中心沿切面投影 clamp，得到带切向偏移的接触点。
+    fn contact_box_box(&self, o: &Self) -> Option<Contact> {
+        debug_assert!(!self.circle && !o.circle);
+        let (ca, sa) = (self.angle.cos(), self.angle.sin());
+        let (cb, sb) = (o.angle.cos(), o.angle.sin());
+        let axes = [(ca, sa), (-sa, ca), (cb, sb), (-sb, cb)];
+        let mut best_depth = f32::INFINITY;
+        let mut best_n = (0.0f32, 0.0f32);
+        for (ux, uy) in axes {
+            let ra = self.hx * (ux * ca + uy * sa).abs()
+                + self.hy * (-ux * sa + uy * ca).abs();
+            let rb = o.hx * (ux * cb + uy * sb).abs()
+                + o.hy * (-ux * sb + uy * cb).abs();
+            let d = (self.cx - o.cx) * ux + (self.cy - o.cy) * uy;
+            let overlap = ra + rb - d.abs();
+            if overlap <= 0.0 {
+                return None;
+            }
+            if overlap < best_depth {
+                best_depth = overlap;
+                let sign = if d >= 0.0 { 1.0 } else { -1.0 };
+                best_n = (ux * sign, uy * sign);
+            }
+        }
+        let (nx, ny) = best_n;
+        // self 朝向 other 的面是 -n 面；切面 t=(-ny,nx)。
+        let tx = -ny;
+        let ty = nx;
+        let ra_n = self.hx * (nx * ca + ny * sa).abs()
+            + self.hy * (-nx * sa + ny * ca).abs();
+        let at = self.hx * (tx * ca + ty * sa).abs()
+            + self.hy * (-tx * sa + ty * ca).abs();
+        let tb = ((o.cx - self.cx) * tx + (o.cy - self.cy) * ty).clamp(-at, at);
+        let px = self.cx - nx * ra_n + tx * tb;
+        let py = self.cy - ny * ra_n + ty * tb;
+        Some(Contact {
+            nx,
+            ny,
+            depth: best_depth,
+            px,
+            py,
+        })
+    }
+
+    /// 射线（方向已归一化）与本几何求交，返回 `(t, nx, ny)`；法线指向射线来向。
+    pub fn ray(&self, ox: f32, oy: f32, dx: f32, dy: f32, max: f32) -> Option<(f32, f32, f32)> {
+        if self.circle {
+            return ray_circle(ox, oy, dx, dy, self.cx, self.cy, self.hx, max);
+        }
+        let (ca, sa) = (self.angle.cos(), self.angle.sin());
+        let rx = ox - self.cx;
+        let ry = oy - self.cy;
+        // 变换到盒局部空间（逆旋转）。
+        let lox = rx * ca + ry * sa;
+        let loy = -rx * sa + ry * ca;
+        let ldx = dx * ca + dy * sa;
+        let ldy = -dx * sa + dy * ca;
+        let local = Aabb2 {
+            cx: 0.0,
+            cy: 0.0,
+            hx: self.hx,
+            hy: self.hy,
+        };
+        let (t, lnx, lny) = ray_aabb(lox, loy, ldx, ldy, &local, max)?;
+        // 法线旋回世界空间。
+        let nx = lnx * ca - lny * sa;
+        let ny = lnx * sa + lny * ca;
+        Some((t, nx, ny))
+    }
+}
+
+/// 把世界中心 + 旋转角 + 碰撞体偏移反解为 Transform.pos。
+fn pos_from_center(cx: f32, cy: f32, yaw: f32, offset_x: f32, offset_y: f32) -> (f32, f32) {
+    let (c, s) = (yaw.cos(), yaw.sin());
+    (
+        cx - (offset_x * c - offset_y * s),
+        cy - (offset_x * s + offset_y * c),
+    )
+}
+
 /// 取实体第一个**启用的 aabb** 碰撞体。
 fn first_collider(e: &Entity) -> Option<&Collider2DComp> {
     e.colliders2d
         .iter()
         .find(|c| c.enabled && c.shape == Collider2DShape::Aabb)
+}
+
+/// 取实体第一个**启用的任意形状**碰撞体（aabb 或 circle）。
+fn first_enabled_collider(e: &Entity) -> Option<&Collider2DComp> {
+    e.colliders2d.iter().find(|c| c.enabled)
 }
 
 /// 取实体第一个**启用的 aabb** 碰撞体的世界 AABB。
@@ -208,6 +490,34 @@ fn first_aabb(e: &Entity) -> Option<(Aabb2, bool)> {
 /// 实体的有效刚体（第一个启用的）；无则 `None`。
 fn body_of(e: &Entity) -> Option<&Rigidbody2DComp> {
     e.bodies2d.iter().find(|b| b.enabled)
+}
+
+/// 盒体绕 Z 轴（平面法线）的转动惯量：`I = m*(w²+h²)/12`。
+///
+/// `w/h` 为全尺寸；质量下限 1e-6 与线性求解保持一致，避免除零。
+pub fn inertia_box(mass: f32, width: f32, height: f32) -> f32 {
+    let m = mass.max(1e-6);
+    m * (width * width + height * height) / 12.0
+}
+
+/// 圆盘绕 Z 轴的转动惯量：`I = m*r²/2`。
+pub fn inertia_circle(mass: f32, radius: f32) -> f32 {
+    let m = mass.max(1e-6);
+    m * radius * radius / 2.0
+}
+
+/// 刚体的转动惯量（按第一个启用碰撞体形状）；无碰撞体时返回 0（不响应角冲量，
+/// 但角速度积分仍可进行）。
+fn inertia_of(e: &Entity, mass: f32) -> f32 {
+    let Some(c) = first_enabled_collider(e) else {
+        return 0.0;
+    };
+    match c.shape {
+        Collider2DShape::Circle => {
+            inertia_circle(mass, c.size_x.max(c.size_y) * 0.5)
+        }
+        Collider2DShape::Aabb => inertia_box(mass, c.size_x, c.size_y),
+    }
 }
 
 /// 实体是否被求解器当作"会动的体"（kinematic 或 dynamic，排除 static）。
@@ -426,7 +736,8 @@ pub fn step_world_tracked(
             .entities
             .iter()
             .filter(|e| {
-                is_mover(e).is_none() && first_aabb(e).is_some_and(|(_, trig)| !trig)
+                is_mover(e).is_none()
+                    && first_enabled_collider(e).is_some_and(|c| !c.is_trigger)
             })
             .count(),
         ..StepStats::default()
@@ -454,11 +765,28 @@ pub fn step_world_tracked(
     let n_sweep = sweep_substeps(world, dt);
     let n = n_fixed.max(n_sweep).min(MAX_SUBSTEPS_PER_FRAME.max(n_fixed));
     let h = dt / n as f32;
+
+    // CCD（项3）：记录 ccd=true 动态体的帧初变换，子步结束后做整帧扫掠截停。
+    let ccd_prev: Vec<(EntityId, f32, f32, f32)> = world
+        .entities
+        .iter()
+        .filter(|e| {
+            is_mover(e) == Some(BodyType2D::Dynamic)
+                && body_of(e).map(|b| b.ccd).unwrap_or(false)
+        })
+        .map(|e| (e.id, e.transform.pos[0], e.transform.pos[1], e.transform.yaw))
+        .collect();
+
     if dt > 0.0 {
         for _ in 0..n {
             substep(world, h, &mut stats, &tile_solids, state, &mut events);
             stats.steps += 1;
         }
+    }
+
+    if !ccd_prev.is_empty() {
+        let matrix = world.phys2d.clone();
+        apply_ccd_frame(world, dt, &ccd_prev, &tile_solids, &matrix);
     }
 
     // 帧级 Stay：上一帧结束接触、本帧结束仍接触，且本帧不是刚 enter 的。
@@ -532,13 +860,19 @@ fn tile_truncated_log(e: &Entity, kept: usize) {
 #[derive(Clone, Copy)]
 struct Solid {
     id: EntityId,
+    /// 世界外接 AABB（老轴对齐快路径与宽相用）。
     aabb: Aabb2,
+    /// 精确几何（圆 / 旋转 OBB；yaw=0 盒时与 aabb 等价）。
+    geom: ColliderGeom,
     layer: u8,
     mask: u8,
     friction: f32,
     restitution: f32,
     /// 由运动学体提供（动态体可以撞它，它不反过来被推）。
     kinematic: bool,
+    /// 运动学体当子步速度（静态/瓦片为 0）；用于接触点相对速度。
+    vel_x: f32,
+    vel_y: f32,
 }
 
 /// 一个触发器。
@@ -546,6 +880,7 @@ struct Solid {
 struct TriggerZone {
     id: EntityId,
     aabb: Aabb2,
+    geom: ColliderGeom,
     layer: u8,
     mask: u8,
 }
@@ -568,55 +903,61 @@ fn substep(
     let mut dynamics: Vec<usize> = Vec::new();
 
     for (idx, e) in world.entities.iter().enumerate() {
+        // 第一个启用碰撞体（aabb 或 circle）；没有碰撞体的实体不参与几何收集。
+        let Some(c) = first_enabled_collider(e) else {
+            continue;
+        };
+        let Some(geom) = ColliderGeom::from_entity(e) else {
+            continue;
+        };
+        let aabb = geom.bounds();
         match is_mover(e) {
             Some(BodyType2D::Kinematic) => {
                 kinematics.push(idx);
                 // 运动学体自己的 trigger 也参与重叠查询。
-                if let Some((aabb, true)) = first_aabb(e) {
-                    if let Some(c) = first_collider(e) {
-                        triggers.push(TriggerZone {
-                            id: e.id,
-                            aabb,
-                            layer: c.layer,
-                            mask: c.mask,
-                        });
-                    }
+                if c.is_trigger {
+                    triggers.push(TriggerZone {
+                        id: e.id,
+                        aabb,
+                        geom,
+                        layer: c.layer,
+                        mask: c.mask,
+                    });
                 }
             }
             Some(BodyType2D::Dynamic) => {
                 dynamics.push(idx);
-                if let Some((aabb, true)) = first_aabb(e) {
-                    if let Some(c) = first_collider(e) {
-                        triggers.push(TriggerZone {
-                            id: e.id,
-                            aabb,
-                            layer: c.layer,
-                            mask: c.mask,
-                        });
-                    }
-                }
-            }
-            Some(BodyType2D::Static) | None => {
-                let Some((aabb, is_trigger)) = first_aabb(e) else {
-                    continue;
-                };
-                let c = first_collider(e);
-                if is_trigger {
+                if c.is_trigger {
                     triggers.push(TriggerZone {
                         id: e.id,
                         aabb,
-                        layer: c.map(|c| c.layer).unwrap_or(0),
-                        mask: c.map(|c| c.mask).unwrap_or(DEFAULT_MASK),
+                        geom,
+                        layer: c.layer,
+                        mask: c.mask,
+                    });
+                }
+            }
+            Some(BodyType2D::Static) | None => {
+                if c.is_trigger {
+                    triggers.push(TriggerZone {
+                        id: e.id,
+                        aabb,
+                        geom,
+                        layer: c.layer,
+                        mask: c.mask,
                     });
                 } else {
                     static_solids.push(Solid {
                         id: e.id,
                         aabb,
-                        layer: c.map(|c| c.layer).unwrap_or(0),
-                        mask: c.map(|c| c.mask).unwrap_or(DEFAULT_MASK),
-                        friction: c.map(|c| c.friction).unwrap_or(0.5),
-                        restitution: c.map(|c| c.restitution).unwrap_or(0.0),
+                        geom,
+                        layer: c.layer,
+                        mask: c.mask,
+                        friction: c.friction,
+                        restitution: c.restitution,
                         kinematic: false,
+                        vel_x: 0.0,
+                        vel_y: 0.0,
                     });
                 }
             }
@@ -629,11 +970,21 @@ fn substep(
             // 瓦片没有独立实体 id：用 u64::MAX 表示"瓦片地面"，脚本侧不可定位。
             id: EntityId::from_u64(u64::MAX),
             aabb: *a,
+            geom: ColliderGeom {
+                cx: a.cx,
+                cy: a.cy,
+                hx: a.hx,
+                hy: a.hy,
+                angle: 0.0,
+                circle: false,
+            },
             layer: 0,
             mask: DEFAULT_MASK,
             friction: 0.5,
             restitution: 0.0,
             kinematic: false,
+            vel_x: 0.0,
+            vel_y: 0.0,
         })
         .collect();
 
@@ -641,8 +992,41 @@ fn substep(
     let mut current_contacts: BTreeSet<(EntityId, EntityId)> = BTreeSet::new();
     let mut contact_normals: BTreeMap<(EntityId, EntityId), (f32, f32)> = BTreeMap::new();
 
+    // 运动学体自身移动时使用的静态固体集合（静态 + 瓦片）。
+    let kinematic_static: Vec<Solid> = static_solids
+        .iter()
+        .chain(tiles.iter())
+        .copied()
+        .collect();
+
     // ── ① 运动学：只按脚本速度移动，撞静态固体停住 ───────────────────
     for idx in &kinematics {
+        let (is_complex, layer, mask) = {
+            let e = &world.entities[*idx];
+            let g = ColliderGeom::from_entity(e);
+            let c = first_enabled_collider(e);
+            (
+                g.map(|g| g.circle || g.angle.abs() > YAW_EPS)
+                    .unwrap_or(false),
+                c.map(|c| c.layer).unwrap_or(0),
+                c.map(|c| c.mask).unwrap_or(DEFAULT_MASK),
+            )
+        };
+        if is_complex {
+            move_kinematic_generic(
+                world,
+                *idx,
+                dt,
+                layer,
+                mask,
+                &kinematic_static,
+                &matrix,
+                stats,
+                &mut current_contacts,
+                &mut contact_normals,
+            );
+            continue;
+        }
         let Some((mut aabb, offset_x, offset_y, layer, mask, own_friction, own_rest)) =
             mover_geometry(world, *idx)
         else {
@@ -702,19 +1086,25 @@ fn substep(
         .iter()
         .filter_map(|idx| {
             let e = &world.entities[*idx];
-            let (aabb, _, _) = (from_entity(e)?, 0, 0);
-            let c = first_collider(e)?;
+            let geom = ColliderGeom::from_entity(e)?;
+            let c = first_enabled_collider(e)?;
             if c.is_trigger {
                 return None;
             }
+            let (vx, vy) = body_of(e)
+                .map(|b| (b.velocity_x, b.velocity_y))
+                .unwrap_or((0.0, 0.0));
             Some(Solid {
                 id: e.id,
-                aabb,
+                aabb: geom.bounds(),
+                geom,
                 layer: c.layer,
                 mask: c.mask,
                 friction: c.friction,
                 restitution: c.restitution,
                 kinematic: true,
+                vel_x: vx,
+                vel_y: vy,
             })
         })
         .collect();
@@ -726,20 +1116,39 @@ fn substep(
         .copied()
         .collect();
 
+    // 本帧是否存在圆/旋转固体：若是，所有动态体都走通用冲量路径，避免圆被当成方盒。
+    let solids_complex = solids_for_dynamic
+        .iter()
+        .any(|s| s.geom.circle || s.geom.angle.abs() > YAW_EPS);
+
     // ── ② 动态：重力 + 阻尼 + 分轴移动/推出 + 摩擦/弹性 ──────────────
     for idx in &dynamics {
-        let Some((mut aabb, offset_x, offset_y, layer, mask, own_friction, own_rest)) =
-            mover_geometry(world, *idx)
-        else {
+        // 几何从 ColliderGeom 取（圆/旋转盒也能进入求解）；yaw=0 盒的 bounds
+        // 与原 from_entity 的 AABB 完全一致，老快路径数值不变。
+        let Some(geom0) = ColliderGeom::from_entity(&world.entities[*idx]) else {
             continue;
         };
+        let Some(c0) = first_enabled_collider(&world.entities[*idx]) else {
+            continue;
+        };
+        let mut aabb = geom0.bounds();
+        let (offset_x, offset_y) = (c0.offset_x, c0.offset_y);
+        let (layer, mask, own_friction, own_rest) =
+            (c0.layer, c0.mask, c0.friction, c0.restitution);
 
-        let (vx0, vy0, gravity_scale, drag, mass) = {
+        let (vx0, vy0, gravity_scale, drag, mass, omega0, lock_rot) = {
             let e = &world.entities[*idx];
             let b = body_of(e).unwrap();
-            (b.velocity_x, b.velocity_y, b.gravity_scale, b.drag, b.mass.max(1e-6))
+            (
+                b.velocity_x,
+                b.velocity_y,
+                b.gravity_scale,
+                b.drag,
+                b.mass.max(1e-6),
+                b.angular_velocity,
+                b.lock_rotation,
+            )
         };
-        let _ = mass;
 
         let mut vx = vx0 + 0.0;
         let mut vy = vy0;
@@ -749,6 +1158,64 @@ fn substep(
         let damp = 1.0 / (1.0 + drag * dt);
         vx *= damp;
         vy *= damp;
+
+        // 角速度积分（项1）：锁定旋转时强制 ω=0 且 yaw 不变（老行为）；
+        // 未锁定时按角阻尼积分 yaw（逆时针为正，与 Transform.yaw 同符号）。
+        let omega = if lock_rot {
+            0.0
+        } else {
+            omega0 * damp
+        };
+        if !lock_rot {
+            world.entities[*idx].transform.yaw += omega * dt;
+        }
+
+        // 圆/旋转体（或本帧存在复杂固体）走通用 OBB/圆冲量求解。
+        let body_complex = ColliderGeom::from_entity(&world.entities[*idx])
+            .map(|g| g.circle || g.angle.abs() > YAW_EPS)
+            .unwrap_or(false);
+        if body_complex || solids_complex {
+            let inertia = inertia_of(&world.entities[*idx], mass);
+            let Some(mv) = move_dynamic_generic(
+                world,
+                *idx,
+                dt,
+                vx,
+                vy,
+                omega,
+                layer,
+                mask,
+                own_friction,
+                own_rest,
+                mass,
+                inertia,
+                lock_rot,
+                &solids_for_dynamic,
+                &matrix,
+                stats,
+                &mut current_contacts,
+                &mut contact_normals,
+            ) else {
+                continue;
+            };
+            // 触发器：几何重叠（circle-box / circle-circle / OBB）。
+            for t in &triggers {
+                if t.id == world.entities[*idx].id {
+                    continue;
+                }
+                if !layers_allow(layer, mask, t.layer, t.mask, &matrix) {
+                    continue;
+                }
+                if mv.geom.overlaps(&t.geom) {
+                    let pair = (world.entities[*idx].id, t.id);
+                    current_trig.insert(pair);
+                    if !stats.overlaps.contains(&pair) {
+                        stats.overlaps.push(pair);
+                    }
+                }
+            }
+            continue;
+        }
 
         // X 轴
         let dx = vx * dt;
@@ -869,6 +1336,7 @@ fn substep(
             if let Some(b) = e.bodies2d.iter_mut().find(|b| b.enabled) {
                 b.velocity_x = vx;
                 b.velocity_y = vy;
+                b.angular_velocity = omega;
                 b.grounded = landed && !ceiling;
             }
         }
@@ -877,6 +1345,8 @@ fn substep(
         }
 
         // ③ 触发器：不推出，只记录重叠对（跳过自身）。
+        // 普通 AABB 触发器沿用原严格 AABB 判定；圆/旋转触发器走精确几何。
+        let body_geom = ColliderGeom::from_entity(&world.entities[*idx]);
         for t in &triggers {
             if t.id == world.entities[*idx].id {
                 continue;
@@ -884,7 +1354,14 @@ fn substep(
             if !layers_allow(layer, mask, t.layer, t.mask, &matrix) {
                 continue;
             }
-            if aabb.overlaps(&t.aabb) {
+            let overlaps = if t.geom.circle || t.geom.angle.abs() > YAW_EPS {
+                body_geom
+                    .map(|g| g.overlaps(&t.geom))
+                    .unwrap_or(false)
+            } else {
+                aabb.overlaps(&t.aabb)
+            };
+            if overlaps {
                 let pair = (world.entities[*idx].id, t.id);
                 current_trig.insert(pair);
                 if !stats.overlaps.contains(&pair) {
@@ -976,6 +1453,636 @@ fn mover_geometry(
     ))
 }
 
+/// 通用（圆 / 旋转 OBB）动态体子步移动结果。
+struct GenericMove {
+    geom: ColliderGeom,
+    landed: bool,
+    ceiling: bool,
+    hit_x: bool,
+    hit_y: bool,
+}
+
+/// 动态体 vs 静态/运动学固体的冲量求解（圆/OBB 窄相 + 角动量项 + Coulomb 摩擦）。
+///
+/// 仅在体本身是圆/旋转盒，或本帧存在圆/旋转固体时使用；默认 yaw=0 的 AABB 场景
+/// 仍走原分轴快路径，保证老测试数值不变。`omega` 为本子步已积分的角速度。
+#[allow(clippy::too_many_arguments)]
+fn move_dynamic_generic(
+    world: &mut EntityWorld,
+    idx: usize,
+    dt: f32,
+    vx: f32,
+    vy: f32,
+    omega: f32,
+    layer: u8,
+    mask: u8,
+    own_friction: f32,
+    own_rest: f32,
+    mass: f32,
+    inertia: f32,
+    lock_rotation: bool,
+    solids: &[Solid],
+    matrix: &Physics2DWorld,
+    stats: &mut StepStats,
+    contacts: &mut BTreeSet<(EntityId, EntityId)>,
+    normals: &mut BTreeMap<(EntityId, EntityId), (f32, f32)>,
+) -> Option<GenericMove> {
+    let eid = world.entities[idx].id;
+    let yaw = world.entities[idx].transform.yaw;
+    let (offset_x, offset_y) = {
+        let c = first_enabled_collider(&world.entities[idx])?;
+        (c.offset_x, c.offset_y)
+    };
+    let mut geom = ColliderGeom::from_entity(&world.entities[idx])?;
+
+    let inv_m = 1.0 / mass.max(1e-6);
+    // 锁定旋转时角冲量项为 0（与"不产生角速度"一致）。
+    let inv_i = if lock_rotation || inertia <= 1e-9 {
+        0.0
+    } else {
+        1.0 / inertia
+    };
+
+    // 线性移动（整向量，不再分轴）。
+    geom.cx += vx * dt;
+    geom.cy += vy * dt;
+
+    let mut vx = vx;
+    let mut vy = vy;
+    let mut omega = omega;
+    let mut landed = false;
+    let mut ceiling = false;
+    let mut hit_x = false;
+    let mut hit_y = false;
+
+    // 多次迭代收敛堆叠/穿透。
+    for _ in 0..3 {
+        for s in solids {
+            if !layers_allow(layer, mask, s.layer, s.mask, matrix) {
+                continue;
+            }
+            let Some(ct) = geom.contact(&s.geom) else {
+                continue;
+            };
+
+            // 位置修正（固体无限质量，全部由动态体承担）。
+            let depth = (ct.depth - POSITION_SLOP).max(0.0);
+            let corr = depth * POSITION_PERCENT;
+            geom.cx += ct.nx * corr;
+            geom.cy += ct.ny * corr;
+
+            // 接触点相对质心的力臂。
+            let rx = ct.px - geom.cx;
+            let ry = ct.py - geom.cy;
+            // 接触点速度：v + ω×r（2D 中 ω×r = (-ω·ry, ω·rx)）。
+            let mut rvx = vx - omega * ry - s.vel_x;
+            let mut rvy = vy + omega * rx - s.vel_y;
+            let vn = rvx * ct.nx + rvy * ct.ny;
+
+            if vn < 0.0 {
+                let e = own_rest.max(s.restitution);
+                let e_eff = if vn.abs() >= BOUNCE_THRESHOLD { e } else { 0.0 };
+                let rn = rx * ct.ny - ry * ct.nx; // r×n
+                let denom_n = inv_m + inv_i * rn * rn;
+                let jn = -(1.0 + e_eff) * vn / denom_n;
+
+                vx += jn * ct.nx * inv_m;
+                vy += jn * ct.ny * inv_m;
+                omega += inv_i * rn * jn;
+
+                // Coulomb 切向摩擦：t=(-ny,nx)，冲量钳到 μ·jn。
+                let tx = -ct.ny;
+                let ty = ct.nx;
+                let rt = rx * ty - ry * tx; // r×t
+                rvx = vx - omega * ry - s.vel_x;
+                rvy = vy + omega * rx - s.vel_y;
+                let vt = rvx * tx + rvy * ty;
+                let denom_t = inv_m + inv_i * rt * rt;
+                let mu = own_friction.max(s.friction);
+                let max_jt = mu * jn;
+                let jt = (-vt / denom_t).clamp(-max_jt, max_jt);
+                vx += jt * tx * inv_m;
+                vy += jt * ty * inv_m;
+                omega += inv_i * rt * jt;
+            }
+
+            if ct.ny > 0.5 {
+                landed = true;
+            } else if ct.ny < -0.5 {
+                ceiling = true;
+            }
+            if ct.nx.abs() > 0.5 {
+                hit_x = true;
+            }
+            if ct.ny.abs() > 0.5 {
+                hit_y = true;
+            }
+            record_contact(
+                contacts,
+                normals,
+                eid,
+                s.id,
+                ct.nx,
+                ct.ny,
+                stats,
+            );
+        }
+    }
+
+    // 写回世界位姿（offset 随 yaw 旋转）与速度。
+    let (px, py) = pos_from_center(geom.cx, geom.cy, yaw, offset_x, offset_y);
+    let e = &mut world.entities[idx];
+    e.transform.pos[0] = px;
+    e.transform.pos[1] = py;
+    if let Some(b) = e.bodies2d.iter_mut().find(|b| b.enabled) {
+        b.velocity_x = vx;
+        b.velocity_y = vy;
+        b.angular_velocity = omega;
+        b.grounded = landed && !ceiling;
+    }
+    if hit_x {
+        stats.resolved_x += 1;
+    }
+    if landed || ceiling {
+        stats.resolved_y += 1;
+    }
+
+    Some(GenericMove {
+        geom,
+        landed,
+        ceiling,
+        hit_x,
+        hit_y,
+    })
+}
+
+/// 运动学体的通用几何移动：按脚本速度平移，对固体做位置修正并清零法向速度。
+fn move_kinematic_generic(
+    world: &mut EntityWorld,
+    idx: usize,
+    dt: f32,
+    layer: u8,
+    mask: u8,
+    solids: &[Solid],
+    matrix: &Physics2DWorld,
+    stats: &mut StepStats,
+    contacts: &mut BTreeSet<(EntityId, EntityId)>,
+    normals: &mut BTreeMap<(EntityId, EntityId), (f32, f32)>,
+) -> Option<ColliderGeom> {
+    let eid = world.entities[idx].id;
+    let yaw = world.entities[idx].transform.yaw;
+    let (offset_x, offset_y) = {
+        let c = first_enabled_collider(&world.entities[idx])?;
+        (c.offset_x, c.offset_y)
+    };
+    let mut geom = ColliderGeom::from_entity(&world.entities[idx])?;
+    let (vx, vy) = {
+        let b = body_of(&world.entities[idx])?;
+        (b.velocity_x, b.velocity_y)
+    };
+    geom.cx += vx * dt;
+    geom.cy += vy * dt;
+
+    let mut stopped_x = false;
+    let mut stopped_y = false;
+    for _ in 0..2 {
+        for s in solids {
+            if !layers_allow(layer, mask, s.layer, s.mask, matrix) {
+                continue;
+            }
+            let Some(ct) = geom.contact(&s.geom) else { continue };
+            let depth = (ct.depth - POSITION_SLOP).max(0.0);
+            geom.cx += ct.nx * depth;
+            geom.cy += ct.ny * depth;
+            if ct.nx.abs() > 0.5 {
+                stopped_x = true;
+            }
+            if ct.ny.abs() > 0.5 {
+                stopped_y = true;
+            }
+            record_contact(contacts, normals, eid, s.id, ct.nx, ct.ny, stats);
+        }
+    }
+
+    let (px, py) = pos_from_center(geom.cx, geom.cy, yaw, offset_x, offset_y);
+    let e = &mut world.entities[idx];
+    e.transform.pos[0] = px;
+    e.transform.pos[1] = py;
+    if stopped_x || stopped_y {
+        if let Some(b) = e.bodies2d.iter_mut().find(|b| b.enabled) {
+            if stopped_x {
+                b.velocity_x = 0.0;
+            }
+            if stopped_y {
+                b.velocity_y = 0.0;
+            }
+        }
+    }
+    Some(geom)
+}
+
+/// 动态-动态通用冲量解算（圆/OBB，含双方角动量项与 Coulomb 摩擦）。
+#[allow(clippy::too_many_arguments)]
+fn resolve_dynamic_pair_generic(
+    world: &mut EntityWorld,
+    ia: usize,
+    ib: usize,
+    matrix: &Physics2DWorld,
+    contacts: &mut BTreeSet<(EntityId, EntityId)>,
+    normals: &mut BTreeMap<(EntityId, EntityId), (f32, f32)>,
+    stats: &mut StepStats,
+) {
+    let (id_a, id_b) = (world.entities[ia].id, world.entities[ib].id);
+    let (Some(mut ga), Some(mut gb)) = (
+        ColliderGeom::from_entity(&world.entities[ia]),
+        ColliderGeom::from_entity(&world.entities[ib]),
+    ) else {
+        return;
+    };
+    let (ca, cb) = (
+        first_enabled_collider(&world.entities[ia]).copied(),
+        first_enabled_collider(&world.entities[ib]).copied(),
+    );
+    let (Some(ca), Some(cb)) = (ca, cb) else { return };
+    if ca.is_trigger || cb.is_trigger {
+        return;
+    }
+    if !layers_allow(ca.layer, ca.mask, cb.layer, cb.mask, matrix) {
+        return;
+    }
+    let Some(ct) = ga.contact(&gb) else { return };
+
+    let (ma, mb) = (
+        world.entities[ia].bodies2d[0].mass.max(1e-6),
+        world.entities[ib].bodies2d[0].mass.max(1e-6),
+    );
+    let (inv_ma, inv_mb) = (1.0 / ma, 1.0 / mb);
+    let (lock_a, lock_b) = (
+        world.entities[ia].bodies2d[0].lock_rotation,
+        world.entities[ib].bodies2d[0].lock_rotation,
+    );
+    let (ia_i, ib_i) = (
+        inertia_of(&world.entities[ia], ma),
+        inertia_of(&world.entities[ib], mb),
+    );
+    let inv_ia = if lock_a || ia_i <= 1e-9 { 0.0 } else { 1.0 / ia_i };
+    let inv_ib = if lock_b || ib_i <= 1e-9 { 0.0 } else { 1.0 / ib_i };
+
+    // 位置修正（按约化质量权重）。
+    let sum_inv = inv_ma + inv_mb;
+    let corr = (ct.depth - POSITION_SLOP).max(0.0) * POSITION_PERCENT;
+    let wa = inv_ma / sum_inv;
+    let wb = inv_mb / sum_inv;
+    ga.cx += ct.nx * corr * wa;
+    ga.cy += ct.ny * corr * wa;
+    gb.cx -= ct.nx * corr * wb;
+    gb.cy -= ct.ny * corr * wb;
+
+    // 接触点力臂。
+    let rax = ct.px - ga.cx;
+    let ray = ct.py - ga.cy;
+    let rbx = ct.px - gb.cx;
+    let rby = ct.py - gb.cy;
+
+    let (vax, vay, oa) = {
+        let b = &world.entities[ia].bodies2d[0];
+        (b.velocity_x, b.velocity_y, b.angular_velocity)
+    };
+    let (vbx, vby, ob) = {
+        let b = &world.entities[ib].bodies2d[0];
+        (b.velocity_x, b.velocity_y, b.angular_velocity)
+    };
+    let mut vax = vax;
+    let mut vay = vay;
+    let mut vbx = vbx;
+    let mut vby = vby;
+    let mut oa = oa;
+    let mut ob = ob;
+
+    // 接触点相对速度。
+    let rvx = (vax - oa * ray) - (vbx - ob * rby);
+    let rvy = (vay + oa * rax) - (vby + ob * rbx);
+    let vn = rvx * ct.nx + rvy * ct.ny;
+
+    if vn < 0.0 {
+        let e = ca.restitution.max(cb.restitution);
+        let e_eff = if vn.abs() >= BOUNCE_THRESHOLD { e } else { 0.0 };
+        let rna = rax * ct.ny - ray * ct.nx;
+        let rnb = rbx * ct.ny - rby * ct.nx;
+        let denom_n = inv_ma + inv_mb + inv_ia * rna * rna + inv_ib * rnb * rnb;
+        let jn = -(1.0 + e_eff) * vn / denom_n;
+
+        vax += jn * ct.nx * inv_ma;
+        vay += jn * ct.ny * inv_ma;
+        oa += inv_ia * rna * jn;
+        vbx -= jn * ct.nx * inv_mb;
+        vby -= jn * ct.ny * inv_mb;
+        ob -= inv_ib * rnb * jn;
+
+        // Coulomb 摩擦：μ 取几何平均（μ=√(μa·μb)），切向冲量钳到 μ·jn。
+        let tx = -ct.ny;
+        let ty = ct.nx;
+        let rta = rax * ty - ray * tx;
+        let rtb = rbx * ty - rby * tx;
+        let rvx = (vax - oa * ray) - (vbx - ob * rby);
+        let rvy = (vay + oa * rax) - (vby + ob * rbx);
+        let vt = rvx * tx + rvy * ty;
+        let denom_t = inv_ma + inv_mb + inv_ia * rta * rta + inv_ib * rtb * rtb;
+        let mu = (ca.friction * cb.friction).sqrt();
+        let max_jt = mu * jn;
+        let jt = (-vt / denom_t).clamp(-max_jt, max_jt);
+
+        vax += jt * tx * inv_ma;
+        vay += jt * ty * inv_ma;
+        oa += inv_ia * rta * jt;
+        vbx -= jt * tx * inv_mb;
+        vby -= jt * ty * inv_mb;
+        ob -= inv_ib * rtb * jt;
+    }
+
+    // 写回位置（offset 随各自 yaw 旋转）与速度。
+    let write_back = |world: &mut EntityWorld,
+                      idx: usize,
+                      g: &ColliderGeom,
+                      vx: f32,
+                      vy: f32,
+                      omega: f32| {
+        let (ox, oy) = {
+            let c = first_enabled_collider(&world.entities[idx]);
+            c.map(|c| (c.offset_x, c.offset_y)).unwrap_or((0.0, 0.0))
+        };
+        let yaw = world.entities[idx].transform.yaw;
+        let (px, py) = pos_from_center(g.cx, g.cy, yaw, ox, oy);
+        let e = &mut world.entities[idx];
+        e.transform.pos[0] = px;
+        e.transform.pos[1] = py;
+        if let Some(b) = e.bodies2d.iter_mut().find(|b| b.enabled) {
+            b.velocity_x = vx;
+            b.velocity_y = vy;
+            b.angular_velocity = omega;
+        }
+    };
+    write_back(world, ia, &ga, vax, vay, oa);
+    write_back(world, ib, &gb, vbx, vby, ob);
+
+    let pair = (id_a, id_b);
+    contacts.insert(pair);
+    normals.insert(pair, (ct.nx, ct.ny));
+    if !stats.contacts.contains(&pair) {
+        stats.contacts.push(pair);
+    }
+    stats.pair_resolves += 1;
+}
+
+/// 动态-动态分离后，把圆/旋转体再夹回固体（仅位置修正 + 法向速度清零）。
+fn clamp_generic_to_solids(
+    world: &mut EntityWorld,
+    idx: usize,
+    solids: &[Solid],
+    matrix: &Physics2DWorld,
+) {
+    let eid = world.entities[idx].id;
+    let yaw = world.entities[idx].transform.yaw;
+    let (offset_x, offset_y) = {
+        let Some(c) = first_enabled_collider(&world.entities[idx]) else {
+            return;
+        };
+        (c.offset_x, c.offset_y)
+    };
+    let Some(mut geom) = ColliderGeom::from_entity(&world.entities[idx]) else {
+        return;
+    };
+    let (layer, mask) = {
+        let c = first_enabled_collider(&world.entities[idx]).unwrap();
+        (c.layer, c.mask)
+    };
+    let mut pushed_up = false;
+    let mut pushed_x = false;
+    for s in solids {
+        if !layers_allow(layer, mask, s.layer, s.mask, matrix) {
+            continue;
+        }
+        let Some(ct) = geom.contact(&s.geom) else { continue };
+        let depth = (ct.depth - POSITION_SLOP).max(0.0);
+        geom.cx += ct.nx * depth;
+        geom.cy += ct.ny * depth;
+        if ct.ny > 0.5 {
+            pushed_up = true;
+        }
+        if ct.nx.abs() > 0.5 {
+            pushed_x = true;
+        }
+    }
+    let (px, py) = pos_from_center(geom.cx, geom.cy, yaw, offset_x, offset_y);
+    let e = &mut world.entities[idx];
+    e.transform.pos[0] = px;
+    e.transform.pos[1] = py;
+    if let Some(b) = e.bodies2d.iter_mut().find(|b| b.enabled) {
+        if pushed_x {
+            b.velocity_x = 0.0;
+        }
+        if pushed_up {
+            b.velocity_y = 0.0;
+            b.grounded = true;
+        }
+    }
+    let _ = eid;
+}
+
+/// CCD 帧级扫掠：`ccd=true` 的动态体从上一帧中心扫到本帧中心，若穿过实心碰撞体
+/// 则在最早 TOI 截停，并按原 restitution/friction 规则处理法向/切向速度。
+///
+/// 这是子步自适应之外的"整帧兜底"：当速度高到子步上限仍可能跳过薄墙时，用连续
+/// 扫掠保证不穿透。`ccd=false` 的体完全不进入本函数（老行为不变）。
+fn apply_ccd_frame(
+    world: &mut EntityWorld,
+    dt: f32,
+    prev: &[(EntityId, f32, f32, f32)],
+    tile_solids: &[Aabb2],
+    matrix: &Physics2DWorld,
+) {
+    // 收集本帧实心（静态 + 运动学 + 瓦片）。
+    let mut solids: Vec<Solid> = Vec::new();
+    for e in &world.entities {
+        let Some(c) = first_enabled_collider(e) else { continue };
+        if c.is_trigger {
+            continue;
+        }
+        let Some(g) = ColliderGeom::from_entity(e) else { continue };
+        let kinematic = matches!(is_mover(e), Some(BodyType2D::Kinematic));
+        let (vx, vy) = if kinematic {
+            body_of(e)
+                .map(|b| (b.velocity_x, b.velocity_y))
+                .unwrap_or((0.0, 0.0))
+        } else {
+            (0.0, 0.0)
+        };
+        solids.push(Solid {
+            id: e.id,
+            aabb: g.bounds(),
+            geom: g,
+            layer: c.layer,
+            mask: c.mask,
+            friction: c.friction,
+            restitution: c.restitution,
+            kinematic,
+            vel_x: vx,
+            vel_y: vy,
+        });
+    }
+    for a in tile_solids {
+        solids.push(Solid {
+            id: EntityId::from_u64(u64::MAX),
+            aabb: *a,
+            geom: ColliderGeom {
+                cx: a.cx,
+                cy: a.cy,
+                hx: a.hx,
+                hy: a.hy,
+                angle: 0.0,
+                circle: false,
+            },
+            layer: 0,
+            mask: DEFAULT_MASK,
+            friction: 0.5,
+            restitution: 0.0,
+            kinematic: false,
+            vel_x: 0.0,
+            vel_y: 0.0,
+        });
+    }
+
+    for (id, px, py, _yaw0) in prev {
+        let Some(e) = world.get(*id) else { continue };
+        let Some(b) = body_of(e) else { continue };
+        if !b.ccd {
+            continue;
+        }
+        let Some(c) = first_enabled_collider(e) else { continue };
+        let Some(cur) = ColliderGeom::from_entity(e) else { continue };
+        let dx = cur.cx - px;
+        let dy = cur.cy - py;
+        if dx * dx + dy * dy < 1e-12 {
+            continue;
+        }
+        // 轴对齐盒用精确半尺寸扩张；圆/旋转体用外接圆保守扩张。
+        let (body_hx, body_hy, body_r) = if cur.circle {
+            (0.0, 0.0, cur.hx)
+        } else if cur.angle.abs() <= YAW_EPS {
+            (cur.hx, cur.hy, 0.0)
+        } else {
+            (0.0, 0.0, (cur.hx * cur.hx + cur.hy * cur.hy).sqrt())
+        };
+
+        // (t, nx, ny, mu, restitution)
+        let mut best: Option<(f32, f32, f32, f32, f32)> = None;
+        for s in &solids {
+            if !layers_allow(c.layer, c.mask, s.layer, s.mask, matrix) {
+                continue;
+            }
+            let hit = sweep_segment_vs_solid(
+                *px, *py, dx, dy, body_hx, body_hy, body_r, s,
+            );
+            if let Some((t, nx, ny)) = hit {
+                // 只在"本帧仍有剩余行程且确实在接近"时截停，避免静止贴墙误触发。
+                if t < 1.0 - 1e-3 && (b.velocity_x * nx + b.velocity_y * ny) < 0.0 {
+                    if best.map(|(bt, _, _, _, _)| t < bt).unwrap_or(true) {
+                        best = Some((
+                            t,
+                            nx,
+                            ny,
+                            c.friction.max(s.friction),
+                            c.restitution.max(s.restitution),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let Some((t, nx, ny, mu, rest)) = best else { continue };
+        let hit_x = px + dx * t;
+        let hit_y = py + dy * t;
+        // 截停在接触点外一点点，避免下一子步立即重叠。
+        let new_cx = hit_x + nx * POSITION_SLOP;
+        let new_cy = hit_y + ny * POSITION_SLOP;
+
+        let mut vx = b.velocity_x;
+        let mut vy = b.velocity_y;
+        let vn = vx * nx + vy * ny;
+        if vn < 0.0 {
+            let e_eff = if vn.abs() >= BOUNCE_THRESHOLD { rest } else { 0.0 };
+            vx -= (1.0 + e_eff) * vn * nx;
+            vy -= (1.0 + e_eff) * vn * ny;
+        }
+        // 切向摩擦（μ·g·dt，与地面/墙面规则一致）。
+        let tx = -ny;
+        let ty = nx;
+        let vn_after = vx * nx + vy * ny;
+        let vt_after = vx * tx + vy * ty;
+        let dv = mu * GRAVITY * dt;
+        let vt_new = if vt_after > 0.0 {
+            (vt_after - dv).max(0.0)
+        } else {
+            (vt_after + dv).min(0.0)
+        };
+        vx = vn_after * nx + vt_new * tx;
+        vy = vn_after * ny + vt_new * ty;
+
+        let yaw = e.transform.yaw;
+        let (ox, oy) = (c.offset_x, c.offset_y);
+        let (pos_x, pos_y) = pos_from_center(new_cx, new_cy, yaw, ox, oy);
+        let Some(e) = world.get_mut(*id) else { continue };
+        e.transform.pos[0] = pos_x;
+        e.transform.pos[1] = pos_y;
+        if let Some(b) = e.bodies2d.iter_mut().find(|b| b.enabled) {
+            b.velocity_x = vx;
+            b.velocity_y = vy;
+        }
+    }
+}
+
+/// 线段（参数 t∈[0,1]）扫掠 vs 固体：返回最早接触 `(t, nx, ny)`。
+///
+/// 轴对齐盒体用扩张 AABB 的 slab 法；圆/旋转体用外接圆保守扩张；圆固体用射线-圆。
+fn sweep_segment_vs_solid(
+    px: f32,
+    py: f32,
+    dx: f32,
+    dy: f32,
+    body_hx: f32,
+    body_hy: f32,
+    body_r: f32,
+    s: &Solid,
+) -> Option<(f32, f32, f32)> {
+    if s.geom.circle {
+        let r = s.geom.hx + body_r;
+        return ray_circle(px, py, dx, dy, s.geom.cx, s.geom.cy, r, 1.0);
+    }
+    let (minx, maxx, miny, maxy) = if s.geom.angle.abs() <= YAW_EPS && body_r <= 0.0 {
+        (
+            s.geom.cx - s.geom.hx - body_hx,
+            s.geom.cx + s.geom.hx + body_hx,
+            s.geom.cy - s.geom.hy - body_hy,
+            s.geom.cy + s.geom.hy + body_hy,
+        )
+    } else {
+        let b = s.geom.bounds();
+        (
+            b.cx - b.hx - body_r,
+            b.cx + b.hx + body_r,
+            b.cy - b.hy - body_r,
+            b.cy + b.hy + body_r,
+        )
+    };
+    let expanded = Aabb2 {
+        cx: (minx + maxx) * 0.5,
+        cy: (miny + maxy) * 0.5,
+        hx: (maxx - minx) * 0.5,
+        hy: (maxy - miny) * 0.5,
+    };
+    ray_aabb(px, py, dx, dy, &expanded, 1.0)
+}
+
 /// 记一条接触边：`a` 被求解体、`b` 对方（法线由 b 指向 a）。
 fn record_contact(
     set: &mut BTreeSet<(EntityId, EntityId)>,
@@ -1007,6 +2114,14 @@ fn clamp_dynamics_to_solids(
     matrix: &Physics2DWorld,
 ) {
     for idx in dynamics {
+        // 圆/旋转体走精确几何夹取（通用求解器已做冲量，这里只补位置）。
+        let is_complex = ColliderGeom::from_entity(&world.entities[*idx])
+            .map(|g| g.circle || g.angle.abs() > YAW_EPS)
+            .unwrap_or(false);
+        if is_complex {
+            clamp_generic_to_solids(world, *idx, solids, matrix);
+            continue;
+        }
         let Some((mut aabb, offset_x, offset_y, layer, mask, _, _)) = mover_geometry(world, *idx)
         else {
             continue;
@@ -1058,15 +2173,15 @@ fn resolve_dynamic_pairs(
     for i in 0..dynamics.len() {
         for j in (i + 1)..dynamics.len() {
             let (ia, ib) = (dynamics[i], dynamics[j]);
-            let (Some(aabb_a), Some(aabb_b)) = (
-                from_entity(&world.entities[ia]),
-                from_entity(&world.entities[ib]),
+            let (Some(ga), Some(gb)) = (
+                ColliderGeom::from_entity(&world.entities[ia]),
+                ColliderGeom::from_entity(&world.entities[ib]),
             ) else {
                 continue;
             };
             let (Some(ca), Some(cb)) = (
-                first_collider(&world.entities[ia]).copied(),
-                first_collider(&world.entities[ib]).copied(),
+                first_enabled_collider(&world.entities[ia]).copied(),
+                first_enabled_collider(&world.entities[ib]).copied(),
             ) else {
                 continue;
             };
@@ -1076,6 +2191,25 @@ fn resolve_dynamic_pairs(
             if !layers_allow(ca.layer, ca.mask, cb.layer, cb.mask, matrix) {
                 continue;
             }
+            // 圆/旋转 OBB 走通用冲量（含角动量项与 Coulomb 摩擦）。
+            if ga.circle
+                || gb.circle
+                || ga.angle.abs() > YAW_EPS
+                || gb.angle.abs() > YAW_EPS
+            {
+                resolve_dynamic_pair_generic(
+                    world,
+                    ia,
+                    ib,
+                    matrix,
+                    contacts,
+                    normals,
+                    stats,
+                );
+                continue;
+            }
+            let aabb_a = ga.bounds();
+            let aabb_b = gb.bounds();
             if !aabb_a.overlaps(&aabb_b) {
                 continue;
             }
@@ -1120,6 +2254,21 @@ fn resolve_dynamic_pairs(
                     let bb = &mut world.entities[ib].bodies2d[0];
                     bb.velocity_x -= jimp * nx / mb;
                     bb.velocity_y -= jimp * ny / mb;
+
+                    // 动态-动态 Coulomb 摩擦（项4）：切向相对速度按约化质量求冲量，
+                    // 再钳到 μ·jn。μ 取两碰撞体摩擦系数的几何平均。
+                    let tx = -ny;
+                    let ty = nx;
+                    let vt = (vxa - vxb) * tx + (vya - vyb) * ty;
+                    let inv_sum = 1.0 / ma + 1.0 / mb;
+                    let mu = (ca.friction * cb.friction).sqrt();
+                    let jt = (-vt / inv_sum).clamp(-mu * jimp, mu * jimp);
+                    let ba = &mut world.entities[ia].bodies2d[0];
+                    ba.velocity_x += jt * tx / ma;
+                    ba.velocity_y += jt * ty / ma;
+                    let bb = &mut world.entities[ib].bodies2d[0];
+                    bb.velocity_x -= jt * tx / mb;
+                    bb.velocity_y -= jt * ty / mb;
                 }
                 let pair = (world.entities[ia].id, world.entities[ib].id);
                 contacts.insert(pair);
@@ -1356,24 +2505,14 @@ pub fn raycast2d(
             if (mask & (1u8 << layer)) == 0 {
                 continue;
             }
-            let cx = e.transform.pos[0] + c.offset_x;
-            let cy = e.transform.pos[1] + c.offset_y;
-            let hit = match c.shape {
-                Collider2DShape::Aabb => {
-                    let b = Aabb2::from_center_size(cx, cy, c.size_x, c.size_y);
-                    ray_aabb(ox, oy, ux, uy, &b, max_dist)
-                }
-                Collider2DShape::Circle => ray_circle(
-                    ox,
-                    oy,
-                    ux,
-                    uy,
-                    cx,
-                    cy,
-                    (c.size_x.max(c.size_y)) * 0.5,
-                    max_dist,
-                ),
-            };
+            // 物理矩阵：solver 本帧写回的 Transform.pos/yaw（offset 随 yaw 旋转）。
+            let g = ColliderGeom::from_collider(
+                e.transform.pos[0],
+                e.transform.pos[1],
+                e.transform.yaw,
+                c,
+            );
+            let hit = g.ray(ox, oy, ux, uy, max_dist);
             let Some((t, nx, ny)) = hit else { continue };
             let better = best.map(|b| t < b.t).unwrap_or(true);
             if better {
@@ -1401,11 +2540,14 @@ pub fn overlap_box2d(
     hy: f32,
     mask: u8,
 ) -> Vec<EntityId> {
-    let q = Aabb2 {
+    // 查询盒本身是世界轴对齐盒（无旋转）。
+    let q = ColliderGeom {
         cx,
         cy,
         hx: hx.abs(),
         hy: hy.abs(),
+        angle: 0.0,
+        circle: false,
     };
     let mut out = Vec::new();
     for e in &world.entities {
@@ -1414,19 +2556,14 @@ pub fn overlap_box2d(
             if (mask & (1u8 << layer)) == 0 {
                 continue;
             }
-            let ecx = e.transform.pos[0] + c.offset_x;
-            let ecy = e.transform.pos[1] + c.offset_y;
-            let hit = match c.shape {
-                Collider2DShape::Aabb => {
-                    let b = Aabb2::from_center_size(ecx, ecy, c.size_x, c.size_y);
-                    q.overlaps(&b)
-                }
-                Collider2DShape::Circle => {
-                    let r = c.size_x.max(c.size_y) * 0.5;
-                    circle_overlaps_box(ecx, ecy, r, &q)
-                }
-            };
-            if hit {
+            // 读 solver 写回的物理矩阵（pos+yaw），旋转盒按 OBB 判定。
+            let g = ColliderGeom::from_collider(
+                e.transform.pos[0],
+                e.transform.pos[1],
+                e.transform.yaw,
+                c,
+            );
+            if g.overlaps(&q) {
                 out.push(e.id);
             }
         }
@@ -1443,11 +2580,13 @@ pub fn overlap_circle2d(
     mask: u8,
 ) -> Vec<EntityId> {
     let r = r.abs();
-    let q = Aabb2 {
+    let q = ColliderGeom {
         cx,
         cy,
         hx: r,
         hy: r,
+        angle: 0.0,
+        circle: true,
     };
     let mut out = Vec::new();
     for e in &world.entities {
@@ -1456,33 +2595,19 @@ pub fn overlap_circle2d(
             if (mask & (1u8 << layer)) == 0 {
                 continue;
             }
-            let ecx = e.transform.pos[0] + c.offset_x;
-            let ecy = e.transform.pos[1] + c.offset_y;
-            let hit = match c.shape {
-                Collider2DShape::Aabb => {
-                    let b = Aabb2::from_center_size(ecx, ecy, c.size_x, c.size_y);
-                    circle_overlaps_box(cx, cy, r, &b)
-                }
-                Collider2DShape::Circle => {
-                    let er = c.size_x.max(c.size_y) * 0.5;
-                    let (dx, dy) = (ecx - cx, ecy - cy);
-                    (dx * dx + dy * dy) <= (r + er) * (r + er)
-                }
-            };
-            if hit {
+            // 读 solver 写回的物理矩阵（pos+yaw）；旋转盒按 OBB 最近点判定。
+            let g = ColliderGeom::from_collider(
+                e.transform.pos[0],
+                e.transform.pos[1],
+                e.transform.yaw,
+                c,
+            );
+            if g.overlaps(&q) {
                 out.push(e.id);
             }
         }
     }
     out
-}
-
-/// 圆与 AABB 是否相交（最近点法）。
-fn circle_overlaps_box(cx: f32, cy: f32, r: f32, b: &Aabb2) -> bool {
-    let nx = cx.clamp(b.cx - b.hx, b.cx + b.hx);
-    let ny = cy.clamp(b.cy - b.hy, b.cy + b.hy);
-    let (dx, dy) = (cx - nx, cy - ny);
-    dx * dx + dy * dy <= r * r
 }
 
 #[cfg(test)]
@@ -2204,5 +3329,416 @@ mod tests {
 
         let far = overlap_circle2d(&w, 3.0, 0.0, 1.2, 0xFF);
         assert!(far.contains(&b));
+    }
+
+    // ── 项1：角速度积分 / 角阻尼 / 锁定 / 惯量 ────────────────────
+
+    /// 加一个圆形碰撞体（`r` 为半径）。
+    fn add_circle(
+        w: &mut EntityWorld,
+        name: &str,
+        x: f32,
+        y: f32,
+        r: f32,
+        body: Option<Rigidbody2DComp>,
+        trigger: bool,
+    ) -> EntityId {
+        let id = w.insert(name, name, EntityKind::Other);
+        let e = w.get_mut(id).unwrap();
+        e.transform.pos = [x, y, 0.0];
+        e.colliders2d.push(Collider2DComp {
+            shape: Collider2DShape::Circle,
+            size_x: r * 2.0,
+            size_y: r * 2.0,
+            is_trigger: trigger,
+            ..Collider2DComp::default()
+        });
+        if let Some(b) = body {
+            e.bodies2d.push(b);
+        }
+        id
+    }
+
+    fn set_yaw(w: &mut EntityWorld, id: EntityId, yaw: f32) {
+        w.get_mut(id).unwrap().transform.yaw = yaw;
+    }
+
+    #[test]
+    fn angular_velocity_integrates_yaw_when_unlocked() {
+        let mut w = make_world();
+        let mut rb = dyn_body();
+        rb.gravity_scale = 0.0;
+        rb.lock_rotation = false;
+        rb.angular_velocity = 2.0;
+        let id = add_box(&mut w, "spin", 0.0, 0.0, 1.0, 1.0, Some(rb), false);
+
+        step_world(&mut w, FIXED_DT);
+        let yaw = w.get(id).unwrap().transform.yaw;
+        assert!(
+            (yaw - 2.0 * FIXED_DT).abs() < 1e-5,
+            "未锁定时 yaw 应按 ω·dt 积分，实际 {yaw}"
+        );
+    }
+
+    #[test]
+    fn angular_damping_reduces_omega() {
+        let mut w = make_world();
+        let mut rb = dyn_body();
+        rb.gravity_scale = 0.0;
+        rb.lock_rotation = false;
+        rb.drag = 1.0;
+        rb.angular_velocity = 2.0;
+        let id = add_box(&mut w, "spin", 0.0, 0.0, 1.0, 1.0, Some(rb), false);
+
+        step_world(&mut w, FIXED_DT);
+        let omega = body_of(&w, id).angular_velocity;
+        let expected = 2.0 / (1.0 + FIXED_DT);
+        assert!(
+            (omega - expected).abs() < 1e-5,
+            "角阻尼应按 1/(1+drag·dt) 衰减：{omega} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn locked_rotation_zeroes_omega_and_keeps_yaw() {
+        let mut w = make_world();
+        let mut rb = dyn_body();
+        rb.angular_velocity = 5.0; // lock_rotation 默认 true
+        let id = add_box(&mut w, "locked", 0.0, 0.0, 1.0, 1.0, Some(rb), false);
+        set_yaw(&mut w, id, 0.5);
+
+        for _ in 0..10 {
+            step_world(&mut w, FIXED_DT);
+        }
+        assert_eq!(
+            w.get(id).unwrap().transform.yaw,
+            0.5,
+            "锁定旋转时 yaw 必须逐字节不变"
+        );
+        assert_eq!(
+            body_of(&w, id).angular_velocity,
+            0.0,
+            "锁定旋转时角速度必须被清零"
+        );
+    }
+
+    #[test]
+    fn inertia_box_and_circle_use_standard_formulas() {
+        assert!(
+            (inertia_box(1.0, 2.0, 3.0) - 13.0 / 12.0).abs() < 1e-6,
+            "box I=m(w²+h²)/12"
+        );
+        assert!(
+            (inertia_circle(2.0, 1.0) - 1.0).abs() < 1e-6,
+            "circle I=m r²/2"
+        );
+    }
+
+    // ── 项2：旋转体碰撞（OBB SAT + 角冲量）──────────────────────
+
+    #[test]
+    fn sliding_rotated_box_gains_clockwise_angular_velocity() {
+        let mut w = make_world();
+        add_box(&mut w, "ground", 0.0, 0.0, 20.0, 1.0, None, false);
+        let mut rb = dyn_body();
+        rb.gravity_scale = 1.0;
+        rb.lock_rotation = false;
+        rb.velocity_x = 6.0;
+        let id = add_box(&mut w, "slider", 0.0, 1.2, 1.0, 1.0, Some(rb), false);
+        set_yaw(&mut w, id, 0.05);
+
+        let mut saw_negative = false;
+        for _ in 0..40 {
+            step_world(&mut w, FIXED_DT);
+            if body_of(&w, id).angular_velocity < -0.05 {
+                saw_negative = true;
+            }
+        }
+        assert!(
+            saw_negative,
+            "向右滑动的盒子受地面摩擦应产生顺时针（负）角速度"
+        );
+    }
+
+    #[test]
+    fn rotated_box_is_pushed_out_of_static_wall() {
+        let mut w = make_world();
+        let wall = add_box(&mut w, "wall", 2.0, 0.0, 1.0, 4.0, None, false);
+        let mut rb = dyn_body();
+        rb.gravity_scale = 0.0;
+        rb.velocity_x = 4.0;
+        rb.lock_rotation = false;
+        let id = add_box(&mut w, "rot", 0.0, 0.0, 1.0, 1.0, Some(rb), false);
+        set_yaw(&mut w, id, 0.4);
+
+        for _ in 0..120 {
+            step_world(&mut w, FIXED_DT);
+        }
+        let e = w.get(id).unwrap();
+        assert!(
+            e.transform.pos[0] < 1.5,
+            "旋转盒应被墙挡在左侧，x={}",
+            e.transform.pos[0]
+        );
+        let g = ColliderGeom::from_entity(e).unwrap();
+        let wg = ColliderGeom::from_entity(w.get(wall).unwrap()).unwrap();
+        let depth = g.contact(&wg).map(|c| c.depth).unwrap_or(0.0);
+        assert!(depth < 0.05, "旋转盒不应深度穿透墙，残余 {depth}");
+    }
+
+    #[test]
+    fn circle_depenetrates_rotated_box() {
+        let mut w = make_world();
+        let plat = add_box(&mut w, "plat", 0.0, 0.0, 10.0, 0.5, None, false);
+        set_yaw(&mut w, plat, 0.15);
+        let id = add_circle(&mut w, "ball", 0.0, 0.3, 0.5, Some(dyn_body()), false);
+
+        for _ in 0..10 {
+            step_world(&mut w, FIXED_DT);
+        }
+        let g = ColliderGeom::from_entity(w.get(id).unwrap()).unwrap();
+        let p = ColliderGeom::from_entity(w.get(plat).unwrap()).unwrap();
+        let depth = g.contact(&p).map(|c| c.depth).unwrap_or(0.0);
+        assert!(depth < 0.05, "圆应被推出旋转盒，残余穿透 {depth}");
+        assert!(pos_y(&w, id) > 0.4, "圆中心应被抬高，y={}", pos_y(&w, id));
+    }
+
+    #[test]
+    fn two_circles_separate_after_overlap() {
+        let mut w = make_world();
+        let a = add_circle(&mut w, "a", -0.3, 0.0, 0.5, Some(dyn_body()), false);
+        let b = add_circle(&mut w, "b", 0.3, 0.0, 0.5, Some(dyn_body()), false);
+
+        for _ in 0..30 {
+            step_world(&mut w, FIXED_DT);
+        }
+        let ga = ColliderGeom::from_entity(w.get(a).unwrap()).unwrap();
+        let gb = ColliderGeom::from_entity(w.get(b).unwrap()).unwrap();
+        let depth = ga.contact(&gb).map(|c| c.depth).unwrap_or(0.0);
+        assert!(depth < 0.05, "两圆不应深度重叠，残余 {depth}");
+        assert!(
+            pos_x(&w, b) - pos_x(&w, a) > 0.9,
+            "两圆应被分开，dx={}",
+            pos_x(&w, b) - pos_x(&w, a)
+        );
+    }
+
+    // ── 项3：CCD 连续碰撞检测 ─────────────────────────────────────
+
+    fn ccd_world(ccd: bool) -> EntityWorld {
+        let mut w = make_world();
+        add_box(&mut w, "thin-wall", 0.0, 0.0, 0.1, 6.0, None, false);
+        let mut rb = dyn_body();
+        rb.gravity_scale = 0.0;
+        rb.velocity_x = 600.0;
+        rb.ccd = ccd;
+        add_box(&mut w, "bullet", -5.0, 0.0, 0.4, 0.4, Some(rb), false);
+        w
+    }
+
+    #[test]
+    fn ccd_false_tunnels_through_thin_wall() {
+        let mut w = ccd_world(false);
+        let bullet = w
+            .entities
+            .iter()
+            .find(|e| e.name == "bullet")
+            .unwrap()
+            .id;
+        for _ in 0..30 {
+            step_world(&mut w, FIXED_DT);
+        }
+        let x = pos_x(&w, bullet);
+        assert!(x > 0.3, "ccd=false 高速子弹应穿透薄墙到右侧，x={x}");
+    }
+
+    #[test]
+    fn ccd_true_stops_at_thin_wall() {
+        let mut w = ccd_world(true);
+        let bullet = w
+            .entities
+            .iter()
+            .find(|e| e.name == "bullet")
+            .unwrap()
+            .id;
+        for _ in 0..30 {
+            step_world(&mut w, FIXED_DT);
+        }
+        let x = pos_x(&w, bullet);
+        assert!(x < -0.1, "ccd=true 应在墙左侧截停，x={x}");
+        assert_eq!(body_of(&w, bullet).velocity_x, 0.0, "截停后 vx 应清零");
+    }
+
+    // ── 项4：动态-动态 Coulomb 摩擦 ───────────────────────────────
+
+    #[test]
+    fn dynamic_dynamic_friction_reduces_tangential_relative_velocity() {
+        fn run(mu_a: f32, mu_b: f32) -> (f32, f32) {
+            let mut w = make_world();
+            let mut ra = dyn_body();
+            ra.gravity_scale = 0.0;
+            ra.velocity_x = 8.0;
+            ra.velocity_y = 1.0;
+            let a = add_box(&mut w, "a", -2.0, 0.0, 1.0, 2.0, Some(ra), false);
+            let mut rb = dyn_body();
+            rb.gravity_scale = 0.0;
+            rb.velocity_x = -8.0;
+            rb.velocity_y = -1.0;
+            let b = add_box(&mut w, "b", 2.0, 0.0, 1.0, 2.0, Some(rb), false);
+            w.get_mut(a).unwrap().colliders2d[0].friction = mu_a;
+            w.get_mut(b).unwrap().colliders2d[0].friction = mu_b;
+            for _ in 0..20 {
+                step_world(&mut w, FIXED_DT);
+            }
+            (
+                body_of(&w, a).velocity_y,
+                body_of(&w, b).velocity_y,
+            )
+        }
+
+        let (ya, yb) = run(1.0, 1.0);
+        assert!(
+            (ya - yb).abs() < 0.5,
+            "高摩擦应消除切向相对速度：ya={ya} yb={yb}"
+        );
+
+        let (ya0, yb0) = run(0.0, 0.0);
+        assert!(
+            (ya0 - yb0).abs() > 1.5,
+            "零摩擦应保留切向相对速度：ya={ya0} yb={yb0}"
+        );
+    }
+
+    // ── 项5：circle 推出 + trigger 三层 ───────────────────────────
+
+    #[test]
+    fn dynamic_circle_rests_on_ground() {
+        let mut w = make_world();
+        add_box(&mut w, "ground", 0.0, 0.0, 10.0, 1.0, None, false);
+        let id = add_circle(&mut w, "ball", 0.0, 3.0, 0.5, Some(dyn_body()), false);
+        for _ in 0..180 {
+            step_world(&mut w, FIXED_DT);
+        }
+        let y = pos_y(&w, id);
+        assert!((y - 1.0).abs() < 0.05, "圆应停在地面上 y≈1.0，实际 {y}");
+        assert!(body_of(&w, id).grounded);
+    }
+
+    #[test]
+    fn circle_trigger_covers_circle_box_and_circle_circle() {
+        // 三个独立场景：圆动态体 vs 圆触发器、圆 vs 盒触发器、盒 vs 圆触发器。
+        fn scenario(ball_circle: bool, trig_circle: bool) -> (EntityId, EntityId, EntityWorld) {
+            let mut w = make_world();
+            let trig = if trig_circle {
+                add_circle(&mut w, "zone", 0.0, 0.0, 1.0, None, true)
+            } else {
+                add_box(&mut w, "zone", 0.0, 0.0, 2.0, 2.0, None, true)
+            };
+            let mut rb = dyn_body();
+            rb.gravity_scale = 0.0;
+            rb.velocity_x = 4.0;
+            let ball = if ball_circle {
+                add_circle(&mut w, "ball", -3.0, 0.0, 0.5, Some(rb), false)
+            } else {
+                add_box(&mut w, "ball", -3.0, 0.0, 1.0, 1.0, Some(rb), false)
+            };
+            (ball, trig, w)
+        }
+
+        for (bc, tc) in [(true, true), (true, false), (false, true)] {
+            let (ball, trig, mut w) = scenario(bc, tc);
+            let mut state = Physics2DState::default();
+            let mut entered = 0usize;
+            for _ in 0..90 {
+                let (_s, ev) = step_world_tracked(&mut w, FIXED_DT, &mut state);
+                entered += ev
+                    .entered
+                    .iter()
+                    .filter(|p| p.0 == ball && p.1 == trig)
+                    .count();
+            }
+            assert_eq!(
+                entered, 1,
+                "circle={bc} trigger={tc} 应恰好进入一次"
+            );
+        }
+    }
+
+    // ── 项6：查询读物理矩阵（旋转 OBB / offset / 写回位姿）────────
+
+    #[test]
+    fn rotated_box_query_uses_obb_and_rotated_offset() {
+        let mut w = make_world();
+        // 零偏移旋转盒：长轴 45°，2×0.5。
+        let id = w.insert("rot", "rot", EntityKind::Other);
+        {
+            let e = w.get_mut(id).unwrap();
+            e.transform.pos = [0.0, 0.0, 0.0];
+            e.transform.yaw = std::f32::consts::FRAC_PI_4;
+            e.colliders2d.push(Collider2DComp {
+                size_x: 2.0,
+                size_y: 0.5,
+                ..Collider2DComp::default()
+            });
+        }
+        // 中心命中。
+        let center = overlap_box2d(&w, 0.0, 0.0, 0.05, 0.05, 0xFF);
+        assert!(center.contains(&id), "旋转盒中心应被查到");
+
+        // 世界 AABB 角点 (0.88,0.88) 落在旋转薄盒长轴端点之外，不应命中。
+        let corner = overlap_box2d(&w, 0.88, 0.88, 0.02, 0.02, 0xFF);
+        assert!(
+            !corner.contains(&id),
+            "AABB 角点不在旋转 OBB 内，不应命中：{corner:?}"
+        );
+
+        // 沿局部 +X（45°）射线应命中。
+        let hit = raycast2d(&w, 0.0, 0.0, 1.0, 1.0, 10.0, 0xFF);
+        assert!(hit.is_some(), "沿旋转盒长轴的射线应命中");
+
+        // 带 offset 的旋转盒：offset=(1,0) 旋转后中心在 (cos45,sin45)。
+        let off = w.insert("off", "off", EntityKind::Other);
+        {
+            let e = w.get_mut(off).unwrap();
+            e.transform.pos = [0.0, 0.0, 0.0];
+            e.transform.yaw = std::f32::consts::FRAC_PI_4;
+            e.colliders2d.push(Collider2DComp {
+                size_x: 1.0,
+                size_y: 1.0,
+                offset_x: 1.0,
+                offset_y: 0.0,
+                ..Collider2DComp::default()
+            });
+        }
+        let moved = overlap_box2d(&w, 0.707, 0.707, 0.05, 0.05, 0xFF);
+        assert!(
+            moved.contains(&off),
+            "旋转 offset 后的中心应被查到：{moved:?}"
+        );
+    }
+
+    #[test]
+    fn query_reflects_solver_writeback_position() {
+        let mut w = make_world();
+        add_box(&mut w, "wall", 3.0, 0.0, 1.0, 4.0, None, false);
+        let mut rb = dyn_body();
+        rb.gravity_scale = 0.0;
+        rb.velocity_x = 2.0;
+        let id = add_box(&mut w, "mover", 0.0, 0.0, 1.0, 1.0, Some(rb), false);
+
+        for _ in 0..30 {
+            step_world(&mut w, FIXED_DT);
+        }
+        let x = pos_x(&w, id);
+        assert!(x > 1.0, "盒子应已向右移动，x={x}");
+
+        // 射线从原点 +X 应打到移动后盒子的左表面（约 x=1.5），而非初始 0.5。
+        let hit = raycast2d(&w, 0.0, 0.0, 1.0, 0.0, 20.0, 0xFF).expect("应命中");
+        assert!(
+            (hit.t - (x - 0.5)).abs() < 0.05,
+            "查询应基于写回位姿，t={} 期望≈{}",
+            hit.t,
+            x - 0.5
+        );
     }
 }

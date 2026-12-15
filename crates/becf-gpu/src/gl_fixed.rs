@@ -293,6 +293,8 @@ pub struct GlFixedRaster {
     fb_w: i32,
     fb_h: i32,
     textures: HashMap<usize, u32>,
+    /// 上次同步到 GL 采样器的 `render.tex_filter` 覆盖编码（0/1/2，见 becf_gpu）。
+    tex_filter_applied: i8,
     /// 回读缓冲。
     read: Vec<u8>,
     /// 当前正在录制的批次状态：None=没开批次，Some((tex, depth_write))。
@@ -695,6 +697,7 @@ impl GlFixedRaster {
                 fb_w: width,
                 fb_h: height,
                 textures: HashMap::new(),
+                tex_filter_applied: 0,
                 read: vec![0u8; px * 4],
                 open: None,
                 depth_write: true,
@@ -1049,8 +1052,41 @@ impl GlFixedRaster {
         self.depth_write = depth_write;
     }
 
+    /// `render.tex_filter` 覆盖值变了才重设已上传纹理的采样器参数（O(n纹理)，仅变更帧）。
+    fn sync_tex_filter_override(&mut self) {
+        let cur = crate::tex_filter_override_raw();
+        if self.tex_filter_applied == cur {
+            return;
+        }
+        self.tex_filter_applied = cur;
+        let Some(linear) = crate::tex_filter_override() else {
+            return; // 回到“未覆盖”：已上传纹理保持现状，新纹理按自身 filter
+        };
+        let filter = if linear { GL_LINEAR } else { GL_NEAREST };
+        let nomip = std::env::var_os("BECF_TEX_NOMIP").is_some();
+        let min_filter = if linear {
+            if nomip {
+                GL_LINEAR
+            } else {
+                GL_LINEAR_MIPMAP_LINEAR
+            }
+        } else {
+            GL_NEAREST
+        };
+        unsafe {
+            for id in self.textures.values() {
+                glBindTexture(GL_TEXTURE_2D, *id);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+            }
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
+    }
+
     /// 取得（或上传）纹理的 GL 对象；返回 GL id。
     fn texture(&mut self, tex: &Texture) -> u32 {
+        // `render.tex_filter` 全局覆盖变了 → 先把已上传纹理的采样器参数同步过来。
+        self.sync_tex_filter_override();
         // 按纹理稳定 id 缓存：指针会因容器搬移而失效，导致每帧重复上传。
         let key = tex.id as usize;
         if let Some(id) = self.textures.get(&key) {
@@ -1060,24 +1096,22 @@ impl GlFixedRaster {
         unsafe {
             glGenTextures(1, &mut id);
             glBindTexture(GL_TEXTURE_2D, id);
-            let filter = match tex.filter {
-                FilterMode::Nearest => GL_NEAREST,
-                FilterMode::Linear => GL_LINEAR,
-            };
+            // 有效过滤：能力面板覆盖 > 纹理自身 filter。
+            let effective = tex.filter;
+            let linear = crate::tex_filter_override()
+                .unwrap_or(matches!(effective, FilterMode::Linear));
+            let filter = if linear { GL_LINEAR } else { GL_NEAREST };
             // 大平面贴图（地面 60×60m）在掠射角下没有 mip 会严重走样：细网格
             // 线与暗色格子被欠采样成游动的黑/蓝色带（实机"地面黑纹"）。
             // 线性过滤的纹理由下面 `glGenerateMipmap` 生成 mip 链并切三线性；
             // 生成失败（旧驱动/尺寸非法）则退回单层 `GL_LINEAR`。
             let nomip = std::env::var_os("BECF_TEX_NOMIP").is_some();
-            let min_filter = match tex.filter {
-                FilterMode::Nearest => GL_NEAREST,
-                FilterMode::Linear => {
-                    if nomip {
-                        GL_LINEAR
-                    } else {
-                        GL_LINEAR_MIPMAP_LINEAR
-                    }
-                }
+            let min_filter = if !linear {
+                GL_NEAREST
+            } else if nomip {
+                GL_LINEAR
+            } else {
+                GL_LINEAR_MIPMAP_LINEAR
             };
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);

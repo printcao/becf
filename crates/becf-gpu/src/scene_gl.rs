@@ -390,6 +390,10 @@ pub struct GpuMesh {
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
+    /// 蒙皮权重（与 positions 等长；空 = 非蒙皮网格，GPU 走原路径）。
+    pub skin_weights: Vec<[f32; 4]>,
+    /// 蒙皮关节下标（整数值存 f32，与 positions 等长；空 = 非蒙皮）。
+    pub skin_joints: Vec<[f32; 4]>,
 }
 
 impl GpuMesh {
@@ -564,6 +568,8 @@ struct OpaqueCmd {
     model: Mat4,
     mat: GpuMaterial,
     tex: Option<u64>,
+    /// GPU 蒙皮：每关节 4x4（列主序，行优先存储同 GL）；None = 非蒙皮指令。
+    bones: Option<Vec<[f32; 16]>>,
 }
 
 fn parse_f32(v: &str) -> Option<f32> {
@@ -683,7 +689,9 @@ struct GpuMeshBuffers {
     stride: i32,
 }
 
-const VERT_FLOATS: usize = 11;
+const VERT_FLOATS: usize = 19;
+/// GPU 蒙皮单次绘制最多骨骼数（顶点着色器 `u_bones[64]`）。
+pub const MAX_SKIN_BONES: usize = 64;
 
 /// GL 场景渲染器：一个隐藏窗口 + WGL 上下文 + 一条前向着色管线。
 pub struct SceneGl {
@@ -756,6 +764,8 @@ pub struct SceneGl {
 
     // ── albedo 贴图缓存（key=贴图身份，幂等上传） ──
     albedo_textures: std::collections::HashMap<u64, u32>,
+    /// 上次同步到 GL 采样器的 `render.tex_filter` 覆盖编码（0/1/2，见 becf_gpu）。
+    tex_filter_applied: i8,
 
     // ── 环境 IBL 程序化天空 ──
     sky_tex: u32,
@@ -891,6 +901,7 @@ impl SceneGl {
             cam_view: Mat4::identity(),
             cam_proj: Mat4::identity(),
             albedo_textures: std::collections::HashMap::new(),
+            tex_filter_applied: 0,
             sky_tex: 0,
             sky_max_lod: 7.0,
             sky_strength: 1.0,
@@ -1038,7 +1049,12 @@ impl SceneGl {
             let p = mesh.positions[i];
             let nn = mesh.normals[i];
             let uv = mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
-            data.extend_from_slice(&[p[0], p[1], p[2], nn[0], nn[1], nn[2], uv[0], uv[1], 1.0, 1.0, 1.0]);
+            let sw = mesh.skin_weights.get(i).copied().unwrap_or([0.0; 4]);
+            let sj = mesh.skin_joints.get(i).copied().unwrap_or([0.0; 4]);
+            data.extend_from_slice(&[
+                p[0], p[1], p[2], nn[0], nn[1], nn[2], uv[0], uv[1], 1.0, 1.0, 1.0, sw[0], sw[1],
+                sw[2], sw[3], sj[0], sj[1], sj[2], sj[3],
+            ]);
         }
         unsafe {
             let f = &self.fns;
@@ -1069,6 +1085,11 @@ impl SceneGl {
             (f.vertex_attrib_pointer.unwrap())(2, 2, GL_FLOAT, 0, stride, 24 as *const c_void);
             (f.enable_vertex_attrib_array.unwrap())(3);
             (f.vertex_attrib_pointer.unwrap())(3, 3, GL_FLOAT, 0, stride, 32 as *const c_void);
+            // 4 = 蒙皮权重，5 = 蒙皮关节下标（f32 存储，着色器取整）。
+            (f.enable_vertex_attrib_array.unwrap())(4);
+            (f.vertex_attrib_pointer.unwrap())(4, 4, GL_FLOAT, 0, stride, 44 as *const c_void);
+            (f.enable_vertex_attrib_array.unwrap())(5);
+            (f.vertex_attrib_pointer.unwrap())(5, 4, GL_FLOAT, 0, stride, 60 as *const c_void);
             (f.bind_vertex_array.unwrap())(0);
         }
         self.meshes.insert(
@@ -1119,8 +1140,15 @@ impl SceneGl {
                 img.rgba.as_ptr() as *const c_void,
             );
             (f.generate_mipmap.unwrap())(GL_TEXTURE_2D);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR as i32);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR as i32);
+            // `render.tex_filter` 能力覆盖 > 默认三线性。
+            let linear = crate::tex_filter_override().unwrap_or(true);
+            let (min_f, mag_f) = if linear {
+                (GL_LINEAR_MIPMAP_LINEAR as i32, GL_LINEAR as i32)
+            } else {
+                (GL_NEAREST as i32, GL_NEAREST as i32)
+            };
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_f);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag_f);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT as i32);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT as i32);
             // 各向异性：扩展/入口缺失时静默跳过（不报错、不崩）。
@@ -1139,6 +1167,31 @@ impl SceneGl {
         }
         self.albedo_textures.insert(key, tex);
         Ok(())
+    }
+
+    /// `render.tex_filter` 覆盖值变了才对已上传 albedo 贴图重设采样器参数。
+    fn sync_tex_filter_override(&mut self) {
+        let cur = crate::tex_filter_override_raw();
+        if self.tex_filter_applied == cur {
+            return;
+        }
+        self.tex_filter_applied = cur;
+        let Some(linear) = crate::tex_filter_override() else {
+            return;
+        };
+        let (min_f, mag_f) = if linear {
+            (GL_LINEAR_MIPMAP_LINEAR as i32, GL_LINEAR as i32)
+        } else {
+            (GL_NEAREST as i32, GL_NEAREST as i32)
+        };
+        unsafe {
+            for id in self.albedo_textures.values() {
+                glBindTexture(GL_TEXTURE_2D, *id);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_f);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag_f);
+            }
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
     }
 
     /// 提交一条带可选 albedo 贴图的网格（世界空间 + model；着色全在 shader）。
@@ -1161,6 +1214,34 @@ impl SceneGl {
             model: *model,
             mat: *mat,
             tex: albedo,
+            bones: None,
+        });
+        Ok(())
+    }
+
+    /// 提交一条 GPU 蒙皮网格：`bones` 为每关节蒙皮矩阵 `G·IBM`（`[f32;16]`，
+    /// 列主序，与 `becf_assets::deform_positions` 的同名参数同布局）。
+    ///
+    /// `mesh` 需带 `skin_weights/skin_joints`（与 positions 等长）；顶点着色器
+    /// 按 4 权重混合 `u_bones[]` 后再乘 `u_model`。其它绘制路径（阴影/反射）复用
+    /// 同一份 `bones`。
+    pub fn draw_mesh_skinned(
+        &mut self,
+        key: u64,
+        mesh: &GpuMesh,
+        model: &Mat4,
+        mat: &GpuMaterial,
+        albedo: Option<u64>,
+        bones: &[[f32; 16]],
+    ) -> Result<(), String> {
+        self.mesh_buffers(key, mesh)?;
+        let n = bones.len().min(MAX_SKIN_BONES);
+        self.opaque_list.push(OpaqueCmd {
+            key,
+            model: *model,
+            mat: *mat,
+            tex: albedo,
+            bones: Some(bones[..n].to_vec()),
         });
         Ok(())
     }
@@ -1182,6 +1263,8 @@ impl SceneGl {
             return;
         }
         self.opaque_flushed = true;
+        // `render.tex_filter` 覆盖值变更即同步采样器参数（每帧一次廉价比较）。
+        self.sync_tex_filter_override();
         if self.opaque_list.is_empty() {
             return;
         }
@@ -1261,6 +1344,7 @@ impl SceneGl {
                 (f.active_texture.unwrap())(GL_TEXTURE0);
             }
             self.set_i("u_caustic_receiver", if caustic_receiver { 1 } else { 0 });
+            self.apply_skin_uniforms(self.prog, "u_skinned", cmd.bones.as_deref());
 
             (f.bind_vertex_array.unwrap())(b.vao);
             glDrawElements(
@@ -1278,7 +1362,7 @@ impl SceneGl {
     /// `casters`：`(mesh_key, mesh, model)`。方向光/聚光/点光各一张（点光 6 面）。
     pub fn render_shadow_maps(
         &mut self,
-        casters: &[(u64, GpuMesh, Mat4)],
+        casters: &[(u64, GpuMesh, Mat4, Option<Vec<[f32; 16]>>)],
         scene_center: [f32; 3],
         scene_radius: f32,
     ) -> Result<(), String> {
@@ -1436,7 +1520,7 @@ impl SceneGl {
         &mut self,
         res: i32,
         vp: Mat4,
-        casters: &[(u64, GpuMesh, Mat4)],
+        casters: &[(u64, GpuMesh, Mat4, Option<Vec<[f32; 16]>>)],
         attach: F,
     ) -> Result<(), String> {
         attach(self);
@@ -1451,12 +1535,13 @@ impl SceneGl {
             glClearDepth(1.0);
             glClear(GL_DEPTH_BUFFER_BIT);
         }
-        for (key, mesh, model) in casters {
+        for (key, mesh, model, bones) in casters {
             self.mesh_buffers(*key, mesh)?;
             let b = &self.meshes[key];
             unsafe {
                 let f = &self.fns;
                 self.set_mat4_prog(self.shadow_prog, "u_model", model);
+                self.apply_skin_uniforms(self.shadow_prog, "u_skinned", bones.as_deref());
                 (f.bind_vertex_array.unwrap())(b.vao);
                 glDrawElements(GL_TRIANGLES, b.index_count, GL_UNSIGNED_INT, std::ptr::null());
                 (f.bind_vertex_array.unwrap())(0);
@@ -2270,6 +2355,44 @@ impl SceneGl {
         }
     }
 
+    /// 设置 GPU 蒙皮 uniform：`flag_name`（int 0/1，0=按 bind 顶点直出）与
+    /// `u_bones[0]`（mat4 数组，列主序，与 `deform_positions` 同布局）。
+    ///
+    /// `bones=None` / 空 时必须显式写 0：着色器不保证跨 draw 的 uniform 初值。
+    fn apply_skin_uniforms(&self, prog: u32, flag_name: &str, bones: Option<&[[f32; 16]]>) {
+        unsafe {
+            let f = &self.fns;
+            let n = bones.map(|b| b.len().min(MAX_SKIN_BONES)).unwrap_or(0);
+            let floc = (f.get_uniform_location.unwrap())(prog, cstr(flag_name).as_ptr());
+            if floc >= 0 {
+                (f.uniform1i.unwrap())(floc, if n > 0 { 1 } else { 0 });
+            }
+            if n == 0 {
+                return;
+            }
+            let mut loc = (f.get_uniform_location.unwrap())(prog, cstr("u_bones[0]").as_ptr());
+            if loc < 0 {
+                // 驱动差异：有的实现只认数组名本身。
+                loc = (f.get_uniform_location.unwrap())(prog, cstr("u_bones").as_ptr());
+            }
+            if loc < 0 {
+                if std::env::var_os("BECF_SKIN_DIAG").is_some() {
+                    eprintln!("[gpu-skin] u_bones 位置查询失败（loc=-1）");
+                }
+                return;
+            }
+            if std::env::var_os("BECF_SKIN_DIAG").is_some() {
+                eprintln!("[gpu-skin] u_bones loc={loc} n={n} flag_loc={floc}");
+            }
+            let b = bones.expect("n>0 implies Some");
+            let mut flat: Vec<f32> = Vec::with_capacity(n * 16);
+            for m in &b[..n] {
+                flat.extend_from_slice(m);
+            }
+            (f.uniform_matrix4fv.unwrap())(loc, n as i32, 0, flat.as_ptr());
+        }
+    }
+
     /// 灯光数组 → UBO（std140：每盏 4×vec4 = 64B，最多 8 盏进阴影）。
     fn upload_lights(&mut self) {
         let mut dirs = 0i32;
@@ -2874,9 +2997,14 @@ layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_normal;
 layout(location = 2) in vec2 a_uv;
 layout(location = 3) in vec3 a_albedo;
+layout(location = 4) in vec4 a_weights;
+layout(location = 5) in vec4 a_joints;
 
 uniform mat4 u_model;
 uniform mat4 u_viewproj;
+// GPU 蒙皮（u_skinned==0 时保持原样；>0 时用 u_bones[] 按 4 权重线性混合）。
+uniform int u_skinned;
+uniform mat4 u_bones[64];
 
 out vec3 v_world;
 out vec3 v_normal;
@@ -2884,9 +3012,27 @@ out vec2 v_uv;
 out vec3 v_albedo;
 
 void main() {
-    vec4 w = u_model * vec4(a_pos, 1.0);
+    vec4 lp = vec4(a_pos, 1.0);
+    vec3 ln = a_normal;
+    if (u_skinned == 1) {
+        float ws = a_weights.x + a_weights.y + a_weights.z + a_weights.w;
+        if (ws > 1e-6) {
+            int j0 = int(clamp(a_joints.x + 0.5, 0.0, 63.0));
+            int j1 = int(clamp(a_joints.y + 0.5, 0.0, 63.0));
+            int j2 = int(clamp(a_joints.z + 0.5, 0.0, 63.0));
+            int j3 = int(clamp(a_joints.w + 0.5, 0.0, 63.0));
+            mat4 bm = u_bones[j0] * a_weights.x
+                    + u_bones[j1] * a_weights.y
+                    + u_bones[j2] * a_weights.z
+                    + u_bones[j3] * a_weights.w;
+            bm = bm * (1.0 / ws);
+            lp = bm * lp;
+            ln = mat3(bm) * ln;
+        }
+    }
+    vec4 w = u_model * lp;
     v_world = w.xyz;
-    v_normal = mat3(u_model) * a_normal;
+    v_normal = mat3(u_model) * ln;
     v_uv = a_uv;
     v_albedo = a_albedo;
     gl_Position = u_viewproj * w;
@@ -3132,10 +3278,30 @@ void main() {
 
 const SHADOW_VS_SRC: &str = r#"#version 330
 layout(location = 0) in vec3 a_pos;
+layout(location = 4) in vec4 a_weights;
+layout(location = 5) in vec4 a_joints;
 uniform mat4 u_model;
 uniform mat4 u_viewproj;
+uniform int u_skinned;
+uniform mat4 u_bones[64];
 void main() {
-    gl_Position = u_viewproj * u_model * vec4(a_pos, 1.0);
+    vec4 lp = vec4(a_pos, 1.0);
+    if (u_skinned == 1) {
+        float ws = a_weights.x + a_weights.y + a_weights.z + a_weights.w;
+        if (ws > 1e-6) {
+            int j0 = int(clamp(a_joints.x + 0.5, 0.0, 63.0));
+            int j1 = int(clamp(a_joints.y + 0.5, 0.0, 63.0));
+            int j2 = int(clamp(a_joints.z + 0.5, 0.0, 63.0));
+            int j3 = int(clamp(a_joints.w + 0.5, 0.0, 63.0));
+            mat4 bm = u_bones[j0] * a_weights.x
+                    + u_bones[j1] * a_weights.y
+                    + u_bones[j2] * a_weights.z
+                    + u_bones[j3] * a_weights.w;
+            bm = bm * (1.0 / ws);
+            lp = bm * lp;
+        }
+    }
+    gl_Position = u_viewproj * u_model * lp;
 }
 "#;
 

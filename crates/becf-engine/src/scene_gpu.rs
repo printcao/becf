@@ -46,6 +46,8 @@ pub struct SceneDrawItem<'a> {
     /// albedo 贴图（`Texture.id` 作 GPU 缓存 key，同 id 只上传一次）。
     pub tex: Option<&'a Texture>,
     pub cast_shadow: bool,
+    /// GPU 蒙皮：每关节矩阵 `G·IBM`（`[f32;16]` 列主序）；None = 非蒙皮。
+    pub bones: Option<&'a [[f32; 16]]>,
 }
 
 /// 一帧 GPU 通道统计（写 `[frame] shadow_ms=… water_ms=…`）。
@@ -223,10 +225,17 @@ impl GpuSceneRenderer {
 
         let shadow_t0 = std::time::Instant::now();
         if self.shadow_q != ShadowQuality::Off {
-            let casters: Vec<(u64, GpuMesh, Mat4)> = items
+            let casters: Vec<(u64, GpuMesh, Mat4, Option<Vec<[f32; 16]>>)> = items
                 .iter()
                 .filter(|it| it.cast_shadow)
-                .map(|it| (it.key, it.mesh.clone(), it.model))
+                .map(|it| {
+                    (
+                        it.key,
+                        it.mesh.clone(),
+                        it.model,
+                        it.bones.map(|b| b.to_vec()),
+                    )
+                })
                 .collect();
             if !casters.is_empty() {
                 if let Err(e) = gl.render_shadow_maps(&casters, center, radius) {
@@ -300,7 +309,13 @@ impl GpuSceneRenderer {
                 },
                 None => None,
             };
-            if let Err(e) = gl.draw_mesh_textured(it.key, it.mesh, &it.model, &it.mat, tex_key) {
+            let drawn = match it.bones {
+                Some(bones) if !bones.is_empty() => gl.draw_mesh_skinned(
+                    it.key, it.mesh, &it.model, &it.mat, tex_key, bones,
+                ),
+                _ => gl.draw_mesh_textured(it.key, it.mesh, &it.model, &it.mat, tex_key),
+            };
+            if let Err(e) = drawn {
                 eprintln!("[gpu-scene] 绘制失败：{e}");
                 return false;
             }

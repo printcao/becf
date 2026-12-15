@@ -11,9 +11,13 @@
 //! 文本 `.gltf` 经 [`load_gltf_text`] 支持：外部 `.bin`/图片由调用方提供的
 //! resolver（通常按 `.gltf` 所在目录读文件）解析；data: URI 与 GLB 同路。
 //!
+//! Draco 压缩（`KHR_draco_mesh_compression`）由纯 Rust 的 `draco-core` 解码：
+//! 图元的 POSITION/NORMAL/TEXCOORD_0/JOINTS_0/WEIGHTS_0 与索引按扩展
+//! `attributes` 的 Draco unique id 取回；仅当扩展结构缺失（无 bufferView/
+//! attributes 映射）或位流解码失败时才返回明确错误，不静默产出空网格。
+//!
 //! 不支持（返回明确 [`AssetError::Unsupported`]，不 panic）：
-//! - 非三角图元模式（mode != 4）、Draco 压缩（`KHR_draco_mesh_compression`，
-//!   入口显式拒绝并提示未链接解码器；meshopt 等其它压缩扩展同样不支持）、
+//! - 非三角图元模式（mode != 4）、meshopt 等其它压缩扩展、
 //!   骨骼蒙皮计算（JOINTS/WEIGHTS 仅透传，不做 skinning）、morph target。
 //!   动画剪辑元数据由 [`parse_glb_clips_mapped`] 单独解析（不随网格导入自动播放）。
 
@@ -77,50 +81,10 @@ pub fn load_gltf_text(
             )));
         }
     }
-    reject_draco_if_present(&gltf)?;
-    // 文本 glTF 没有 BIN chunk：无 uri 的 buffer 会在这里报“数据不足”。
+    // Draco 图元在 parse_gltf_document 内按 primitive 解码（扩展结构缺失/
+    // 位流损坏才报错）；文本 glTF 的外部 .bin 由 resolve 提供。
     let buffers = parse_buffers_with(&gltf, &[], resolve)?;
     parse_gltf_document(&gltf, buffers, Some(resolve))
-}
-
-/// 显式拒绝 Draco 压缩网格。
-///
-/// 仓库没有链接任何 Draco 解码器（无 `draco` 依赖、无 `KHR_draco_mesh_compression`
-/// 解码分支）。压缩后的 POSITION accessor 不挂 bufferView，若不提前拦截，会在
-/// accessor 解析处抛出误导性的“accessor 无 bufferView（sparse 不支持）”。
-/// 这里在入口给出可操作的准确文案。判定：`extensionsRequired` 声明，或任一
-/// primitive 自带 `KHR_draco_mesh_compression` 扩展。
-fn reject_draco_if_present(gltf: &Value) -> Result<()> {
-    let required = gltf
-        .get("extensionsRequired")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .any(|v| v.as_str() == Some("KHR_draco_mesh_compression"))
-        })
-        .unwrap_or(false);
-    let mut primitive_uses = false;
-    if let Some(meshes) = gltf.get("meshes").and_then(Value::as_array) {
-        'outer: for m in meshes {
-            if let Some(prims) = m.get("primitives").and_then(Value::as_array) {
-                for p in prims {
-                    if p.get("extensions")
-                        .and_then(|e| e.get("KHR_draco_mesh_compression"))
-                        .is_some()
-                    {
-                        primitive_uses = true;
-                        break 'outer;
-                    }
-                }
-            }
-        }
-    }
-    if required || primitive_uses {
-        return Err(AssetError::Unsupported(
-            "不支持 KHR_draco_mesh_compression：当前引擎未链接 Draco 解码器，无法解码 Draco 压缩网格；请在导出端关闭 Draco 压缩，或改用未压缩 GLB/OBJ".into(),
-        ));
-    }
-    Ok(())
 }
 
 fn parse_glb(bytes: &[u8]) -> Result<GlbImport> {
@@ -170,7 +134,7 @@ fn parse_glb(bytes: &[u8]) -> Result<GlbImport> {
         .map_err(|e| AssetError::Format(format!("GLB JSON 非 UTF-8: {e}")))?;
     let gltf: Value = serde_json::from_str(json_str.trim())
         .map_err(|e| AssetError::Format(format!("GLB JSON 解析失败: {e}")))?;
-    reject_draco_if_present(&gltf)?;
+    // Draco 图元在 parse_gltf_document 内按 primitive 解码。
 
     let bin = bin_bytes.unwrap_or(&[]);
     let buffers = parse_buffers(&gltf, bin)?;
@@ -274,36 +238,86 @@ fn parse_gltf_document(
                         ))
                     })? as usize;
 
-                let positions = ctx.read_vec3_f32(pos_acc)?;
-                let indices = match prim.get("indices").and_then(Value::as_u64) {
-                    Some(a) => ctx.read_indices(a as usize)?,
-                    None => (0..positions.len() as u32).collect(),
+                // Draco 压缩图元：属性/索引都在 Draco 位流里，对应 accessor
+                // 不挂 bufferView，必须先解码；未压缩图元维持原 accessor 读取。
+                let draco_ext = prim
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_draco_mesh_compression"));
+                let has_indices_accessor =
+                    prim.get("indices").and_then(Value::as_u64).is_some();
+                let draco = match draco_ext {
+                    Some(ext) => Some(decode_draco_primitive(
+                        &ctx,
+                        ext,
+                        mi,
+                        pi,
+                        has_indices_accessor,
+                    )?),
+                    None => None,
                 };
-                let normals = match attrs.get("NORMAL").and_then(Value::as_u64) {
-                    Some(a) => ctx.read_vec3_f32(a as usize)?,
-                    None => compute_normals(&positions, &indices),
+
+                let positions = if let Some(d) = &draco {
+                    d.positions.clone()
+                } else {
+                    ctx.read_vec3_f32(pos_acc)?
                 };
-                let uvs = match attrs.get("TEXCOORD_0").and_then(Value::as_u64) {
-                    Some(a) => ctx.read_vec2_f32(a as usize)?,
-                    None => vec![[0.0, 0.0]; positions.len()],
-                };
-                let skins = match (
-                    attrs.get("JOINTS_0").and_then(Value::as_u64),
-                    attrs.get("WEIGHTS_0").and_then(Value::as_u64),
-                ) {
-                    (Some(j), Some(w)) => {
-                        let joints = ctx.read_joints(j as usize)?;
-                        let weights = ctx.read_vec4_f32(w as usize)?;
-                        joints
-                            .into_iter()
-                            .zip(weights)
-                            .map(|(j, w)| SkinWeight {
-                                joints: j,
-                                weights: w,
-                            })
-                            .collect()
+                let indices = if let Some(d) = &draco {
+                    match &d.indices {
+                        Some(idx) => idx.clone(),
+                        // 非索引图元：按顶点顺序生成。
+                        None => (0..positions.len() as u32).collect(),
                     }
-                    _ => Vec::new(),
+                } else {
+                    match prim.get("indices").and_then(Value::as_u64) {
+                        Some(a) => ctx.read_indices(a as usize)?,
+                        None => (0..positions.len() as u32).collect(),
+                    }
+                };
+                let normals = if let Some(n) = draco.as_ref().and_then(|d| d.normals.clone()) {
+                    n
+                } else if let Some(a) = attrs.get("NORMAL").and_then(Value::as_u64) {
+                    ctx.read_vec3_f32(a as usize)?
+                } else {
+                    compute_normals(&positions, &indices)
+                };
+                let uvs = if let Some(u) = draco.as_ref().and_then(|d| d.uvs.clone()) {
+                    u
+                } else if let Some(a) = attrs.get("TEXCOORD_0").and_then(Value::as_u64) {
+                    ctx.read_vec2_f32(a as usize)?
+                } else {
+                    vec![[0.0, 0.0]; positions.len()]
+                };
+                let skins = if let Some(d) = draco.as_ref() {
+                    match (&d.joints, &d.weights) {
+                        (Some(j), Some(w)) => j
+                            .iter()
+                            .zip(w.iter())
+                            .map(|(j, w)| SkinWeight {
+                                joints: *j,
+                                weights: *w,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    }
+                } else {
+                    match (
+                        attrs.get("JOINTS_0").and_then(Value::as_u64),
+                        attrs.get("WEIGHTS_0").and_then(Value::as_u64),
+                    ) {
+                        (Some(j), Some(w)) => {
+                            let joints = ctx.read_joints(j as usize)?;
+                            let weights = ctx.read_vec4_f32(w as usize)?;
+                            joints
+                                .into_iter()
+                                .zip(weights)
+                                .map(|(j, w)| SkinWeight {
+                                    joints: j,
+                                    weights: w,
+                                })
+                                .collect()
+                        }
+                        _ => Vec::new(),
+                    }
                 };
 
                 // 节点世界变换：找到引用该 mesh 的节点（取第一个）。
@@ -398,6 +412,174 @@ fn read_buffer_view_bytes(ctx: &GltfCtx, bv_idx: usize) -> Result<Vec<u8>> {
         )));
     }
     Ok(buf[off..end].to_vec())
+}
+
+/// 一个 Draco 压缩图元解码后的几何通道（均按顶点/point 顺序）。
+struct DracoGeometry {
+    positions: Vec<[f32; 3]>,
+    /// 仅当 glTF primitive 带 indices accessor 时为 `Some`（解码出的三角形索引）。
+    indices: Option<Vec<u32>>,
+    normals: Option<Vec<[f32; 3]>>,
+    uvs: Option<Vec<[f32; 2]>>,
+    joints: Option<Vec<[u16; 4]>>,
+    weights: Option<Vec<[f32; 4]>>,
+}
+
+/// 解码一个 `KHR_draco_mesh_compression` 图元。
+///
+/// glTF 扩展的 `attributes` 把语义名（POSITION/NORMAL/...）映射到 Draco
+/// 内部 attribute unique id；`bufferView` 指向原始 Draco 位流。压缩后的
+/// accessor 不挂 bufferView，因此几何必须从这里取回，不能走普通 accessor 读取。
+///
+/// 仅在扩展结构缺失（无 bufferView/attributes 映射、unique id 不存在）或
+/// 位流解码失败时返回错误；错误信息带 mesh/primitive 下标与解码器原文。
+fn decode_draco_primitive(
+    ctx: &GltfCtx,
+    ext: &Value,
+    mesh_idx: usize,
+    prim_idx: usize,
+    has_indices_accessor: bool,
+) -> Result<DracoGeometry> {
+    let bv_idx = ext
+        .get("bufferView")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            AssetError::Format(format!(
+                "mesh {mesh_idx} primitive {prim_idx}: KHR_draco_mesh_compression 缺 bufferView"
+            ))
+        })? as usize;
+    let payload = read_buffer_view_bytes(ctx, bv_idx)?;
+
+    let mut decoder_buf = draco_core::DecoderBuffer::new(&payload);
+    let mut draco_mesh = draco_core::Mesh::new();
+    draco_core::MeshDecoder::new()
+        .decode(&mut decoder_buf, &mut draco_mesh)
+        .map_err(|e| {
+            AssetError::Unsupported(format!(
+                "mesh {mesh_idx} primitive {prim_idx}: KHR_draco_mesh_compression 解码失败\
+                 （Draco 位流损坏/版本不支持/数据截断）: {e:?}"
+            ))
+        })?;
+
+    let npoints = draco_mesh.num_points();
+    let attr_map = ext
+        .get("attributes")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            AssetError::Format(format!(
+                "mesh {mesh_idx} primitive {prim_idx}: KHR_draco_mesh_compression 缺 attributes 映射"
+            ))
+        })?;
+
+    // 按语义取解码后的 f32 通道。Draco unique id 查不到时明确报错，不静默丢属性。
+    let read_channel = |semantic: &str, comps: usize| -> Result<Vec<f32>> {
+        let uid = attr_map
+            .get(semantic)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                AssetError::Format(format!(
+                    "mesh {mesh_idx} primitive {prim_idx}: Draco attributes 缺 {semantic} 映射"
+                ))
+            })? as u32;
+        let att_idx = draco_mesh.attribute_id_by_unique_id(uid);
+        if att_idx < 0 {
+            return Err(AssetError::Format(format!(
+                "mesh {mesh_idx} primitive {prim_idx}: Draco 流中找不到 {semantic} 的 attribute unique id {uid}"
+            )));
+        }
+        let att = draco_mesh.attribute(att_idx);
+        let mut values = att.read_f32s(npoints, comps);
+        // read_f32s 对整数属性只做宽化、不做归一化；归一化整数（如 WEIGHTS_0
+        // 的 normalized u8/u16）需自行除以类型最大值。
+        if att.normalized() {
+            let scale = match att.data_type() {
+                draco_core::DataType::Uint8 => 255.0,
+                draco_core::DataType::Int8 => 127.0,
+                draco_core::DataType::Uint16 => 65535.0,
+                draco_core::DataType::Int16 => 32767.0,
+                _ => 1.0,
+            };
+            if scale != 1.0 {
+                for v in &mut values {
+                    *v /= scale;
+                }
+            }
+        }
+        Ok(values)
+    };
+
+    let positions_flat = read_channel("POSITION", 3)?;
+    let positions: Vec<[f32; 3]> = positions_flat
+        .chunks_exact(3)
+        .map(|c| [c[0], c[1], c[2]])
+        .collect();
+
+    let normals = if attr_map.contains_key("NORMAL") {
+        let f = read_channel("NORMAL", 3)?;
+        Some(
+            f.chunks_exact(3)
+                .map(|c| [c[0], c[1], c[2]])
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let uvs = if attr_map.contains_key("TEXCOORD_0") {
+        let f = read_channel("TEXCOORD_0", 2)?;
+        Some(f.chunks_exact(2).map(|c| [c[0], c[1]]).collect())
+    } else {
+        None
+    };
+    let joints = if attr_map.contains_key("JOINTS_0") {
+        let f = read_channel("JOINTS_0", 4)?;
+        Some(
+            f.chunks_exact(4)
+                .map(|c| {
+                    [
+                        c[0].round().clamp(0.0, 65535.0) as u16,
+                        c[1].round().clamp(0.0, 65535.0) as u16,
+                        c[2].round().clamp(0.0, 65535.0) as u16,
+                        c[3].round().clamp(0.0, 65535.0) as u16,
+                    ]
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let weights = if attr_map.contains_key("WEIGHTS_0") {
+        let f = read_channel("WEIGHTS_0", 4)?;
+        Some(
+            f.chunks_exact(4)
+                .map(|c| [c[0], c[1], c[2], c[3]])
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    // 索引：仅当 glTF 声明了 indices accessor 时取 Draco 面；非索引图元
+    // （无 indices）由调用方按顶点顺序生成。
+    let indices = if has_indices_accessor {
+        let mut out = Vec::with_capacity(draco_mesh.num_faces() * 3);
+        for face in draco_mesh.faces() {
+            out.push(face[0].0);
+            out.push(face[1].0);
+            out.push(face[2].0);
+        }
+        Some(out)
+    } else {
+        None
+    };
+
+    Ok(DracoGeometry {
+        positions,
+        indices,
+        normals,
+        uvs,
+        joints,
+        weights,
+    })
 }
 
 /// 解析 images[]：bufferView / data URI / 外部相对 URI（需 `resolve`）；
@@ -693,7 +875,8 @@ fn node_name(nodes: &[Value], i: usize) -> String {
 /// 无 skin 时返回空 Rig（调用方据此判定“无骨骼”）。
 pub fn parse_glb_rig(bytes: &[u8]) -> Result<Rig> {
     let (gltf, bin) = split_glb_chunks(bytes)?;
-    reject_draco_if_present(&gltf)?;
+    // 骨骼/动画路径不读网格属性：Draco 压缩只影响几何，关节层级与动画
+    // accessor 未压缩，无需因 Draco 扩展整体拒绝。
     let ctx = GltfCtx {
         gltf: &gltf,
         buffers: parse_buffers(&gltf, &bin)?,
