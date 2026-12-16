@@ -347,19 +347,30 @@ impl CapabilityRegistry {
                      选 vk 失败会自动回退并在状态区显示原因。"
                 ))],
             ),
-            // 第三轮收口（2026-12-16）：运行时复验发现当前仓库**没有** render.ao 的实现
-            // （caps 原文引用的 becf-engine::dynworld / RenderOptions / game.rs 读取均不存在，
-            // 配置键 render.ao.* 无任何消费方）。按「真实性原则」改回 available=false。
-            Capability::new(
+            // 第四轮收口（2026-12-16 深夜）：render.ao 已落地真实实现（不再 available=false）。
+// 实现在 becf-gpu::scene_ocean（Ocean 后端 AO 后处理）+ becf-gpu::scene_gl（网格通道 AO 后处理），
+// 参数经 OceanParams::ao / SceneGl::set_ao 每帧从 render.ao.enabled/strength 同步。
+Capability::new(
                 "render.ao",
                 "环境光遮蔽",
                 render,
-                ApplyMode::NeedsReload,
-                false,
-                "未接线：当前仓库不存在 AO 实现（无 dynworld/surfaces 模块，render.ao.* 配置键无消费方）；\
-                 此前“顶点半球 10 射线 AABB 遮挡 / game.rs 注入 RenderOptions”的描述指向旧版引擎遗留代码，\
-                 已删除以免误报。GPU 场景通道（scene_gl）目前仅有方向光阴影贴图，无 AO。",
-                &["（无实现：第三轮复验确认）"],
+                ApplyMode::Immediate,
+                true,
+                "已接线（GPU 场景通道 AO 后处理，屏幕空间半球采样）：\
+                 Ocean 后端（scene_ocean.rs，海岸场景 / 挂 Sky·Water·ProceduralMesh 组件的场景）从主帧深度纹理重建\
+                 视图空间位置与法线，16 tap 黄金角螺旋半球采样（半径 4.0 m、遮蔽增益 2.8，半分辨率 AO + 全分辨率合成，\
+                 线性空间 color×mix(1, ao, strength)）；scene_gl 网格通道（其他 3D 模型场景）在主帧 resolve 后做同一套\
+                 深度重建 AO（半分辨率 raw + 全分辨率合成）。面板值 render.ao.enabled / render.ao.strength 每帧经\
+                 becf_gpu::set_ao_cap 同步（即时生效）；环境变量 BECF_AO=0/off 可临时关（BECF_AO=0.5 临时指定强度）。\
+                 默认开、strength=1.0。证据：docs/3d/evidence/render-ao-surface-20261216.md。",
+                &[
+                    "becf-gpu::scene_ocean::AoParams / ao_fs / ao_comp_fs",
+                    "becf-gpu::scene_gl::set_ao",
+                    "becf-gpu::set_ao_cap",
+                    "becf-engine::scene_gpu::ocean_params (effective_ao_cfg)",
+                    "becf-engine::caps::apply_runtime_overrides",
+                    "config/engine.becfcfg:render.ao.enabled / render.ao.strength",
+                ],
                 vec![
                     ParamSchema::new(
                         "enabled",
@@ -393,16 +404,28 @@ impl CapabilityRegistry {
                     Some("render.toon_bands"),
                 )],
             ),
-            // 第三轮收口：同 render.ao —— becf-engine::surfaces 模块不存在，配置键无消费方。
+            // 第四轮收口（2026-12-16 深夜）：render.surface 已落地真实实现（不再 available=false）。
+            // 实现在 becf-engine::surfaces（程序化调制表）+ becf-gpu::scene_gl 片元着色器（世界空间三平面程序化纹理）。
             Capability::new(
                 "render.surface",
                 "程序化表面（木纹/墙面/布绒）",
                 render,
-                ApplyMode::NeedsReload,
-                false,
-                "未接线：当前仓库不存在程序化表面实现（无 becf-engine::surfaces 模块，render.surface.enabled 无消费方）；\
-                 此前 wood/plaster/cloth 反照率调制描述为旧引擎遗留，已删除。贴图 albedo 走 Mesh 的 .bf/OBJ/GLB 贴图 + scene_gl。",
-                &["（无实现：第三轮复验确认）"],
+                ApplyMode::Immediate,
+                true,
+                "已接线（scene_gl 网格通道片元着色器程序化反照率调制）：按网格资源名（MeshRef.volume/segment，如 wood_crate / plaster_wall / cloth_cushion）归类 surface_kind\
+                 （wood：木纹 年轮+条纹；plaster：墙面 低频斑驳+细孔；cloth：布绒 经纬编织+绒点），\
+                 在片元着色器里按世界坐标三平面采样程序化花纹并乘到 albedo（约 0.72–1.15 倍，不依赖 UV、无贴图也生效；\
+                 有 albedo 贴图的部件同样叠加）。面板值 render.surface.enabled 每帧经 becf_gpu::set_surface_cap 同步（即时生效）；\
+                 环境变量 BECF_SURFACE=0/off 可临时关。未能归类的模型（不含木/墙/布词根）不做调制。\
+                 仅 scene_gl 网格通道生效；Ocean 后端（沙滩/礁石/棕榈）不适用。\
+                 证据：docs/3d/evidence/render-ao-surface-20261216.md。",
+                &[
+                    "becf-engine::surfaces::surface_kind_of_mesh / surface_kind_of",
+                    "becf-gpu::scene_gl (FS_SRC surface_mod / u_surface_kind)",
+                    "becf-gpu::set_surface_cap",
+                    "becf-engine::caps::apply_runtime_overrides",
+                    "config/engine.becfcfg:render.surface.enabled",
+                ],
                 vec![ParamSchema::new(
                     "enabled",
                     "启用程序化表面",
@@ -950,10 +973,36 @@ pub fn render_shadow_quality_config(state: &CapabilityState) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// 第四轮收口：`render.ao` 面板值 → `(enabled, strength)`（缺省 = 注册表默认 true / 1.0）。
+pub fn render_ao_runtime(state: &CapabilityState) -> (bool, f32) {
+    let enabled = state
+        .get("render.ao", "enabled")
+        .map(|v| matches!(v, ParamValue::Bool(true)))
+        .unwrap_or(true);
+    let strength = state
+        .get("render.ao", "strength")
+        .and_then(|v| match v {
+            ParamValue::F32(x) => Some(*x),
+            _ => None,
+        })
+        .unwrap_or(1.0);
+    (enabled, if strength.is_nan() { 0.0 } else { strength.clamp(0.0, 1.0) })
+}
+
+/// 第四轮收口：`render.surface.enabled` 面板值 → bool（缺省 true）。
+pub fn render_surface_runtime(state: &CapabilityState) -> bool {
+    state
+        .get("render.surface", "enabled")
+        .map(|v| matches!(v, ParamValue::Bool(true)))
+        .unwrap_or(true)
+}
+
 /// 把「可即时生效」的渲染能力配置应用到 GPU 运行时。
 ///
-/// 目前覆盖：`render.tex_filter` → `becf_gpu::set_tex_filter_override`
-/// （gl_fixed 与 scene_gl 的采样器在下次上传或覆盖值变化时同步）。
+/// 目前覆盖：
+/// * `render.tex_filter` → `becf_gpu::set_tex_filter_override`
+/// * `render.ao.enabled / render.ao.strength` → `becf_gpu::set_ao_cap`（Ocean/scene_gl 的 AO 后处理每帧读）
+/// * `render.surface.enabled` → `becf_gpu::set_surface_cap`（scene_gl 片元着色器程序化表面开关）
 /// 编辑器每帧 UI 与启动时调用（幂等，纯比较）。
 pub fn apply_runtime_overrides(state: &CapabilityState) {
     let tf = state.get("render.tex_filter", "filter").and_then(|v| match v {
@@ -961,6 +1010,9 @@ pub fn apply_runtime_overrides(state: &CapabilityState) {
         _ => None,
     });
     becf_gpu::set_tex_filter_override(becf_gpu::tex_filter_override_from_cap_str(tf));
+    let (ao_en, ao_strength) = render_ao_runtime(state);
+    becf_gpu::set_ao_cap(ao_en, ao_strength);
+    becf_gpu::set_surface_cap(render_surface_runtime(state));
 }
 
 impl CapabilityState {

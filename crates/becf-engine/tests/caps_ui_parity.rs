@@ -169,6 +169,94 @@ fn immediate_capabilities_are_not_marked_needs_reload() {
     }
 }
 
+// ── 第四轮收口（2026-12-16 深夜）：render.ao / render.surface 真实接线后的契约 ──
+
+#[test]
+fn ao_and_surface_caps_are_available_wired_and_truthful() {
+    use becf_engine::caps::{apply_runtime_overrides, render_ao_runtime, render_surface_runtime};
+    let registry = CapabilityRegistry::default_registry();
+    let ao = registry.get("render.ao").expect("render.ao 必须注册");
+    let sf = registry.get("render.surface").expect("render.surface 必须注册");
+
+    // 已落地真实实现 → available=true，且不再是第三轮的"未接线"说明。
+    for cap in [ao, sf] {
+        assert!(cap.available, "{} 已真实接线，必须 available=true", cap.id);
+        assert!(
+            !cap.availability_note.contains("未接线") && !cap.availability_note.contains("无实现"),
+            "{} 说明仍是旧口径：{}",
+            cap.id,
+            cap.availability_note
+        );
+        assert!(
+            cap.deps.iter().any(|d| d.contains("becf-gpu")),
+            "{} deps 必须写明真实消费方（becf-gpu）：{:?}",
+            cap.id,
+            cap.deps
+        );
+        assert_eq!(cap.apply, ApplyMode::Immediate, "{} 每帧同步 → 即时生效", cap.id);
+    }
+    assert!(ao.params.iter().any(|p| p.key == "enabled"));
+    assert!(ao.params.iter().any(|p| p.key == "strength"));
+    assert!(sf.params.iter().any(|p| p.key == "enabled"));
+    for cap in [ao, sf] {
+        for p in &cap.params {
+            assert!(
+                p.config_key.as_deref().is_some_and(|k| k.starts_with(&format!("{}.", cap.id))),
+                "{} 参数 {} 必须带配置键",
+                cap.id,
+                p.key
+            );
+        }
+    }
+
+    // 面板值 → 运行时：默认 (true, 1.0) / true；关掉后面板读回 false 且写入 becf-gpu 全局。
+    let path = std::env::temp_dir().join(format!(
+        "becf-ao-surface-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut state =
+        becf_engine::CapabilityState::new(&registry, ConfigStore::load_or_empty(&path));
+    assert_eq!(render_ao_runtime(&state), (true, 1.0));
+    assert!(render_surface_runtime(&state));
+    apply_runtime_overrides(&state);
+    assert_eq!(becf_gpu::ao_cap(), (true, 1.0));
+    assert!(becf_gpu::surface_cap());
+
+    state
+        .set(ao, ao.param("enabled").unwrap(), ParamValue::Bool(false))
+        .unwrap();
+    state
+        .set(ao, ao.param("strength").unwrap(), ParamValue::F32(0.35))
+        .unwrap();
+    state
+        .set(sf, sf.param("enabled").unwrap(), ParamValue::Bool(false))
+        .unwrap();
+    assert_eq!(render_ao_runtime(&state), (false, 0.35));
+    assert!(!render_surface_runtime(&state));
+    apply_runtime_overrides(&state);
+    assert_eq!(becf_gpu::ao_cap(), (false, 0.35));
+    assert!(!becf_gpu::surface_cap());
+
+    // 复原默认，避免全局态影响后续测试。
+    state
+        .set(ao, ao.param("enabled").unwrap(), ParamValue::Bool(true))
+        .unwrap();
+    state
+        .set(ao, ao.param("strength").unwrap(), ParamValue::F32(1.0))
+        .unwrap();
+    state
+        .set(sf, sf.param("enabled").unwrap(), ParamValue::Bool(true))
+        .unwrap();
+    apply_runtime_overrides(&state);
+    assert_eq!(becf_gpu::ao_cap(), (true, 1.0));
+    assert!(becf_gpu::surface_cap());
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn unavailable_pbr_capabilities_are_not_fake_available() {
     let registry = CapabilityRegistry::default_registry();

@@ -153,11 +153,12 @@ fn plain_triangle_glb_still_loads() {
     assert_eq!(import.meshes[0].positions.len(), 3);
 }
 
-/// meshopt（EXT_meshopt_compression）评估后的口径（第三轮）：
-/// 没有未压缩回退的压缩 bufferView 必须显式报 Unsupported（不得把压缩位流当顶点读）；
-/// 带未压缩回退（bufferView 仍有 buffer）时按回退数据照常解析。
+/// meshopt（EXT_meshopt_compression）解码接入后的口径（第五轮）：
+/// 无回退但位流损坏（全零，非合法 meshopt 流）时必须显式报“解码失败”，
+/// 不得把压缩字节当顶点读；带未压缩回退（bufferView 仍有 buffer）时按回退
+/// 数据照常解析。合法压缩流的端到端解码见 meshopt_probe.rs。
 #[test]
-fn meshopt_compressed_view_without_fallback_is_rejected_and_fallback_decodes() {
+fn meshopt_corrupt_stream_errors_and_fallback_decodes() {
     let mut bin = Vec::new();
     for v in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
         bin.extend_from_slice(&v.to_le_bytes());
@@ -180,14 +181,15 @@ fn meshopt_compressed_view_without_fallback_is_rejected_and_fallback_decodes() {
     };
     let ext = r#""extensions": {"EXT_meshopt_compression": {"buffer": 0, "byteOffset": 0, "byteLength": 36, "byteStride": 12, "count": 3, "mode": "ATTRIBUTES", "filter": "NONE"}}"#;
 
-    // 无回退（bufferView 没有 buffer 字段）：显式 Unsupported，点名扩展。
-    let json = base(&format!(r#"{{"byteLength": 36, {ext}}}"#), r#"{"byteLength": 36, "extensions": {"EXT_meshopt_compression": {"fallback": true}}}"#);
+    // 无回退（bufferView 没有 buffer 字段）且位流是未压缩浮点字节：
+    // meshopt 解码器必须拒绝并点名扩展/解码失败，不能静默读出乱码顶点。
+    let json = base(&format!(r#"{{"byteLength": 36, {ext}}}"#), r#"{"byteLength": 36}"#);
     let err = becf_assets::load_glb_full(&glb_bytes(&json, &bin))
-        .expect_err("无回退的 meshopt 压缩视图必须报错");
+        .expect_err("损坏的 meshopt 位流必须报错");
     let msg = err.to_string();
     assert!(
-        msg.contains("EXT_meshopt_compression"),
-        "错误必须点名扩展，实际：{msg}"
+        msg.contains("EXT_meshopt_compression") && msg.contains("解码失败"),
+        "错误必须点名扩展与解码失败，实际：{msg}"
     );
 
     // 带回退（bufferView 仍有 buffer）：按回退数据解析出 3 个顶点。

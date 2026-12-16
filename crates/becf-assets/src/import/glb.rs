@@ -4,7 +4,8 @@
 //! - 12B GLB 头 + JSON/BIN chunk；buffer 可为 BIN 或 `data:` URI（base64）；
 //! - bufferView / accessor（componentType 5120/5121/5122/5123/5125/5126，
 //!   SCALAR/VEC2/VEC3/VEC4，byteOffset/byteStride/normalized）；
-//! - mesh/primitive：POSITION/NORMAL/TEXCOORD_0/JOINTS_0/WEIGHTS_0/indices/material；
+//! - mesh/primitive：POSITION/NORMAL/TEXCOORD_0/JOINTS_n/WEIGHTS_n（n≥0，多组
+//!   骨骼权重按 set 保留）/indices/material；
 //! - 节点 TRS/matrix 与场景层级，只取世界变换矩阵（父矩阵 × 局部矩阵）；
 //! - 材质名。
 //!
@@ -12,22 +13,29 @@
 //! resolver（通常按 `.gltf` 所在目录读文件）解析；data: URI 与 GLB 同路。
 //!
 //! Draco 压缩（`KHR_draco_mesh_compression`）由纯 Rust 的 `draco-core` 解码：
-//! 图元的 POSITION/NORMAL/TEXCOORD_0/JOINTS_0/WEIGHTS_0 与索引按扩展
+//! 图元的 POSITION/NORMAL/TEXCOORD_0/JOINTS_n/WEIGHTS_n（n≥0）与索引按扩展
 //! `attributes` 的 Draco unique id 取回；仅当扩展结构缺失（无 bufferView/
 //! attributes 映射）或位流解码失败时才返回明确错误，不静默产出空网格。
 //!
+//! `EXT_meshopt_compression` / `KHR_meshopt_compression`（meshopt 压缩）由
+//! 纯 Rust 的 `meshopt-pure` 解码：无未压缩回退的 bufferView 在 accessor
+//! 读取时按扩展参数解压（ATTRIBUTES/INDICES/TRIANGLES + 常见 filter）；
+//! 带 `buffer` 回退的视图按回退原样解析（符合扩展 fallback 语义）。
+//!
 //! 不支持（返回明确 [`AssetError::Unsupported`]，不 panic）：
-//! - 非三角图元模式（mode != 4）、meshopt 等其它压缩扩展、
+//! - 非三角图元模式（mode != 4）、未知 meshopt mode/filter、
 //!   骨骼蒙皮计算（JOINTS/WEIGHTS 仅透传，不做 skinning）、morph target。
 //!   动画剪辑元数据由 [`parse_glb_clips_mapped`] 单独解析（不随网格导入自动播放）。
 
 use super::asset::{
     AnimationInfo, EmbeddedImage, GlbImport, MeshBinding, PbrMaterial, SkinInfo,
 };
-use super::{CpuMesh, SkinWeight};
+use super::meshopt_codec;
+use super::{CpuMesh, SkinWeight, SkinWeightSet};
 use crate::{AssetError, Result};
 use becf_core::math::Mat4;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 const GLB_MAGIC: u32 = 0x4654_6C67;
 const CHUNK_JSON: u32 = 0x4E4F_534A;
@@ -147,23 +155,26 @@ fn parse_glb(bytes: &[u8]) -> Result<GlbImport> {
 /// GLB 容器路径与文本 glTF 路径（[`load_gltf_text`]）共用本函数，
 /// 避免两份几何/材质逻辑漂移。`image_resolver` 仅文本 glTF 传 `Some`
 /// （读取相对 URI 的外部图片）；GLB 传 `None`，外部图片维持“占位 + 错误原因”。
-/// meshopt（`EXT_meshopt_compression`）暂不支持解码：bufferView 带该扩展**且没有**
-/// 未压缩回退（`bufferView.buffer` 缺省）时显式返回 `Unsupported`；
-/// 有回退的视图按回退的原样数据照常解析（符合扩展的 fallback 语义）。
-fn reject_meshopt_compressed_views(gltf: &Value) -> Result<()> {
+/// 预检 meshopt 压缩 bufferView（`EXT_meshopt_compression` /
+/// `KHR_meshopt_compression`）。
+///
+/// 无未压缩回退（`bufferView.buffer` 缺省）的视图在此做结构与 mode/filter
+/// 校验，未知值/非法组合立即报错；真正的位流解码延迟到 accessor/图像字节
+/// 读取时（见 [`GltfCtx::accessor_bytes`] 与 [`GltfCtx::read_buffer_view_bytes`]）。
+/// 有回退（`bufferView.buffer` 存在）的视图按回退原样解析，不校验扩展。
+fn validate_meshopt_compressed_views(gltf: &Value) -> Result<()> {
     let Some(views) = gltf.get("bufferViews").and_then(Value::as_array) else {
         return Ok(());
     };
     for (bi, bv) in views.iter().enumerate() {
-        let has_ext = bv
-            .get("extensions")
-            .and_then(|e| e.get("EXT_meshopt_compression"))
-            .is_some();
-        if has_ext && bv.get("buffer").is_none() {
-            return Err(AssetError::Unsupported(format!(
-                "bufferView {bi} 使用 EXT_meshopt_compression（meshopt 压缩）且无未压缩回退，暂不支持；请重新导出为未压缩或 KHR_draco_mesh_compression"
-            )));
+        let Some((ext_name, ext)) = meshopt_codec::extension_value(bv) else {
+            continue;
+        };
+        if bv.get("buffer").is_some() {
+            // 有未压缩回退：扩展被忽略，按回退数据解析（fallback 语义）。
+            continue;
         }
+        meshopt_codec::parse_params(ext_name, ext, bi)?;
     }
     Ok(())
 }
@@ -173,10 +184,10 @@ fn parse_gltf_document(
     buffers: Vec<Vec<u8>>,
     image_resolver: Option<&dyn Fn(&str) -> Option<Vec<u8>>>,
 ) -> Result<GlbImport> {
-    // meshopt（EXT_meshopt_compression）评估结论：暂不接入解码器（纯 Rust 候选
-    // `meshopt-pure` 1.3.0，见 docs/reports/meshopt-eval-20261216.md）。对没有未压缩
-    // 回退的压缩 bufferView 必须显式报 Unsupported，绝不把压缩位流当成顶点数据读出乱码。
-    reject_meshopt_compressed_views(gltf)?;
+    // meshopt（EXT/KHR_meshopt_compression）：先预检无回退视图的结构与
+    // mode/filter；实际解压在 accessor_bytes/read_buffer_view_bytes 中惰性完成。
+    // 有未压缩回退的视图不受影响，按回退字节解析。
+    validate_meshopt_compressed_views(gltf)?;
     let ctx = GltfCtx { gltf, buffers };
 
     // 内嵌图像（先于材质：baseColorTexture 经 textures.source 指向 images）。
@@ -312,37 +323,13 @@ fn parse_gltf_document(
                 } else {
                     vec![[0.0, 0.0]; positions.len()]
                 };
-                let skins = if let Some(d) = draco.as_ref() {
-                    match (&d.joints, &d.weights) {
-                        (Some(j), Some(w)) => j
-                            .iter()
-                            .zip(w.iter())
-                            .map(|(j, w)| SkinWeight {
-                                joints: *j,
-                                weights: *w,
-                            })
-                            .collect(),
-                        _ => Vec::new(),
-                    }
+                // 多组骨骼权重（JOINTS_n/WEIGHTS_n）：第 0 组进 `skins`
+                // （兼容 MFP/运行时），n>=1 进 `extra_skin_sets`。Draco 解码
+                // 与普通 accessor 两条路径共用同一套成对/长度校验。
+                let (skins, extra_skin_sets) = if let Some(d) = draco.as_ref() {
+                    split_skin_sets(d.skin_sets.clone())
                 } else {
-                    match (
-                        attrs.get("JOINTS_0").and_then(Value::as_u64),
-                        attrs.get("WEIGHTS_0").and_then(Value::as_u64),
-                    ) {
-                        (Some(j), Some(w)) => {
-                            let joints = ctx.read_joints(j as usize)?;
-                            let weights = ctx.read_vec4_f32(w as usize)?;
-                            joints
-                                .into_iter()
-                                .zip(weights)
-                                .map(|(j, w)| SkinWeight {
-                                    joints: j,
-                                    weights: w,
-                                })
-                                .collect()
-                        }
-                        _ => Vec::new(),
-                    }
+                    read_accessor_skin_sets(&ctx, attrs, mi, pi)?
                 };
 
                 // 节点世界变换：找到引用该 mesh 的节点（取第一个）。
@@ -379,6 +366,7 @@ fn parse_gltf_document(
                     uvs,
                     indices,
                     skins,
+                    extra_skin_sets,
                 });
                 bindings.push(MeshBinding {
                     mesh_name: name,
@@ -413,9 +401,35 @@ fn parse_gltf_document(
     Ok(import)
 }
 
-/// 读取一个 bufferView 的原始字节（内嵌图像用；不做 accessor 步进）。
+/// 读取一个 bufferView 的原始字节（内嵌图像/Draco 位流用；不做 accessor 步进）。
+///
+/// 无未压缩回退的 meshopt 压缩视图会先解压（图像/Draco 位流实际不会使用
+/// meshopt，但保持与 accessor 路径一致的明确行为，避免把压缩位流当原始字节）。
 fn read_buffer_view_bytes(ctx: &GltfCtx, bv_idx: usize) -> Result<Vec<u8>> {
     let bv = ctx.buffer_view(bv_idx)?;
+    if let Some((ext_name, ext)) = meshopt_codec::extension_value(bv) {
+        if bv.get("buffer").is_none() {
+            let params = meshopt_codec::parse_params(ext_name, ext, bv_idx)?;
+            let buf = ctx.buffers.get(params.buffer).ok_or_else(|| {
+                AssetError::Format(format!(
+                    "bufferView {bv_idx} {ext_name}: 压缩数据所在 buffer {} 不存在",
+                    params.buffer
+                ))
+            })?;
+            let start = params.byte_offset;
+            let end = start.checked_add(params.byte_length).ok_or_else(|| {
+                AssetError::Format(format!("bufferView {bv_idx} 压缩数据偏移溢出"))
+            })?;
+            if end > buf.len() {
+                return Err(AssetError::Format(format!(
+                    "bufferView {bv_idx} {ext_name}: 压缩数据越界（off={start}, len={}, buffer={}",
+                    params.byte_length,
+                    buf.len()
+                )));
+            }
+            return meshopt_codec::decode(&params, &buf[start..end], bv_idx, ext_name);
+        }
+    }
     let buf_idx = bv.get("buffer").and_then(Value::as_u64).unwrap_or(0) as usize;
     let buf = ctx
         .buffers
@@ -446,8 +460,15 @@ struct DracoGeometry {
     indices: Option<Vec<u32>>,
     normals: Option<Vec<[f32; 3]>>,
     uvs: Option<Vec<[f32; 2]>>,
-    joints: Option<Vec<[u16; 4]>>,
-    weights: Option<Vec<[f32; 4]>>,
+    /// 全部 JOINTS_n/WEIGHTS_n 组（n≥0），按 set_index 升序。
+    skin_sets: Vec<DracoSkinSet>,
+}
+
+/// Draco 解码出的一组骨骼权重（glTF `JOINTS_n`/`WEIGHTS_n`）。
+#[derive(Clone)]
+struct DracoSkinSet {
+    set_index: u32,
+    weights: Vec<SkinWeight>,
 }
 
 /// 解码一个 `KHR_draco_mesh_compression` 图元。
@@ -555,33 +576,31 @@ fn decode_draco_primitive(
     } else {
         None
     };
-    let joints = if attr_map.contains_key("JOINTS_0") {
-        let f = read_channel("JOINTS_0", 4)?;
-        Some(
-            f.chunks_exact(4)
-                .map(|c| {
-                    [
-                        c[0].round().clamp(0.0, 65535.0) as u16,
-                        c[1].round().clamp(0.0, 65535.0) as u16,
-                        c[2].round().clamp(0.0, 65535.0) as u16,
-                        c[3].round().clamp(0.0, 65535.0) as u16,
-                    ]
-                })
-                .collect(),
-        )
-    } else {
-        None
-    };
-    let weights = if attr_map.contains_key("WEIGHTS_0") {
-        let f = read_channel("WEIGHTS_0", 4)?;
-        Some(
-            f.chunks_exact(4)
-                .map(|c| [c[0], c[1], c[2], c[3]])
-                .collect(),
-        )
-    } else {
-        None
-    };
+    // 多组骨骼权重：JOINTS_n/WEIGHTS_n 必须成对（collect_skin_semantics 校验），
+    // 按 n 升序解码；整数 JOINTS 取整为 u16，归一化 WEIGHTS 已在 read_channel 缩放。
+    let skin_pairs = collect_skin_semantics(
+        attr_map,
+        &format!("mesh {mesh_idx} primitive {prim_idx} Draco 扩展 attributes"),
+    )?;
+    let mut skin_sets = Vec::with_capacity(skin_pairs.len());
+    for set_index in skin_pairs.keys().copied() {
+        let joint_name = format!("JOINTS_{set_index}");
+        let weight_name = format!("WEIGHTS_{set_index}");
+        let jf = read_channel(&joint_name, 4)?;
+        let wf = read_channel(&weight_name, 4)?;
+        let joints = joints_from_f32(&jf);
+        let weights = weights_from_f32(&wf);
+        let per_vertex = zip_skin_channels(
+            set_index,
+            joints,
+            weights,
+            &format!("mesh {mesh_idx} primitive {prim_idx}"),
+        )?;
+        skin_sets.push(DracoSkinSet {
+            set_index,
+            weights: per_vertex,
+        });
+    }
 
     // 索引：仅当 glTF 声明了 indices accessor 时取 Draco 面；非索引图元
     // （无 indices）由调用方按顶点顺序生成。
@@ -602,9 +621,166 @@ fn decode_draco_primitive(
         indices,
         normals,
         uvs,
-        joints,
-        weights,
+        skin_sets,
     })
+}
+
+/// 解析 `JOINTS_n`/`WEIGHTS_n` 语义名的后缀 n；不匹配（含裸 `JOINTS`）返回 None。
+fn skin_attr_suffix(name: &str, prefix: &str) -> Option<u32> {
+    let rest = name.strip_prefix(prefix)?;
+    if rest.is_empty() {
+        return None;
+    }
+    rest.parse::<u32>().ok()
+}
+
+/// 从 primitive `attributes`（普通 accessor 下标）或 Draco 扩展 `attributes`
+/// （Draco unique id）映射中收集成对的 `JOINTS_n`/`WEIGHTS_n` 引用。
+///
+/// glTF 规范：对任意 n，`JOINTS_n` 与 `WEIGHTS_n` 必须同时存在或同时缺失。
+/// 只出现一侧属于损坏资产，显式报错而不是静默丢权重；返回按 n 升序的
+/// `(joints_ref, weights_ref)`。
+fn collect_skin_semantics(
+    attrs: &serde_json::Map<String, Value>,
+    context: &str,
+) -> Result<BTreeMap<u32, (u64, u64)>> {
+    let mut pairs: BTreeMap<u32, (Option<u64>, Option<u64>)> = BTreeMap::new();
+    for (name, value) in attrs {
+        let Some(id) = value.as_u64() else {
+            return Err(AssetError::Format(format!(
+                "{context}: {name} 必须是整数 accessor/unique-id，实际为 {value}"
+            )));
+        };
+        if let Some(n) = skin_attr_suffix(name, "JOINTS_") {
+            pairs.entry(n).or_default().0 = Some(id);
+        } else if let Some(n) = skin_attr_suffix(name, "WEIGHTS_") {
+            pairs.entry(n).or_default().1 = Some(id);
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for (n, (joints, weights)) in pairs {
+        match (joints, weights) {
+            (Some(j), Some(w)) => {
+                out.insert(n, (j, w));
+            }
+            (None, Some(_)) => {
+                return Err(AssetError::Format(format!(
+                    "{context}: 声明了 WEIGHTS_{n} 但缺少成对的 JOINTS_{n}"
+                )));
+            }
+            (Some(_), None) => {
+                return Err(AssetError::Format(format!(
+                    "{context}: 声明了 JOINTS_{n} 但缺少成对的 WEIGHTS_{n}"
+                )));
+            }
+            (None, None) => unreachable!("BTreeMap 条目至少有一侧为 Some"),
+        }
+    }
+    Ok(out)
+}
+
+/// f32 通道（每顶点 4 分量）转 u16 关节索引：四舍五入并夹到 u16 范围。
+fn joints_from_f32(values: &[f32]) -> Vec<[u16; 4]> {
+    values
+        .chunks_exact(4)
+        .map(|c| {
+            [
+                c[0].round().clamp(0.0, 65535.0) as u16,
+                c[1].round().clamp(0.0, 65535.0) as u16,
+                c[2].round().clamp(0.0, 65535.0) as u16,
+                c[3].round().clamp(0.0, 65535.0) as u16,
+            ]
+        })
+        .collect()
+}
+
+/// f32 通道（每顶点 4 分量）转权重数组。
+fn weights_from_f32(values: &[f32]) -> Vec<[f32; 4]> {
+    values
+        .chunks_exact(4)
+        .map(|c| [c[0], c[1], c[2], c[3]])
+        .collect()
+}
+
+/// 把同一组的关节/权重通道按顶点 zip；两侧顶点数不一致属于损坏数据，
+/// 显式报错（旧实现静默 zip 截断，多组场景下更容易丢数据）。
+fn zip_skin_channels(
+    set_index: u32,
+    joints: Vec<[u16; 4]>,
+    weights: Vec<[f32; 4]>,
+    context: &str,
+) -> Result<Vec<SkinWeight>> {
+    if joints.len() != weights.len() {
+        return Err(AssetError::Format(format!(
+            "{context}: JOINTS_{set_index} 有 {} 个顶点而 WEIGHTS_{set_index} 有 {} 个，必须一致",
+            joints.len(),
+            weights.len()
+        )));
+    }
+    Ok(joints
+        .into_iter()
+        .zip(weights)
+        .map(|(joints, weights)| SkinWeight { joints, weights })
+        .collect())
+}
+
+/// 把解码出的权重组拆成第 0 组（`CpuMesh.skins`）与 n≥1 的额外组；
+/// 额外组按 `set_index` 升序（调用前已排序，这里再保险一次）。
+fn split_skin_sets(
+    mut sets: Vec<DracoSkinSet>,
+) -> (Vec<SkinWeight>, Vec<SkinWeightSet>) {
+    sets.sort_by_key(|s| s.set_index);
+    let mut first = Vec::new();
+    let mut extra = Vec::new();
+    for set in sets {
+        if set.set_index == 0 {
+            first = set.weights;
+        } else {
+            extra.push(SkinWeightSet {
+                set_index: set.set_index,
+                weights: set.weights,
+            });
+        }
+    }
+    (first, extra)
+}
+
+/// 普通（未压缩）图元：从 primitive `attributes` 的 accessor 下标读取全部
+/// `JOINTS_n`/`WEIGHTS_n`。第 0 组返回给 `CpuMesh.skins`，其余进
+/// `CpuMesh.extra_skin_sets`。
+fn read_accessor_skin_sets(
+    ctx: &GltfCtx,
+    attrs: &Value,
+    mesh_idx: usize,
+    prim_idx: usize,
+) -> Result<(Vec<SkinWeight>, Vec<SkinWeightSet>)> {
+    let context = format!("mesh {mesh_idx} primitive {prim_idx}");
+    let Some(obj) = attrs.as_object() else {
+        return Err(AssetError::Format(format!(
+            "{context}: attributes 不是 JSON 对象"
+        )));
+    };
+    let pairs = collect_skin_semantics(obj, &context)?;
+    let mut first = Vec::new();
+    let mut extra = Vec::new();
+    for (set_index, (joint_acc, weight_acc)) in pairs {
+        let joints = ctx.read_joints(
+            joint_acc as usize,
+            &format!("JOINTS_{set_index}"),
+        )?;
+        let weights = ctx.read_vec4_f32(weight_acc as usize)?;
+        let per_vertex = zip_skin_channels(set_index, joints, weights, &context)?;
+        if set_index == 0 {
+            first = per_vertex;
+        } else {
+            extra.push(SkinWeightSet {
+                set_index,
+                weights: per_vertex,
+            });
+        }
+    }
+    Ok((first, extra))
 }
 
 /// 解析 images[]：bufferView / data URI / 外部相对 URI（需 `resolve`）；
@@ -1218,14 +1394,55 @@ impl<'a> GltfCtx<'a> {
             .ok_or_else(|| AssetError::Unsupported("accessor 无 bufferView（sparse 不支持）".into()))?
             as usize;
         let bv = self.buffer_view(bv_idx)?;
-        let buf_idx = bv.get("buffer").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let buf = self
-            .buffers
-            .get(buf_idx)
-            .ok_or_else(|| AssetError::Format(format!("buffer {buf_idx} 不存在")))?;
 
+        // meshopt 无回退压缩视图：压缩数据在扩展自带 buffer 中，先解压成完整
+        // bufferView 字节（bv 自身的 byteOffset/byteLength 描述的是回退布局，
+        // 无回退时对解压结果无意义，解压后偏移从 0 开始）。有回退（bv.buffer
+        // 存在）时走下面的普通路径，扩展被忽略。
+        let mut ext_params: Option<meshopt_codec::MeshoptParams> = None;
+        let mut decoded: Option<Vec<u8>> = None;
+        if let Some((ext_name, ext)) = meshopt_codec::extension_value(bv) {
+            if bv.get("buffer").is_none() {
+                let params = meshopt_codec::parse_params(ext_name, ext, bv_idx)?;
+                let cbuf = self.buffers.get(params.buffer).ok_or_else(|| {
+                    AssetError::Format(format!(
+                        "bufferView {bv_idx} {ext_name}: 压缩数据所在 buffer {} 不存在",
+                        params.buffer
+                    ))
+                })?;
+                let cstart = params.byte_offset;
+                let cend = cstart.checked_add(params.byte_length).ok_or_else(|| {
+                    AssetError::Format(format!("bufferView {bv_idx} 压缩数据偏移溢出"))
+                })?;
+                if cend > cbuf.len() {
+                    return Err(AssetError::Format(format!(
+                        "bufferView {bv_idx} {ext_name}: 压缩数据越界（off={cstart}, len={}, buffer={}",
+                        params.byte_length,
+                        cbuf.len()
+                    )));
+                }
+                let raw = &cbuf[cstart..cend];
+                decoded = Some(meshopt_codec::decode(
+                    &params, raw, bv_idx, ext_name,
+                )?);
+                ext_params = Some(params);
+            }
+        }
+
+        // 数据源：解压字节（无回退）或原始 buffer 切片（普通/有回退）。
         let bv_off = bv.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let bv_len = bv.get("byteLength").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let (source, effective_off, effective_len) = if let Some(d) = &decoded {
+            (d.as_slice(), 0usize, d.len())
+        } else {
+            let buf_idx = bv.get("buffer").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let buf = self
+                .buffers
+                .get(buf_idx)
+                .ok_or_else(|| AssetError::Format(format!("buffer {buf_idx} 不存在")))?;
+            (buf.as_slice(), bv_off, bv_len)
+        };
+
         let acc_off = acc.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let count = acc
             .get("count")
@@ -1241,15 +1458,49 @@ impl<'a> GltfCtx<'a> {
             .ok_or_else(|| AssetError::Format("accessor 缺 type".into()))?;
         let comps = type_components(type_str)?;
         let comp_size = component_size(comp_type)?;
-        let stride = bv
-            .get("byteStride")
-            .and_then(Value::as_u64)
-            .map(|s| s as usize)
-            .unwrap_or(comp_size * comps);
+
+        // 解压视图的步长以扩展 byteStride 为准（父 bufferView 若也声明了
+        // byteStride，规范要求二者一致）；普通视图沿用父 byteStride/元素大小。
+        let stride = if let Some(p) = &ext_params {
+            if let Some(parent_stride) = bv.get("byteStride").and_then(Value::as_u64) {
+                if parent_stride as usize != p.byte_stride {
+                    return Err(AssetError::Format(format!(
+                        "accessor {acc_idx}: bufferView byteStride={parent_stride} 与 meshopt 扩展 byteStride={} 不一致",
+                        p.byte_stride
+                    )));
+                }
+            }
+            p.byte_stride
+        } else {
+            bv.get("byteStride")
+                .and_then(Value::as_u64)
+                .map(|s| s as usize)
+                .unwrap_or(comp_size * comps)
+        };
         let normalized = acc
             .get("normalized")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+
+        // 解压视图的 accessor count / 索引元素宽度必须与扩展一致。
+        if let Some(p) = &ext_params {
+            if count != p.count {
+                return Err(AssetError::Format(format!(
+                    "accessor {acc_idx} count={count} 与 meshopt 扩展 count={} 不一致",
+                    p.count
+                )));
+            }
+            if matches!(
+                p.mode,
+                meshopt_codec::MeshoptMode::Indices | meshopt_codec::MeshoptMode::Triangles
+            ) && comp_size != p.byte_stride
+            {
+                return Err(AssetError::Format(format!(
+                    "accessor {acc_idx} 索引组件大小 {comp_size} 与 meshopt byteStride={} 不一致",
+                    p.byte_stride
+                )));
+            }
+        }
 
         let elem = comp_size
             .checked_mul(comps)
@@ -1268,18 +1519,18 @@ impl<'a> GltfCtx<'a> {
                 .and_then(|v| v.checked_add(elem))
                 .ok_or_else(|| AssetError::Format("accessor 跨度溢出".into()))?
         };
-        let base = bv_off + acc_off;
-        if base + span > buf.len() || acc_off + span > bv_len {
+        let base = effective_off + acc_off;
+        if base + span > source.len() || acc_off + span > effective_len {
             return Err(AssetError::Format(format!(
-                "accessor {acc_idx} 数据越界（base={base}, span={span}, buf={}, bv_len={bv_len}, acc_off={acc_off}）",
-                buf.len()
+                "accessor {acc_idx} 数据越界（base={base}, span={span}, source={}, bv_len={effective_len}, acc_off={acc_off}）",
+                source.len()
             )));
         }
         // 拷贝成紧凑的逐元素字节，避免 stride 干扰。
         let mut compact = Vec::with_capacity(count * comp_size * comps);
         for i in 0..count {
             let s = base + i * stride;
-            compact.extend_from_slice(&buf[s..s + comp_size * comps]);
+            compact.extend_from_slice(&source[s..s + comp_size * comps]);
         }
         Ok((compact, count, comps, comp_type, normalized))
     }
@@ -1413,10 +1664,16 @@ impl<'a> GltfCtx<'a> {
         Ok(out)
     }
 
-    fn read_joints(&self, acc_idx: usize) -> Result<Vec<[u16; 4]>> {
+    fn read_joints(
+        &self,
+        acc_idx: usize,
+        semantic: &str,
+    ) -> Result<Vec<[u16; 4]>> {
         let (bytes, count, comps, ct, _norm) = self.accessor_bytes(acc_idx)?;
         if comps != 4 {
-            return Err(AssetError::Unsupported("JOINTS_0 必须是 VEC4".into()));
+            return Err(AssetError::Unsupported(format!(
+                "{semantic} 必须是 VEC4（实际组件数 {comps}）"
+            )));
         }
         let esize = component_size(ct)?;
         let mut out = Vec::with_capacity(count);
@@ -1429,7 +1686,7 @@ impl<'a> GltfCtx<'a> {
                     CT_USHORT => u16::from_le_bytes([bytes[o], bytes[o + 1]]),
                     _ => {
                         return Err(AssetError::Unsupported(format!(
-                            "JOINTS componentType {ct} 不支持"
+                            "{semantic} componentType {ct} 不支持（仅 u8/u16）"
                         )))
                     }
                 };
@@ -2216,5 +2473,108 @@ mod tests {
             flat[4 + r] = 0.0;
         }
         assert!(decompose_matrix_trs(&flat).is_err(), "零缩放列必须报错");
+    }
+
+    // ---- 多组骨骼权重（JOINTS_n/WEIGHTS_n）解析 ----
+
+    #[test]
+    fn skin_attr_suffix_parses_index_and_rejects_other_names() {
+        assert_eq!(skin_attr_suffix("JOINTS_0", "JOINTS_"), Some(0));
+        assert_eq!(skin_attr_suffix("WEIGHTS_12", "WEIGHTS_"), Some(12));
+        // 裸 JOINTS（无下划线后缀）不是合法语义名。
+        assert_eq!(skin_attr_suffix("JOINTS", "JOINTS_"), None);
+        // 非数字后缀 / 其它语义不匹配。
+        assert_eq!(skin_attr_suffix("JOINTS_X", "JOINTS_"), None);
+        assert_eq!(skin_attr_suffix("POSITION", "JOINTS_"), None);
+        assert_eq!(skin_attr_suffix("TEXCOORD_1", "JOINTS_"), None);
+    }
+
+    #[test]
+    fn collect_skin_semantics_pairs_and_sorts_by_set_index() {
+        // 故意打乱 JSON 插入顺序，结果必须按 n 升序且 JOINTS/WEIGHTS 配对。
+        let attrs = serde_json::json!({
+            "POSITION": 0,
+            "WEIGHTS_1": 5,
+            "JOINTS_1": 4,
+            "JOINTS_0": 2,
+            "WEIGHTS_0": 3,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let pairs = collect_skin_semantics(&attrs, "mesh 0 prim 0").unwrap();
+        assert_eq!(pairs.keys().copied().collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(pairs[&0], (2, 3));
+        assert_eq!(pairs[&1], (4, 5));
+    }
+
+    #[test]
+    fn collect_skin_semantics_rejects_unpaired_joints_or_weights() {
+        // 只有 JOINTS_2，缺 WEIGHTS_2：glTF 规范要求成对，必须显式报错。
+        let joints_only = serde_json::json!({"JOINTS_2": 1})
+            .as_object()
+            .unwrap()
+            .clone();
+        let err = collect_skin_semantics(&joints_only, "ctx")
+            .expect_err("缺 WEIGHTS_2 必须报错");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("WEIGHTS_2") && msg.contains("JOINTS_2"),
+            "错误应点名缺失的成对属性，实际：{msg}"
+        );
+
+        // 只有 WEIGHTS_3，缺 JOINTS_3。
+        let weights_only = serde_json::json!({"WEIGHTS_3": 1})
+            .as_object()
+            .unwrap()
+            .clone();
+        let err = collect_skin_semantics(&weights_only, "ctx")
+            .expect_err("缺 JOINTS_3 必须报错");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("JOINTS_3") && msg.contains("WEIGHTS_3"),
+            "错误应点名缺失的成对属性，实际：{msg}"
+        );
+    }
+
+    #[test]
+    fn zip_skin_channels_pairs_and_rejects_count_mismatch() {
+        let joints = vec![[1u16, 2, 0, 0], [3, 4, 0, 0]];
+        let weights = vec![[0.5f32, 0.5, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]];
+        let out = zip_skin_channels(0, joints.clone(), weights.clone(), "ctx")
+            .expect("等长通道应 zip 成功");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].joints, [1, 2, 0, 0]);
+        assert!((out[0].weights[1] - 0.5).abs() < 1e-6);
+        assert_eq!(out[1].joints, [3, 4, 0, 0]);
+
+        // 顶点数不一致（旧实现静默截断）必须显式报错。
+        let bad_joints = vec![[0u16; 4]; 2];
+        let bad_weights = vec![[0f32; 4]; 3];
+        let err = zip_skin_channels(1, bad_joints, bad_weights, "mesh 0 prim 0")
+            .expect_err("JOINTS/WEIGHTS 顶点数不一致必须报错");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("JOINTS_1") && msg.contains("WEIGHTS_1"),
+            "错误应点名组号，实际：{msg}"
+        );
+    }
+
+    #[test]
+    fn split_skin_sets_separates_zero_and_sorts_extra() {
+        let mk = |n: u32| DracoSkinSet {
+            set_index: n,
+            weights: vec![SkinWeight::default()],
+        };
+        // 乱序输入（模拟 Draco 流属性顺序）。
+        let (first, extra) = split_skin_sets(vec![mk(2), mk(0), mk(1)]);
+        assert_eq!(first.len(), 1, "第 0 组应进入 skins");
+        assert_eq!(
+            extra.iter().map(|s| s.set_index).collect::<Vec<_>>(),
+            vec![1, 2],
+            "额外组必须按 n 升序"
+        );
+        assert_eq!(extra[0].weights.len(), 1);
     }
 }

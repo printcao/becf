@@ -1941,6 +1941,7 @@ mod tests {
             uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
             indices: vec![0, 1, 2],
             skins: Vec::new(),
+            extra_skin_sets: Vec::new(),
         }
     }
 

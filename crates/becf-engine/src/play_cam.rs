@@ -68,6 +68,17 @@ impl PlayCam {
         }
     }
 
+    /// 外部（父级移动/层级变化）同步世界姿态：只覆盖 eye/yaw/pitch，
+    /// **保留速度阻尼 `vel`**（父级平移不产生相机自身的飞行速度）。
+    ///
+    /// 用于带父级的主相机：每帧输入前按当前父链世界变换把实体世界位姿同步进来，
+    /// 父级移动时相机保持局部偏移、自然跟随（见 [`local_pose_from_world`]）。
+    pub fn sync_world_pose(&mut self, eye: [f32; 3], yaw: f32, pitch: f32) {
+        self.eye = sanitize_eye(eye);
+        self.yaw = if yaw.is_finite() { yaw } else { 0.0 };
+        self.pitch = clamp_pitch(pitch);
+    }
+
     /// 由"眼点 + 前向"构造（`CameraView::forward()` 是 `from_entity` 的正向，这里是反解）。
     /// 用于首帧从任意 `CameraView` 同步；与 [`PlayCam::forward`] 互为逆运算。
     pub fn from_eye_forward(eye: [f32; 3], forward: [f32; 3]) -> Self {
@@ -228,6 +239,43 @@ fn sanitize_eye(e: [f32; 3]) -> [f32; 3] {
     } else {
         [0.0, 3.0, 9.6]
     }
+}
+
+/// 把自由相机的**世界**眼点/yaw 换算成相对父级世界变换的**局部** pos/yaw。
+///
+/// 带父级的主相机实体：`EntityWorld::world_transform` 沿父链合成
+/// （`world = parent_world + R(parent_yaw)·(local·parent_scale)`，`world_yaw = parent_yaw + local_yaw`），
+/// 渲染/`active_scene_camera` 读到的是世界值；自由相机在世界空间积分，写回时必须逆变换，
+/// 否则父级 yaw/scale 会被重复叠加。公式与 `EntityWorld::world_transform`、
+/// `SceneRuntime::world_to_local` 完全一致（父级只绕 Y；缩放按父空间，0 缩放按 1e-6 兜底）。
+///
+/// `parent_world` 为**直接父实体**的 `(世界位置, 世界 yaw, 世界缩放)`（整链累积值）。
+/// 返回 `(局部 pos, 局部 yaw)`；pitch 是相机组件上的局部俯仰，不随父级 Y 旋转改变，由调用方直接写。
+pub fn local_pose_from_world(
+    parent_world: ([f32; 3], f32, [f32; 3]),
+    world_eye: [f32; 3],
+    world_yaw: f32,
+) -> ([f32; 3], f32) {
+    let (pp, py, ps) = parent_world;
+    let (sy, cy) = py.sin_cos();
+    let d = [
+        world_eye[0] - pp[0],
+        world_eye[1] - pp[1],
+        world_eye[2] - pp[2],
+    ];
+    // 逆旋转 R(-py) 再除父级世界缩放（与 SceneRuntime::world_to_local 同式）。
+    let inv = |k: usize| -> f32 {
+        let s = if ps[k].abs() < 1e-6 { 1e-6 } else { ps[k] };
+        match k {
+            1 => d[1] / s,
+            0 => (cy * d[0] - sy * d[2]) / s,
+            _ => (sy * d[0] + cy * d[2]) / s,
+        }
+    };
+    let local_pos = [inv(0), inv(1), inv(2)];
+    // yaw 沿父链相加，逆运算直接相减（不做 2π 归一：sin/cos 周期等价，且与 world_to_local 一致）。
+    let local_yaw = world_yaw - py;
+    (local_pos, local_yaw)
 }
 
 #[cfg(test)]
@@ -441,5 +489,113 @@ mod tests {
         // 下一帧无位移 → 不再变化。
         assert!(!c.update(dt(), &i, true));
         assert_eq!(c.yaw, yaw1);
+    }
+
+    #[test]
+    fn parented_camera_world_local_round_trip_matches_entity_world_transform() {
+        use crate::entity::{EntityKind, EntityWorld};
+        let mut w = EntityWorld::new("t");
+        let parent = w.insert("Rig", "Rig", EntityKind::Group);
+        let cam = w.insert("Main Camera", "Camera", EntityKind::Group);
+        {
+            let p = w.get_mut(parent).unwrap();
+            p.transform.pos = [10.0, 0.0, 0.0];
+            p.transform.yaw = std::f32::consts::FRAC_PI_2;
+            p.transform.scale = [2.0, 1.0, 2.0];
+            let c = w.get_mut(cam).unwrap();
+            c.transform.pos = [1.0, 2.0, 3.0];
+            c.transform.yaw = 0.3;
+            c.cameras.push(crate::entity::CameraComp::default());
+        }
+        w.set_parent(cam, Some(parent));
+
+        let (wpos, wyaw, _) = w.world_transform(cam).unwrap();
+        let (pp, py, ps) = w.world_transform(parent).unwrap();
+        let (lp, ly) = local_pose_from_world((pp, py, ps), wpos, wyaw);
+        let e = w.get(cam).unwrap();
+        assert!((lp[0] - e.transform.pos[0]).abs() < 1e-5, "lp={lp:?}");
+        assert!((lp[1] - e.transform.pos[1]).abs() < 1e-5, "lp={lp:?}");
+        assert!((lp[2] - e.transform.pos[2]).abs() < 1e-5, "lp={lp:?}");
+        assert!((ly - e.transform.yaw).abs() < 1e-5, "ly={ly}");
+
+        // 自由相机在世界空间飞 1s，逆变换写回局部后，实体世界变换精确等于自由相机位姿。
+        let mut pc = PlayCam::new(wpos, wyaw, 0.0);
+        let mut inp = Input::new();
+        inp.press(Key::W);
+        for _ in 0..60 {
+            pc.update(dt(), &inp, true);
+        }
+        let (new_local, new_yaw) = local_pose_from_world((pp, py, ps), pc.eye, pc.yaw);
+        {
+            let e = w.get_mut(cam).unwrap();
+            e.transform.pos = new_local;
+            e.transform.yaw = new_yaw;
+        }
+        let (got_pos, got_yaw, _) = w.world_transform(cam).unwrap();
+        assert!(
+            (got_pos[0] - pc.eye[0]).abs() < 1e-4
+                && (got_pos[1] - pc.eye[1]).abs() < 1e-4
+                && (got_pos[2] - pc.eye[2]).abs() < 1e-4,
+            "got={got_pos:?} want={:?}",
+            pc.eye
+        );
+        assert!((got_yaw - pc.yaw).abs() < 1e-4, "got_yaw={got_yaw} want={}", pc.yaw);
+    }
+
+    #[test]
+    fn moving_parent_is_followed_when_local_offset_preserved() {
+        use crate::entity::{EntityKind, EntityWorld};
+        let mut w = EntityWorld::new("t");
+        let parent = w.insert("Rig", "Rig", EntityKind::Group);
+        let cam = w.insert("Main Camera", "Camera", EntityKind::Group);
+        w.get_mut(cam).unwrap().transform.pos = [1.0, 2.0, 3.0];
+        w.set_parent(cam, Some(parent));
+        let local0 = w.get(cam).unwrap().transform.pos;
+
+        // 父级平移 + 旋转，子局部不变：相机世界位姿随父级改变。
+        {
+            let p = w.get_mut(parent).unwrap();
+            p.transform.pos = [5.0, 0.0, -2.0];
+            p.transform.yaw = std::f32::consts::FRAC_PI_2;
+        }
+        let (w1, y1, _) = w.world_transform(cam).unwrap();
+        // 父 yaw=90°：子局部 (1,2,3) → 世界偏移 (3,2,-1)，再加父位置 (5,0,-2)。
+        assert!((w1[0] - 8.0).abs() < 1e-5, "w1={w1:?}");
+        assert!((w1[1] - 2.0).abs() < 1e-5, "w1={w1:?}");
+        assert!((w1[2] + 3.0).abs() < 1e-5, "w1={w1:?}");
+        assert!((y1 - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+
+        // 用新父级世界变换逆算，仍还原同一局部偏移（跟随语义：父动子随，局部不被改写）。
+        let (pp, py, ps) = w.world_transform(parent).unwrap();
+        let (lp, ly) = local_pose_from_world((pp, py, ps), w1, y1);
+        assert!((lp[0] - local0[0]).abs() < 1e-5, "lp={lp:?}");
+        assert!((lp[1] - local0[1]).abs() < 1e-5, "lp={lp:?}");
+        assert!((lp[2] - local0[2]).abs() < 1e-5, "lp={lp:?}");
+        assert!(ly.abs() < 1e-5, "ly={ly}");
+    }
+
+    #[test]
+    fn sync_world_pose_keeps_damping_velocity_and_sanitizes() {
+        let mut c = PlayCam::new([0.0, 5.0, 10.0], std::f32::consts::PI, 0.0);
+        let mut inp = Input::new();
+        inp.press(Key::W);
+        for _ in 0..10 {
+            c.update(dt(), &inp, true);
+        }
+        let vel = c.vel;
+        assert!(vel[2] < 0.0, "W 应产生 -Z 速度：{vel:?}");
+
+        // 父级移动后外部同步世界姿态：eye/yaw/pitch 更新，速度阻尼保留。
+        c.sync_world_pose([1.0, 2.0, 3.0], 0.5, 0.1);
+        assert_eq!(c.eye, [1.0, 2.0, 3.0]);
+        assert!((c.yaw - 0.5).abs() < 1e-6);
+        assert!((c.pitch - 0.1).abs() < 1e-6);
+        assert_eq!(c.vel, vel);
+
+        // NaN/坏值不把状态写坏。
+        c.sync_world_pose([f32::NAN, 0.0, 0.0], f32::NAN, f32::NAN);
+        assert_eq!(c.eye, [0.0, 3.0, 9.6]);
+        assert_eq!(c.yaw, 0.0);
+        assert_eq!(c.pitch, 0.0);
     }
 }

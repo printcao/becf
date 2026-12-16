@@ -46,8 +46,43 @@ pub use gl_fixed::GlFixedRaster;
 #[cfg(feature = "vk")]
 pub use vk_stream::VkStream;
 pub use scene_gl::{GpuLight, GpuMaterial, GpuMesh, SceneGl, SceneStats, ShadowQuality};
-pub use scene_ocean::{OceanParams, OceanScene, OceanStats, OceanToggles};
+pub use scene_ocean::{AoParams, OceanParams, OceanScene, OceanStats, OceanToggles};
 pub use render_log::{frame_stats, gl_info, shader_log};
+
+// ── 环境光遮蔽 / 程序化表面 全局能力覆盖（`render.ao.*` / `render.surface.enabled`）──
+//
+// 由 `becf-engine::caps::apply_runtime_overrides` 每帧写入（能力面板值或配置文件值）；
+// 未写入时取默认：AO 开、强度 1.0；程序化表面开。引擎侧 `scene_gpu::ocean_params`
+// 把 AO 值填进 `OceanParams::ao`，`scene_gl` 在片元着色器里读表面能力位。
+static AO_CAP_ENABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+/// f32 位模式：0x3F80_0000 = 1.0。
+static AO_CAP_STRENGTH_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0x3F80_0000);
+static SURFACE_CAP_ENABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// `render.ao.enabled` / `render.ao.strength` 面板值 → GPU 运行时（强度钳到 [0,1]）。
+pub fn set_ao_cap(enabled: bool, strength: f32) {
+    AO_CAP_ENABLED.store(if enabled { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+    let s = if strength.is_nan() { 0.0 } else { strength.clamp(0.0, 1.0) };
+    AO_CAP_STRENGTH_BITS.store(s.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 当前 AO 能力值 `(enabled, strength)`。
+pub fn ao_cap() -> (bool, f32) {
+    let en = AO_CAP_ENABLED.load(std::sync::atomic::Ordering::Relaxed) != 0;
+    let s = f32::from_bits(AO_CAP_STRENGTH_BITS.load(std::sync::atomic::Ordering::Relaxed));
+    (en, s)
+}
+
+/// `render.surface.enabled` 面板值 → GPU 运行时（scene_gl 片元着色器按它决定是否做表面调制）。
+pub fn set_surface_cap(enabled: bool) {
+    SURFACE_CAP_ENABLED.store(if enabled { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 当前程序化表面能力位（默认开）。
+pub fn surface_cap() -> bool {
+    SURFACE_CAP_ENABLED.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
 
 // ── 纹理过滤全局覆盖（`render.tex_filter` 能力 → GPU 采样器闭环）──────────────
 //

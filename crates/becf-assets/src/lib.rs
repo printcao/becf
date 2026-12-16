@@ -24,7 +24,7 @@ pub use bf::{BfVolume, SegKind, SegmentMeta, BfWriter, FLAG_ENCRYPTED, FLAG_OBFU
 pub use import::{
     load_glb_full, load_model_file, load_texture_file, parse_glb_clips_mapped, parse_glb_rig,
     AnimationInfo, AssetStats, CpuMesh, EmbeddedImage, GlbImport, MeshBinding, PbrMaterial, SkinInfo,
-    SkinWeight, Texture,
+    SkinWeight, SkinWeightSet, Texture,
 };
 pub use material::materials_json;
 pub use segment_index::{SegmentIndex, VolumeIndex};

@@ -194,46 +194,86 @@ impl LevelGame {
 
     /// Play 已启动后：无脚本接管相机时，用内置自由相机驱动场景主相机实体。
     ///
-    /// * 门控：`free_cam_allowed(game_view, 正交相机, 活跃脚本数, BECF_PLAY_CAM=0)`；
-    /// * 首帧从主相机实体同步（`Transform.pos/yaw` + `CameraComp.pitch`，与
-    ///   `CameraView::from_entity` 同一数据源）；之后每帧 `PlayCam::update` 吃输入
-    ///   并把 `eye/yaw/pitch` 写回实体——`current_camera()` / 音频 / 水面相机参数自动跟随；
+    /// * 门控：`free_cam_allowed(game_view, 正交相机, 活跃脚本数, BECF_PLAY_CAM=0,
+    ///   BECF_PLAY_CAM=1)`；默认仅在无活跃脚本时启用，`BECF_PLAY_CAM=1` 可在有脚本时
+    ///   强制接管（正常 Play/运行模式下覆盖脚本侧/宿主已有相机路径）；
+    /// * 首帧从主相机实体的**世界变换**同步（`world_transform` 的世界 pos/yaw +
+    ///   `CameraComp.pitch`，与 `active_scene_camera`/`CameraView::from_entity` 同一数据源）；
+    ///   之后每帧 `PlayCam::update` 吃输入，把世界 `eye/yaw/pitch` 写回实体——
+    ///   `current_camera()` / 音频 / 水面相机参数自动跟随；
+    /// * **带父级的主相机**：写回时用直接父级世界变换把世界 pos/yaw 逆换算成局部
+    ///   （`play_cam::local_pose_from_world`，与 `EntityWorld::world_transform` /
+    ///   `SceneRuntime::world_to_local` 同公式），父级 yaw/scale 不被重复叠加；
+    ///   每帧输入前先按当前父链同步世界姿态，父级移动/旋转时相机保持局部偏移、跟随父级；
     /// * 视角操作口径同编辑器 Scene 导航（见 `play_cam` 模块头注释）；
     /// * `BECF_PLAY_CAM_LOG=1` 时打 `[play-cam] f=… eye=… yaw=… pitch=…` 诊断行。
     fn update_free_camera(&mut self, ctx: &FrameCtx, game_view: bool) {
+        let env_disabled = env_off("BECF_PLAY_CAM");
+        let env_force = env_force_on("BECF_PLAY_CAM");
         if !free_cam_allowed(
             game_view,
             scene_ortho_half_h(&self.rt).is_some(),
             self.rt.live_script_count(),
-            env_off("BECF_PLAY_CAM"),
+            env_disabled,
+            env_force,
         ) {
             self.free_cam_ready = false;
             return;
         }
-        let (cam_id, cam_idx) = {
+        // 解析活动主相机实体（选择规则与 active_scene_camera 一致）。
+        let (cam_id, cam_idx, parent_id) = {
             let world = &self.rt.model.world;
             let Some(view) = active_scene_camera(world) else {
                 self.free_cam_ready = false;
                 return;
             };
-            // 只写回根实体（子实体带父 yaw/scale，世界↔局部换算不在本控制器口径内）。
-            if world.get(view.entity).map_or(true, |e| e.parent.is_some()) {
-                self.free_cam_ready = false;
-                return;
-            }
-            (view.entity, view.index)
+            let parent = world.get(view.entity).and_then(|e| e.parent);
+            (view.entity, view.index, parent)
+        };
+        // 直接父级的世界变换（整链累积）。父链损坏（父实体缺失/层级过深）时不把世界
+        // 坐标误写进子级局部，复位 ready，等下一帧父链恢复后重新同步。
+        let parent_world = match parent_id {
+            Some(p) => match self.rt.world_transform(p) {
+                Some(pw) => Some(pw),
+                None => {
+                    self.free_cam_ready = false;
+                    return;
+                }
+            },
+            None => None,
         };
         if !self.free_cam_ready {
-            let (pos, yaw, pitch) = match self.rt.model.world.get(cam_id) {
-                Some(e) => (
-                    e.transform.pos,
-                    e.transform.yaw,
-                    e.cameras.get(cam_idx).map_or(0.0, |c| c.pitch),
-                ),
-                None => return,
+            // 首帧：world_transform 已含父链（根实体即局部值）；pitch 是相机组件上的
+            // 局部俯仰，父级只绕 Y，不影响 pitch。
+            let sync = {
+                let world = &self.rt.model.world;
+                let Some(e) = world.get(cam_id) else {
+                    return;
+                };
+                let (wpos, wyaw, _) = world
+                    .world_transform(cam_id)
+                    .unwrap_or((e.transform.pos, e.transform.yaw, e.transform.scale));
+                let pitch = e.cameras.get(cam_idx).map_or(0.0, |c| c.pitch);
+                (wpos, wyaw, pitch)
             };
-            self.free_cam = crate::play_cam::PlayCam::new(pos, yaw, pitch);
+            self.free_cam = crate::play_cam::PlayCam::new(sync.0, sync.1, sync.2);
             self.free_cam_ready = true;
+        } else if parent_id.is_some() {
+            // 带父级：脚本/物理可能在本帧之前移动了父级。按当前父链把世界位姿同步进
+            // PlayCam（保留速度阻尼），使相机维持局部偏移、跟随父级移动/旋转，再吃输入。
+            let sync = {
+                let world = &self.rt.model.world;
+                let pitch = world
+                    .get(cam_id)
+                    .and_then(|e| e.cameras.get(cam_idx))
+                    .map_or(0.0, |c| c.pitch);
+                world
+                    .world_transform(cam_id)
+                    .map(|(p, y, _)| (p, y, pitch))
+            };
+            if let Some((wpos, wyaw, pitch)) = sync {
+                self.free_cam.sync_world_pose(wpos, wyaw, pitch);
+            }
         }
         // 正式包（Host）：play.rs 已锁定并隐藏光标，`mouse_delta` 来自原始设备位移，
         // 鼠标动即转视角；编辑器 Game 视图（未抓取光标时）沿用"按住右键转视角"约定。
@@ -247,8 +287,16 @@ impl LevelGame {
         let changed = self.free_cam.update(dt, ctx.input, allow_look);
         let cam = self.free_cam;
         if let Some(e) = self.rt.model.world.get_mut(cam_id) {
-            e.transform.pos = cam.eye;
-            e.transform.yaw = cam.yaw;
+            if let Some(pw) = parent_world {
+                // 世界空间积分结果逆变换回父级局部，父级 yaw/scale 不被重复叠加。
+                let (local_pos, local_yaw) =
+                    crate::play_cam::local_pose_from_world(pw, cam.eye, cam.yaw);
+                e.transform.pos = local_pos;
+                e.transform.yaw = local_yaw;
+            } else {
+                e.transform.pos = cam.eye;
+                e.transform.yaw = cam.yaw;
+            }
             if let Some(c) = e.cameras.get_mut(cam_idx) {
                 c.pitch = crate::entity::CameraComp::clamp_pitch(cam.pitch);
             }
@@ -340,6 +388,22 @@ fn env_off(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// `BECF_PLAY_CAM=1/on/true/yes` 显式强制启用（有脚本也接管）；与 [`env_off`] 同口径。
+fn env_force_on(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .as_deref()
+        .map_or(false, parse_force_flag)
+}
+
+/// 强制开关值解析（纯函数，便于单测）：`1/on/true/yes`（大小写/首尾空白不敏感）为真。
+fn parse_force_flag(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "1" | "on" | "true" | "yes"
+    )
+}
+
 /// 内置自由相机启用判定（纯函数，便于单测）。
 ///
 /// 2026-12-16 晚：正式版 `E:\海岸\真实水面.exe` 双击后视角完全不能动——`ocean.bscene`
@@ -348,8 +412,24 @@ fn env_off(name: &str) -> bool {
 /// 且非 2D 正交相机（正交相机由 `camera2d` 跟随/边界驱动）时**，内置自由相机才生效；
 /// 有脚本（如 `main.bscene` 的 `cruise.becf` 每帧 `set_component("Main Camera", …)`）
 /// 时脚本全权接管，内置控制器让位。`BECF_PLAY_CAM=0` 可显式关（对比取证用）。
-fn free_cam_allowed(game_view: bool, ortho: bool, live_scripts: usize, env_disabled: bool) -> bool {
-    game_view && !ortho && live_scripts == 0 && !env_disabled
+///
+/// 2026-12-16 第二轮（round5）：`BECF_PLAY_CAM=1` 强制启用——正常 Play/运行模式下即使
+/// `live_script_count()>0`（脚本侧/宿主已启用内置相机或已有相机路径），也强制走自由相机
+/// 写回。结构性门控（非 Game 视图、2D 正交、显式 `=0` 关闭）仍然优先，不被 force 覆盖。
+fn free_cam_allowed(
+    game_view: bool,
+    ortho: bool,
+    live_scripts: usize,
+    env_disabled: bool,
+    env_force: bool,
+) -> bool {
+    if !game_view || ortho || env_disabled {
+        return false;
+    }
+    if env_force {
+        return true;
+    }
+    live_scripts == 0
 }
 
 impl Game for LevelGame {
@@ -642,7 +722,7 @@ impl Game for LevelGame {
 
 #[cfg(test)]
 mod tests {
-    use super::{draws_game_world, free_cam_allowed, viewport_aspect};
+    use super::{draws_game_world, free_cam_allowed, parse_force_flag, viewport_aspect};
     use becf_core::math::Rect;
     use crate::game::WorldSource;
 
@@ -695,14 +775,35 @@ mod tests {
     #[test]
     fn free_cam_gate_semantics() {
         // 海岸正式包（Host + 无脚本 + 透视相机）→ 内置自由相机生效。
-        assert!(free_cam_allowed(true, false, 0, false));
-        // 场景有脚本（如 main.bscene 的 cruise.becf 驱动相机）→ 脚本接管，内置让位。
-        assert!(!free_cam_allowed(true, false, 1, false));
-        // 2D 正交相机由 camera2d 跟随/边界驱动 → 不抢。
-        assert!(!free_cam_allowed(true, true, 0, false));
-        // 非游戏视图（Scene / Preview）不消费游戏输入。
-        assert!(!free_cam_allowed(false, false, 0, false));
+        assert!(free_cam_allowed(true, false, 0, false, false));
+        // 场景有脚本（如 main.bscene 的 cruise.becf 驱动相机）→ 默认脚本接管，内置让位。
+        assert!(!free_cam_allowed(true, false, 1, false, false));
+        assert!(!free_cam_allowed(true, false, 3, false, false));
+        // BECF_PLAY_CAM=1：有脚本也强制启用（正常 Play 下覆盖脚本/宿主已有相机路径）。
+        assert!(free_cam_allowed(true, false, 1, false, true));
+        assert!(free_cam_allowed(true, false, 9, false, true));
+        // 显式关闭（=0）优先于强制；同一变量不会同时为 0/1，这里钉死优先级。
+        assert!(!free_cam_allowed(true, false, 0, true, true));
+        assert!(!free_cam_allowed(true, false, 2, true, true));
+        // 2D 正交相机由 camera2d 跟随/边界驱动 → 即使强制也不抢。
+        assert!(!free_cam_allowed(true, true, 0, false, false));
+        assert!(!free_cam_allowed(true, true, 1, false, true));
+        // 非游戏视图（Scene / Preview）不消费游戏输入，强制也不启用。
+        assert!(!free_cam_allowed(false, false, 0, false, false));
+        assert!(!free_cam_allowed(false, false, 1, false, true));
         // BECF_PLAY_CAM=0 显式关闭（对比取证用）。
-        assert!(!free_cam_allowed(true, false, 0, true));
+        assert!(!free_cam_allowed(true, false, 0, true, false));
+    }
+
+    #[test]
+    fn play_cam_force_env_value_parsing() {
+        // 与 env_off 同口径：大小写/首尾空白不敏感。
+        for v in ["1", "ON", "True", "yes", " 1 ", "\tYES\n"] {
+            assert!(parse_force_flag(v), "应识别为强制开启：{v:?}");
+        }
+        // 0/off/false/no 与未知值都不算强制（未知值保持默认门控，不误开）。
+        for v in ["0", "off", "false", "no", "2", "maybe", "", "  "] {
+            assert!(!parse_force_flag(v), "不应识别为强制开启：{v:?}");
+        }
     }
 }

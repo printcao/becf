@@ -32,6 +32,8 @@ pub mod scene_gpu;
 pub mod level_game;
 // 正式版/Play 宿主的内置自由相机（无脚本接管相机时的默认视角控制）。
 pub mod play_cam;
+/// 程序化表面（render.surface）：模型/卷名 → 木纹/墙面/布绒分类。
+pub mod surfaces;
 pub mod entity;
 pub mod prefab;
 pub mod entity_ui;

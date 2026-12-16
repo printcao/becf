@@ -376,6 +376,15 @@ pub struct EditorSceneRenderer {
     /// 第三轮 LOD 滞回：实体 id → 上一帧实际档位（0=原段 / 1=LOD1 / 2=LOD2）。
     /// 落在滞回保持带时维持上一档，避免相机在阈值附近抖动时 LOD 反复切换。
     lod_levels: HashMap<u64, u8>,
+    /// 第五轮 LOD 淡入：实体 id → 进行中的双档交叉溶解（旧段淡出 / 新段淡入）。
+    lod_fades: HashMap<u64, LodFade>,
+    /// 渲染帧计数（每帧 `draw_with_projection` +1）。淡入按帧推进：
+    /// Edit 态 `scene_time` 冻结（app 只在 Playing 推进 self.time），帧计数保证
+    /// 编辑器 Scene 视图里相机移动触发的溶解也能走完。
+    lod_frame: u64,
+    /// 单次溶解时长（帧）；0 = 关闭淡入（切换瞬时，等价第三轮行为）。
+    /// `BECF_LOD_FADE_FRAMES` 覆盖（夹到 0..=240）。
+    lod_fade_frames: u32,
 }
 
 /// 编辑器场景图标类型（Unity 语义：Gizmos 图标，屏幕尺寸恒定）。
@@ -471,16 +480,35 @@ impl EditorSceneRenderer {
             scene_time: 0.0,
             gpu_active: false,
             lod_levels: HashMap::new(),
+            lod_fades: HashMap::new(),
+            lod_frame: 0,
+            lod_fade_frames: lod_fade_duration_from_env(),
         }
     }
 
     /// 第三轮：带滞回的 LOD 选段（按实体记忆上一档位）。
     /// 首帧（无历史）按原始阈值；之后升档需超过阈值 + 滞回带，降档需低于阈值 − 滞回带。
+    ///
+    /// 第五轮：档位发生变化时启动一次双档交叉溶解（[`LodFade`]），GPU 通道在过渡期间
+    /// 同时提交旧档（alpha 1→0）与新档（alpha 0→1）。首帧不淡入（保持旧行为）。
     fn pick_lod<'a>(
         &mut self,
         id: u64,
         mesh: &'a crate::entity::MeshRef,
         dist: f32,
+    ) -> &'a str {
+        // 无头取证钩子（BECF_LOD_DEMO_TRIGGER_FRAME）：仅替换 LOD 判定距离，不动相机。
+        let dist = demo_lod_distance(dist, self.lod_frame);
+        self.pick_lod_at(id, mesh, dist, self.lod_frame)
+    }
+
+    /// 同 [`Self::pick_lod`]，但显式指定帧号（单测用；生产走 `self.lod_frame`）。
+    fn pick_lod_at<'a>(
+        &mut self,
+        id: u64,
+        mesh: &'a crate::entity::MeshRef,
+        dist: f32,
+        frame: u64,
     ) -> &'a str {
         let prev = self.lod_levels.get(&id).copied();
         let (seg, level) = select_lod_segment_hysteretic(
@@ -493,8 +521,59 @@ impl EditorSceneRenderer {
             prev,
             LOD_HYSTERESIS,
         );
+        // 清理已走完的旧过渡（GPU 路径通常已在 lod_fade_view 清理，这里兜底）。
+        if let Some(f) = self.lod_fades.get(&id) {
+            if frame.saturating_sub(f.start_frame) >= f.duration as u64 {
+                self.lod_fades.remove(&id);
+            }
+        }
+        if let Some(prev_level) = prev {
+            if prev_level != level && self.lod_fade_frames > 0 {
+                let from_seg = lod_segment_for_level(mesh, prev_level);
+                let to_seg = seg;
+                // 新旧段名都非空且确实不同才溶解；同段（配置缺失回退）无视觉变化，不建过渡。
+                if !from_seg.trim().is_empty()
+                    && !to_seg.trim().is_empty()
+                    && from_seg != to_seg
+                {
+                    self.lod_fades.insert(
+                        id,
+                        LodFade {
+                            from_level: prev_level,
+                            from_segment: from_seg.to_string(),
+                            to_level: level,
+                            to_segment: to_seg.to_string(),
+                            start_frame: frame,
+                            duration: self.lod_fade_frames,
+                        },
+                    );
+                } else {
+                    self.lod_fades.remove(&id);
+                }
+            }
+        }
         self.lod_levels.insert(id, level);
         seg
+    }
+
+    /// 取实体当前的 LOD 溶解视图：`(旧段名, 旧档 alpha, 新档 alpha)`。
+    ///
+    /// 过渡结束（或被关闭）返回 `None` 并清理状态。`old_alpha`/`new_alpha` 已做
+    /// smoothstep 插值；调用方据此决定是否额外提交旧档网格。
+    fn lod_fade_view(&mut self, id: u64, frame: u64) -> Option<(String, f32, f32)> {
+        let duration = self.lod_fade_frames;
+        if duration == 0 {
+            self.lod_fades.remove(&id);
+            return None;
+        }
+        let fade = self.lod_fades.get(&id)?.clone();
+        let elapsed = frame.saturating_sub(fade.start_frame);
+        let p = lod_fade_progress(elapsed, fade.duration);
+        if p >= 1.0 {
+            self.lod_fades.remove(&id);
+            return None;
+        }
+        Some((fade.from_segment, 1.0 - p, p))
     }
 
     /// 外部骨骼矩阵提供者接口：整体替换本渲染器的外部姿态表。
@@ -900,6 +979,8 @@ impl EditorSceneRenderer {
         if env_off("BECF_EDITOR_RENDER") {
             return false;
         }
+        // LOD 淡入时钟：每帧 +1（GPU/CPU/剪影共用同一帧号，同帧多次 pick 不重复起过渡）。
+        self.lod_frame = self.lod_frame.wrapping_add(1);
         let mvp = match ortho_half_h {
             Some(hh) if hh > 0.0 => {
                 let aspect = (vp.w / vp.h.max(1.0)).max(1e-4);
@@ -1650,6 +1731,12 @@ impl EditorSceneRenderer {
             cast_shadow: bool,
             /// GPU 蒙皮矩阵（实体级；None = 非蒙皮 / bind 姿态）。
             bones: Option<Vec<[f32; 16]>>,
+            /// 新档（当前选中 LOD）不透明度；溶解期 <1。
+            alpha: f32,
+            /// 相机距离（透明排序用）。
+            sort_dist: f32,
+            /// 溶解期的旧档网格包 + 旧档 alpha（None = 无过渡）。
+            fade_old: Option<(Rc<Vec<GpuPartPack>>, f32)>,
         }
         let mut plan: Vec<PlanItem> = Vec::new();
         for e in &world.entities {
@@ -1663,7 +1750,8 @@ impl EditorSceneRenderer {
             let Some((pos, yaw, scale)) = world.world_transform(e.id) else {
                 continue;
             };
-            let seg = self.pick_lod(e.id.as_u64(), mesh, camera_distance(cam, pos));
+            let dist = camera_distance(cam, pos);
+            let seg = self.pick_lod(e.id.as_u64(), mesh, dist);
             let key_s = format!("{}|{}", mesh.volume, seg);
             let Some(loaded) = self.resolve(&key_s, mesh.volume.as_str(), seg)
             else {
@@ -1677,12 +1765,33 @@ impl EditorSceneRenderer {
                 .mul(&Mat4::rotation_y(yaw))
                 .mul(&Mat4::scale(Vec3::new(scale[0], scale[1], scale[2])));
             let parts = self.gpu_pack(&key_s, &loaded);
+            // LOD 交叉溶解：过渡期间新档 alpha=p（0→1），并额外加载旧档以 alpha=1-p 提交。
+            // 旧档资源缺失时退化为「新档淡入」（不阻断整帧）。
+            let mut alpha = 1.0f32;
+            let mut fade_old: Option<(Rc<Vec<GpuPartPack>>, f32)> = None;
+            if let Some((old_seg, old_alpha, new_alpha)) =
+                self.lod_fade_view(e.id.as_u64(), self.lod_frame)
+            {
+                alpha = new_alpha;
+                if old_alpha > 0.001 {
+                    let old_key = format!("{}|{}", mesh.volume, old_seg);
+                    if let Some(old_loaded) =
+                        self.resolve(&old_key, mesh.volume.as_str(), &old_seg)
+                    {
+                        let old_parts = self.gpu_pack(&old_key, &old_loaded);
+                        fade_old = Some((old_parts, old_alpha));
+                    }
+                }
+            }
             plan.push(PlanItem {
                 owner: e.id.as_u64(),
                 parts,
                 model,
-                cast_shadow: mesh.cast_shadow,
+                cast_shadow: mesh.cast_shadow && alpha >= 0.999 && fade_old.is_none(),
                 bones,
+                alpha,
+                sort_dist: dist,
+                fade_old,
             });
         }
         // 空场景也可能要出图：场景挂了 Sky/Water/ProceduralMesh 组件（ocean 后端默认开）时，
@@ -1694,10 +1803,11 @@ impl EditorSceneRenderer {
             return false;
         }
         // 2) 组装绘制项（借用 plan 里的 Rc，生命周期覆盖本次 draw）。
+        // 每个 PlanItem 先展开新档（alpha=p），再展开溶解中的旧档（alpha=1-p，不投影）。
         let items: Vec<crate::scene_gpu::SceneDrawItem> = plan
             .iter()
             .flat_map(|p| {
-                p.parts.iter().map(move |part| crate::scene_gpu::SceneDrawItem {
+                let main = p.parts.iter().map(move |part| crate::scene_gpu::SceneDrawItem {
                     key: part.key,
                     owner: p.owner,
                     mesh: part.mesh.as_ref(),
@@ -1706,7 +1816,24 @@ impl EditorSceneRenderer {
                     tex: part.tex.as_deref(),
                     cast_shadow: p.cast_shadow,
                     bones: p.bones.as_deref(),
-                })
+                    alpha: p.alpha,
+                    sort_dist: p.sort_dist,
+                });
+                let old = p.fade_old.as_ref().into_iter().flat_map(move |(old_parts, a)| {
+                    old_parts.iter().map(move |part| crate::scene_gpu::SceneDrawItem {
+                        key: part.key,
+                        owner: p.owner,
+                        mesh: part.mesh.as_ref(),
+                        model: p.model,
+                        mat: part.mat,
+                        tex: part.tex.as_deref(),
+                        cast_shadow: false,
+                        bones: p.bones.as_deref(),
+                        alpha: *a,
+                        sort_dist: p.sort_dist,
+                    })
+                });
+                main.chain(old)
             })
             .collect();
         let ok = self.gpu.draw(fb, world, cam, vp, near_far, &items, self.scene_time);
@@ -2208,6 +2335,102 @@ pub fn select_lod_segment<'a>(
 /// 降档需 `dist < 阈值*(1-0.10)`；即阈值两侧各 10% 为保持带，消除边界抖动。
 pub const LOD_HYSTERESIS: f32 = 0.10;
 
+/// LOD 交叉溶解默认时长（帧）。60fps 下约 0.33s；`BECF_LOD_FADE_FRAMES` 可覆盖。
+pub const LOD_FADE_FRAMES_DEFAULT: u32 = 20;
+/// 溶解时长上限（帧），防止误配超长过渡。
+pub const LOD_FADE_FRAMES_MAX: u32 = 240;
+
+/// 一次 LOD 档位切换的双档交叉溶解状态（帧驱动，Edit 态 scene_time 冻结也能走完）。
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // from_level/to_level 预留给切换诊断日志/调试器
+struct LodFade {
+    /// 切换前档位（0=原段 / 1=LOD1 / 2=LOD2）。
+    from_level: u8,
+    /// 切换前段名（旧档网格，淡出）。
+    from_segment: String,
+    /// 切换后档位。
+    to_level: u8,
+    /// 切换后段名（新档网格，淡入）。
+    to_segment: String,
+    /// 起始帧（`EditorSceneRenderer::lod_frame`）。
+    start_frame: u64,
+    /// 总时长（帧）。
+    duration: u32,
+}
+
+/// 按档位号取 MeshRef 上配置的段名（0=原段，1=lod1，2=lod2）。
+fn lod_segment_for_level<'a>(mesh: &'a crate::entity::MeshRef, level: u8) -> &'a str {
+    match level {
+        1 => mesh.lod1_segment.as_str(),
+        2 => mesh.lod2_segment.as_str(),
+        _ => mesh.segment.as_str(),
+    }
+}
+
+/// 交叉溶解进度（smoothstep）：`elapsed/duration` 夹到 [0,1]；`duration=0` 视为已完成。
+///
+/// 输出 0 = 完全旧档、1 = 完全新档；旧档 alpha = `1-p`、新档 alpha = `p`。
+pub fn lod_fade_progress(elapsed: u64, duration: u32) -> f32 {
+    if duration == 0 {
+        return 1.0;
+    }
+    let t = (elapsed as f32 / duration as f32).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 解析淡入时长原始值：`None`/非法用默认；0=关闭淡入；夹到 `[0, 240]`。
+fn parse_lod_fade_frames(raw: Option<&str>) -> u32 {
+    let Some(v) = raw else {
+        return LOD_FADE_FRAMES_DEFAULT;
+    };
+    match v.trim().parse::<u32>() {
+        Ok(n) => n.min(LOD_FADE_FRAMES_MAX),
+        Err(_) => LOD_FADE_FRAMES_DEFAULT,
+    }
+}
+
+/// 解析 `BECF_LOD_FADE_FRAMES`（见 [`parse_lod_fade_frames`]）。
+fn lod_fade_duration_from_env() -> u32 {
+    parse_lod_fade_frames(std::env::var("BECF_LOD_FADE_FRAMES").ok().as_deref())
+}
+
+/// 解析演示触发帧原始值：`None`/非法返回 `None`。
+fn parse_demo_trigger_frame(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+/// 无头取证钩子：`BECF_LOD_DEMO_TRIGGER_FRAME=N` 时，第 N 帧起把 LOD 判定距离
+/// 从近景（2.0，lod_demo 阈值 4.0 内侧）切到远景（8.0，越过升档线 4.4），
+/// 强制触发一次真实的滞回升档 + 交叉溶解。相机/实体位置不动，仅替换选段距离。
+/// 未设置/非法返回 `None`（用真实相机距离）。
+fn lod_demo_trigger_frame() -> Option<u64> {
+    parse_demo_trigger_frame(std::env::var("BECF_LOD_DEMO_TRIGGER_FRAME").ok().as_deref())
+}
+
+/// 演示用距离覆盖（纯函数）：触发帧之前近距、到达后远距；无钩子时原样返回。
+fn demo_lod_distance(real: f32, frame: u64) -> f32 {
+    let Some(n) = lod_demo_trigger_frame() else {
+        return real;
+    };
+    if frame < n {
+        2.0
+    } else {
+        8.0
+    }
+}
+
+/// 演示距离覆盖的纯函数版本（显式触发帧，便于单测）。
+fn demo_lod_distance_at(real: f32, frame: u64, trigger: Option<u64>) -> f32 {
+    let Some(n) = trigger else {
+        return real;
+    };
+    if frame < n {
+        2.0
+    } else {
+        8.0
+    }
+}
+
 /// 带滞回的 LOD 选段（纯函数，第三轮收口）。
 ///
 /// 档位：0 = 原段，1 = `lod1_segment`，2 = `lod2_segment`；只有「阈值 > 0 且段名非空」
@@ -2601,5 +2824,139 @@ mod tests {
             select_lod_segment(&m.segment, &m.lod1_segment, m.lod1_distance, &m.lod2_segment, m.lod2_distance, 100.0),
             ""
         );
+    }
+
+    // ── 第五轮：LOD 双档交叉溶解（淡入） ──────────────────────────────
+
+    #[test]
+    fn lod_fade_progress_is_smoothstep_and_clamped() {
+        assert_eq!(lod_fade_progress(0, 20), 0.0);
+        // 中点 smoothstep(0.5)=0.5。
+        assert!((lod_fade_progress(10, 20) - 0.5).abs() < 1e-6);
+        assert_eq!(lod_fade_progress(20, 20), 1.0);
+        assert_eq!(lod_fade_progress(999, 20), 1.0);
+        // duration=0（关闭淡入）视为已完成，避免除零。
+        assert_eq!(lod_fade_progress(5, 0), 1.0);
+    }
+
+    #[test]
+    fn lod_fade_duration_parses_env_with_default_and_cap() {
+        assert_eq!(parse_lod_fade_frames(None), LOD_FADE_FRAMES_DEFAULT);
+        assert_eq!(parse_lod_fade_frames(Some("")), LOD_FADE_FRAMES_DEFAULT);
+        assert_eq!(parse_lod_fade_frames(Some("abc")), LOD_FADE_FRAMES_DEFAULT);
+        assert_eq!(parse_lod_fade_frames(Some("0")), 0);
+        assert_eq!(parse_lod_fade_frames(Some("30")), 30);
+        // 超大值夹到上限，防止误配超长过渡。
+        assert_eq!(parse_lod_fade_frames(Some("99999")), LOD_FADE_FRAMES_MAX);
+    }
+
+    #[test]
+    fn lod_demo_distance_trigger_is_frame_deterministic() {
+        // 无钩子：真实距离原样返回。
+        assert_eq!(demo_lod_distance_at(4.0, 0, None), 4.0);
+        // 触发帧之前近距、到达当帧远距（阈值 4.0，升档线 4.4）。
+        assert_eq!(demo_lod_distance_at(4.0, 9, Some(10)), 2.0);
+        assert_eq!(demo_lod_distance_at(4.0, 10, Some(10)), 8.0);
+        assert_eq!(demo_lod_distance_at(4.0, 100, Some(10)), 8.0);
+        // 非法触发帧 = 不覆盖。
+        assert_eq!(parse_demo_trigger_frame(Some("x")), None);
+        assert_eq!(parse_demo_trigger_frame(Some("42")), Some(42));
+    }
+
+    /// 构造一个 hi(0)→mid(1) 阈值 8.0 的实体。
+    fn fade_mesh() -> MeshRef {
+        let mut m = MeshRef::default();
+        m.segment = "hi".into();
+        m.lod1_segment = "mid".into();
+        m.lod1_distance = 8.0;
+        m
+    }
+
+    #[test]
+    fn renderer_lod_switch_starts_cross_dissolve_and_expires() {
+        let mut r = EditorSceneRenderer::new();
+        r.lod_fade_frames = 10;
+        let m = fade_mesh();
+        // 首帧 prev=None：按原始阈值选 LOD1，但不启动溶解（保持旧行为）。
+        assert_eq!(r.pick_lod_at(1, &m, 8.6, 0), "mid");
+        assert!(r.lod_fade_view(1, 0).is_none());
+
+        // 退到 7.0（< 8*0.9=7.2）→ 降回 hi，第 1 帧启动 mid→hi 溶解。
+        assert_eq!(r.pick_lod_at(1, &m, 7.0, 1), "hi");
+        let (old_seg, old_a, new_a) = r.lod_fade_view(1, 1).expect("切换后应有溶解");
+        assert_eq!(old_seg, "mid");
+        assert!((old_a - 1.0).abs() < 1e-6, "起始旧档 alpha=1，实际 {old_a}");
+        assert!(new_a.abs() < 1e-6, "起始新档 alpha=0，实际 {new_a}");
+
+        // 第 6 帧（elapsed=5/10）：smoothstep 中点，两档各 0.5。
+        let (_, old_a, new_a) = r.lod_fade_view(1, 6).unwrap();
+        assert!((old_a - 0.5).abs() < 1e-5);
+        assert!((new_a - 0.5).abs() < 1e-5);
+        assert!((old_a + new_a - 1.0).abs() < 1e-5);
+
+        // 第 11 帧（elapsed=10）：溶解结束并清理。
+        assert!(r.lod_fade_view(1, 11).is_none());
+        assert!(!r.lod_fades.contains_key(&1));
+    }
+
+    #[test]
+    fn renderer_lod_same_level_does_not_restart_fade() {
+        let mut r = EditorSceneRenderer::new();
+        r.lod_fade_frames = 10;
+        let m = fade_mesh();
+        r.pick_lod_at(1, &m, 8.6, 0); // → mid
+        r.pick_lod_at(1, &m, 7.0, 1); // → hi，溶解 start=1
+        // 第 3 帧仍在 hi（滞回带内），不应重置 start_frame。
+        assert_eq!(r.pick_lod_at(1, &m, 7.0, 3), "hi");
+        let (_, old_a, _) = r.lod_fade_view(1, 3).unwrap();
+        // elapsed=2 → smoothstep(0.2)=0.104，旧档已淡出一点；若被重置则会是 1.0。
+        assert!(old_a < 0.95, "过渡不应被同档重复触发重置，old_a={old_a}");
+        assert!((old_a - (1.0 - 0.104)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn renderer_lod_fade_first_frame_and_disabled() {
+        let mut r = EditorSceneRenderer::new();
+        r.lod_fade_frames = 10;
+        let m = fade_mesh();
+        // 首帧直接选档不淡入。
+        r.pick_lod_at(2, &m, 8.6, 0);
+        assert!(r.lod_fade_view(2, 0).is_none());
+
+        // 关闭淡入（duration=0）：切换不建过渡，查询恒 None。
+        r.lod_fade_frames = 0;
+        r.pick_lod_at(2, &m, 7.0, 1);
+        assert!(r.lod_fade_view(2, 1).is_none());
+        assert!(r.lod_fades.is_empty());
+    }
+
+    #[test]
+    fn renderer_lod_fade_skipped_when_segments_identical() {
+        let mut r = EditorSceneRenderer::new();
+        r.lod_fade_frames = 10;
+        let mut m = fade_mesh();
+        // LOD1 段名与原段相同（配置冗余）：档位变了也没有可溶解的视觉差异。
+        m.lod1_segment = "hi".into();
+        r.pick_lod_at(3, &m, 8.6, 0);
+        assert_eq!(r.pick_lod_at(3, &m, 7.0, 1), "hi");
+        assert!(r.lod_fade_view(3, 1).is_none());
+    }
+
+    #[test]
+    fn renderer_lod_fade_crosses_two_levels_directly() {
+        // 0→2 跨档瞬移：旧档=原段、新档=LOD2，不经过 LOD1。
+        let mut r = EditorSceneRenderer::new();
+        r.lod_fade_frames = 20;
+        let mut m = MeshRef::default();
+        m.segment = "hi".into();
+        m.lod1_segment = "mid".into();
+        m.lod1_distance = 8.0;
+        m.lod2_segment = "low".into();
+        m.lod2_distance = 20.0;
+        r.pick_lod_at(4, &m, 8.6, 0); // mid
+        assert_eq!(r.pick_lod_at(4, &m, 100.0, 1), "low");
+        let (old_seg, _, new_a) = r.lod_fade_view(4, 1).unwrap();
+        assert_eq!(old_seg, "mid");
+        assert!(new_a.abs() < 1e-6);
     }
 }

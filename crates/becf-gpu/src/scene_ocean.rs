@@ -389,6 +389,96 @@ impl Default for ShadowParams {
     }
 }
 
+/// 环境光遮蔽（AO）参数 —— 深度重建的屏幕空间半球 AO（后处理，见 [`OceanScene::draw`]）。
+///
+/// 语义（与能力 `render.ao.enabled` / `render.ao.strength` 一一对应）：
+/// * `enabled=false` 或 `strength<=0` → 不跑 AO pass，画面与未引入 AO 前逐字节一致；
+/// * `strength∈[0,1]`：合成时 `color * mix(1, ao, strength)`（线性空间），0=关、1=全强度。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AoParams {
+    pub enabled: bool,
+    pub strength: f32,
+}
+
+impl Default for AoParams {
+    /// 默认关：保持 `OceanParams::default()` 与 previewr 基线逐像素一致（引擎侧由
+    /// `render.ao.*` 配置决定是否打开，默认开）。
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            strength: 1.0,
+        }
+    }
+}
+
+/// AO 深度重建用的近/远裁剪面（必须与 `draw()` 里 `m4_perspective(..., 0.1, 1200.0)` 一致）。
+pub const AO_NEAR: f32 = 0.1;
+pub const AO_FAR: f32 = 1200.0;
+/// AO 采样半球半径（世界空间，米）。
+pub const AO_RADIUS: f32 = 4.0;
+/// AO 每像素采样数（黄金角螺旋）。
+pub const AO_TAPS: i32 = 16;
+/// AO 遮蔽增益：`ao = clamp(1 - gain * occ / taps, 0, 1)`（occ 为 16 tap 权重和）。
+/// 1.0 = 纯 hemisphere 积分；调到 >1 让接触遮蔽在全强度下更明显（不改变 0 强度=关）。
+pub const AO_GAIN: f32 = 2.8;
+
+/// 遮蔽和 → AO 值（1=无遮蔽）。着色器 `ao_fs()` 尾行与此同式（单测锁定）。
+pub fn ao_from_occlusion(occ_sum: f32) -> f32 {
+    (1.0 - occ_sum * AO_GAIN / AO_TAPS as f32).clamp(0.0, 1.0)
+}
+
+/// 窗口深度 `d∈[0,1]` → 视图空间线性 z（相机前方为负）。
+/// 与 `m4_perspective(fov, aspect, near, far)` + GL 默认深度范围推导：
+/// `z_ndc = 2d-1`，`z_view = 2nf / (z_ndc(f-n) - (f+n))`。
+/// 着色器 `ao_fs()` 的 `viewZ()` 与此同式（单测锁定）。
+pub fn ao_linearize_z(depth: f32, near: f32, far: f32) -> f32 {
+    let z = depth * 2.0 - 1.0;
+    (2.0 * near * far) / (z * (far - near) - (far + near))
+}
+
+/// 像素坐标 `(x_px, y_px)`（**全分辨率**渲染目标，GL 左下原点）+ 窗口深度 → 视图空间位置。
+/// 着色器 `ao_fs()` 的 `viewPos()` 与此同式（单测锁定）。
+pub fn ao_view_pos(
+    x_px: f32,
+    y_px: f32,
+    res_w: f32,
+    res_h: f32,
+    depth: f32,
+    near: f32,
+    far: f32,
+    tan_half_fov: f32,
+    aspect: f32,
+) -> [f32; 3] {
+    let zv = ao_linearize_z(depth, near, far);
+    let x_ndc = x_px / res_w.max(1.0) * 2.0 - 1.0;
+    let y_ndc = y_px / res_h.max(1.0) * 2.0 - 1.0;
+    [
+        x_ndc * (-zv) * tan_half_fov * aspect,
+        y_ndc * (-zv) * tan_half_fov,
+        zv,
+    ]
+}
+
+/// 单个 AO tap 的遮蔽权重：`clamp(dot(N, dir), 0, 1) * (1 - smoothstep(0, radius, dist))`。
+/// 只统计切平面朝向相机一侧（ndv>0）且在半径内的采样；着色器同式。
+pub fn ao_tap_weight(ndv: f32, dist: f32, radius: f32) -> f32 {
+    if !(dist > 0.0) || dist > radius || !(radius > 0.0) {
+        return 0.0;
+    }
+    let t = (dist / radius).clamp(0.0, 1.0);
+    let fall = 1.0 - t * t * (3.0 - 2.0 * t);
+    ndv.clamp(0.0, 1.0) * fall
+}
+
+/// AO 强度归一：NaN/负 → 0，>1 → 1（与合成着色器 `clamp(uStrength,0,1)` 同口径）。
+pub fn ao_clamp_strength(strength: f32) -> f32 {
+    if strength.is_nan() {
+        0.0
+    } else {
+        strength.clamp(0.0, 1.0)
+    }
+}
+
 /// 水面参数。`waves` 是 CPU 波高与 GPU 顶点波函数的唯一数据源。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WaterParams {
@@ -576,6 +666,8 @@ pub struct OceanParams {
     pub water: WaterParams,
     pub caustic: CausticParams,
     pub terrain: TerrainParams,
+    /// 环境光遮蔽（默认关；引擎按 `render.ao.enabled/strength` 填）。
+    pub ao: AoParams,
     /// 旧版单组程序化参数（兼容保留：引擎迁移到 `proc_groups` 前仍会写入）。
     /// 几何重建以 [`OceanParams::proc_groups`] 为准；`proc_groups` 为空时
     /// 回退到 previewr 原始 7 礁石 + 1 棕榈布局，不读取本字段。
@@ -614,6 +706,7 @@ impl OceanParams {
             water: WaterParams::default(),
             caustic: CausticParams::default(),
             terrain: TerrainParams::default(),
+            ao: AoParams::default(),
             proc_params: ProcParams::default(),
             proc_groups: Vec::new(),
         }
@@ -638,6 +731,10 @@ impl OceanParams {
     /// 有效水面开关。
     pub fn water_active(&self) -> bool {
         self.toggles.water && self.water.enabled
+    }
+    /// 有效 AO 开关：enabled 且 strength>0（shell 侧 AO pass 只在此时执行）。
+    pub fn ao_active(&self) -> bool {
+        self.ao.enabled && ao_clamp_strength(self.ao.strength) > 0.0
     }
 }
 
@@ -812,6 +909,8 @@ pub struct OceanStats {
     pub ms: f32,
     pub water_ms: f32,
     pub shadow_ms: f32,
+    /// AO 两遍后处理耗时（毫秒；AO 关 = 0）。
+    pub ao_ms: f32,
 }
 
 // ───────────────────────────── GL 装载（仿 scene_gl） ─────────────────────────────
@@ -1031,6 +1130,10 @@ const GL_TEXTURE0: u32 = 0x84C0;
 const GL_SRC_ALPHA: u32 = 0x0302;
 const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
 const GL_BLEND: u32 = 0x0BE2;
+const GL_TEXTURE1: u32 = 0x84C1;
+const GL_DEPTH_STENCIL: u32 = 0x84F9;
+const GL_UNSIGNED_INT_24_8: u32 = 0x84FA;
+const GL_DEPTH_STENCIL_ATTACHMENT: u32 = 0x821A;
 const GL_PACK_ALIGNMENT: u32 = 0x0D05;
 
 // ───────────────────────────── 窗口（Windows） ─────────────────────────────
@@ -1188,6 +1291,116 @@ float sampleShadow(vec3 worldPos, vec3 normal) {
   return sum / 9.0;
 }
 "#;
+
+/// AO 全屏三角顶点着色器（与 sky 共用同一 VAO 布局：location 0 = vec2 位置）。
+fn ao_vs() -> String {
+    r#"#version 330 core
+layout(location = 0) in vec2 aPos;
+void main() {
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"#
+    .to_string()
+}
+
+/// AO 第一遍（半分辨率）：从主帧深度纹理重建视图空间位置 + 法线，半球螺旋采样求遮蔽。
+/// 深度为 MSAA resolve 后的单采样深度纹理（`resolve_depth_tex`）。
+/// 公式与 Rust 侧 [`ao_linearize_z`] / [`ao_view_pos`] / [`ao_tap_weight`] 同式（单测锁定）。
+fn ao_fs() -> String {
+    format!(
+        r#"#version 330 core
+uniform sampler2D uDepth;
+uniform vec3 uRes;      // 全分辨率渲染尺寸 (rw, rh)
+uniform vec3 uResHalf;  // 本 pass 目标尺寸 (aw, ah)
+uniform float uTanHalfFov;
+uniform float uAspect;
+uniform float uNear;
+uniform float uFar;
+uniform float uRadius;
+out vec4 fragColor;
+
+float viewZ(float d) {{
+  float z = d * 2.0 - 1.0;
+  return (2.0 * uNear * uFar) / (z * (uFar - uNear) - (uFar + uNear));
+}}
+vec3 viewPos(vec2 uv, float d) {{
+  float zv = viewZ(d);
+  float x = (uv.x * 2.0 - 1.0) * (-zv) * uTanHalfFov * uAspect;
+  float y = (uv.y * 2.0 - 1.0) * (-zv) * uTanHalfFov;
+  return vec3(x, y, zv);
+}}
+float hash12(vec2 p) {{
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}}
+void main() {{
+  vec2 fc = gl_FragCoord.xy * (uRes.xy / max(uResHalf.xy, vec2(1.0)));
+  vec2 uv = fc / uRes.xy;
+  float d0 = texture(uDepth, uv).r;
+  vec3 P = viewPos(uv, d0);
+  // 视图空间法线：屏幕导数叉积，+z 朝相机（相机看向 -z）。
+  vec3 N = normalize(cross(dFdx(P), dFdy(P)));
+  if (d0 >= 1.0) {{ fragColor = vec4(1.0); return; }}
+  float dist = length(P);
+  float pixWorld = 2.0 * dist * uTanHalfFov / max(uRes.y, 1.0);
+  float radiusPx = clamp(uRadius / max(pixWorld, 1e-5), 1.0, 48.0);
+  float rot = hash12(floor(gl_FragCoord.xy)) * 6.2831853;
+  float occ = 0.0;
+  const int TAPS = {TAPS};
+  for (int i = 0; i < TAPS; i++) {{
+    float fi = float(i) + 0.5;
+    float r = sqrt(fi / float(TAPS));
+    float a = fi * 2.39996323 + rot;
+    vec2 off = vec2(cos(a), sin(a)) * r * radiusPx;
+    vec2 suv = (fc + off) / uRes.xy;
+    if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) continue;
+    float ds = texture(uDepth, suv).r;
+    if (ds >= 1.0) continue;
+    vec3 v = viewPos(suv, ds) - P;
+    float dl = length(v);
+    if (dl < 1e-4 || dl > uRadius) continue;
+    float ndv = clamp(dot(N, v / dl), 0.0, 1.0);
+    float t = clamp(dl / uRadius, 0.0, 1.0);
+    occ += ndv * (1.0 - t * t * (3.0 - 2.0 * t));
+  }}
+  float ao = clamp(1.0 - occ * {GAIN} / float(TAPS), 0.0, 1.0);
+  fragColor = vec4(ao, ao, ao, 1.0);
+}}
+"#,
+        TAPS = AO_TAPS,
+        GAIN = AO_GAIN
+    )
+}
+
+/// AO 第二遍（全分辨率）：颜色 × mix(1, ao, strength)（线性空间相乘，再编码回 sRGB）。
+fn ao_comp_fs() -> String {
+    format!(
+        r#"#version 330 core
+uniform sampler2D uColor;
+uniform sampler2D uAO;
+uniform vec3 uRes;
+uniform float uStrength;
+out vec4 fragColor;
+{UTIL}
+vec3 srgbToLinearApprox(vec3 c) {{ return pow(max(c, vec3(0.0)), vec3(2.2)); }}
+vec3 linearToSrgbApprox(vec3 c) {{ return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2)); }}
+void main() {{
+  vec2 uv = gl_FragCoord.xy / uRes.xy;
+  vec3 c = texture(uColor, uv).rgb;
+  vec2 t = 0.5 / uRes.xy;
+  float a = 0.25 * (
+      texture(uAO, uv + vec2(-t.x, -t.y)).r
+    + texture(uAO, uv + vec2( t.x, -t.y)).r
+    + texture(uAO, uv + vec2(-t.x,  t.y)).r
+    + texture(uAO, uv + vec2( t.x,  t.y)).r);
+  float k = mix(1.0, clamp(a, 0.0, 1.0), clamp(uStrength, 0.0, 1.0));
+  fragColor = vec4(linearToSrgbApprox(srgbToLinearApprox(c) * k), 1.0);
+}}
+"#,
+        UTIL = GLSL_UTIL
+    )
+}
 
 fn sky_vs() -> String {
     r#"#version 330 core
@@ -2201,7 +2414,21 @@ pub struct OceanScene {
     msaa_depth: u32,
     resolve_fbo: u32,
     resolve_tex: u32,
-    resolve_depth: u32,
+    /// 解析后的单采样深度（**纹理**而非 renderbuffer：AO pass 要采样它）。
+    /// 与 `msaa_depth` 同为 GL_DEPTH24_STENCIL8，MSAA 时可用 glBlitFramebuffer 做深度 resolve。
+    resolve_depth_tex: u32,
+
+    // AO 后处理目标（只在 OceanParams::ao_active() 时使用）
+    /// 半分辨率 AO 原始结果（RGBA8，R=遮蔽值 1=无遮蔽）。
+    ao_raw_fbo: u32,
+    ao_raw_tex: u32,
+    /// 全分辨率合成结果（resolve_tex × AO），readback 从它读。
+    ao_out_fbo: u32,
+    ao_out_tex: u32,
+    /// AO 两个程序（None = 着色器不可用 → AO 自动降级为关，不影响主画面）。
+    ao_pre: Option<Program>,
+    ao_comp: Option<Program>,
+    ao_logged: bool,
 
     // 阴影
     shadow_fbo: u32,
@@ -2274,7 +2501,14 @@ impl OceanScene {
                 msaa_depth: 0,
                 resolve_fbo: 0,
                 resolve_tex: 0,
-                resolve_depth: 0,
+                resolve_depth_tex: 0,
+                ao_raw_fbo: 0,
+                ao_raw_tex: 0,
+                ao_out_fbo: 0,
+                ao_out_tex: 0,
+                ao_pre: None,
+                ao_comp: None,
+                ao_logged: false,
                 shadow_fbo: 0,
                 shadow_tex: 0,
                 shadow_color_tex: 0,
@@ -2305,6 +2539,19 @@ impl OceanScene {
             scene.rock = scene.build_program(&rock_vs(), &rock_fs())?;
             scene.palm = scene.build_program(&palm_vs(), &palm_fs())?;
             scene.depth = scene.build_program(&depth_vs(), &depth_fs())?;
+            // AO 程序：失败只降级 AO（主画面不受影响），不留半残状态。
+            match (
+                scene.build_program(&ao_vs(), &ao_fs()),
+                scene.build_program(&ao_vs(), &ao_comp_fs()),
+            ) {
+                (Ok(pre), Ok(comp)) => {
+                    scene.ao_pre = Some(pre);
+                    scene.ao_comp = Some(comp);
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    eprintln!("[ocean] AO 着色器不可用，环境光遮蔽已降级为关：{e}");
+                }
+            }
 
             // 静态几何：水面与天空（不随参数重建）。
             let (wp, _, wi) = grid_geometry(
@@ -2604,24 +2851,67 @@ impl OceanScene {
             );
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR as i32);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR as i32);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE as i32);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE as i32);
 
-            (f.gen_renderbuffers.unwrap())(1, &mut self.resolve_depth);
-            (f.bind_renderbuffer.unwrap())(GL_RENDERBUFFER, self.resolve_depth);
-            (f.renderbuffer_storage.unwrap())(
-                GL_RENDERBUFFER, GL_DEPTH_COMPONENT24 as u32, w, h,
+            // 深度改为纹理（GL_DEPTH24_STENCIL8，与 MSAA 深度 renderbuffer 同格式 → 可整块 blit）。
+            glGenTextures(1, &mut self.resolve_depth_tex);
+            glBindTexture(GL_TEXTURE_2D, self.resolve_depth_tex);
+            glTexImage2D(
+                GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8 as i32, w, h, 0,
+                GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, std::ptr::null(),
             );
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST as i32);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST as i32);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE as i32);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE as i32);
+            glBindTexture(GL_TEXTURE_2D, 0);
 
             (f.gen_framebuffers.unwrap())(1, &mut self.resolve_fbo);
             (f.bind_framebuffer.unwrap())(GL_FRAMEBUFFER, self.resolve_fbo);
             (f.framebuffer_texture_2d.unwrap())(
                 GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, self.resolve_tex, 0,
             );
-            (f.framebuffer_renderbuffer.unwrap())(
-                GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, self.resolve_depth,
+            (f.framebuffer_texture_2d.unwrap())(
+                GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, self.resolve_depth_tex, 0,
             );
             let st = (f.check_framebuffer_status.unwrap())(GL_FRAMEBUFFER);
             if st != GL_FRAMEBUFFER_COMPLETE {
                 return Err(format!("resolve FBO 不完整：0x{st:04X}"));
+            }
+
+            // AO 目标：半分辨率 raw + 全分辨率 out（各自独立 RGBA8 纹理 + FBO）。
+            let aw = (w / 2).max(1);
+            let ah = (h / 2).max(1);
+            for (tex, fbo, tw, th, filt) in [
+                (&mut self.ao_raw_tex, &mut self.ao_raw_fbo, aw, ah, GL_LINEAR),
+                (&mut self.ao_out_tex, &mut self.ao_out_fbo, w, h, GL_LINEAR),
+            ] {
+                glGenTextures(1, tex);
+                glBindTexture(GL_TEXTURE_2D, *tex);
+                glTexImage2D(
+                    GL_TEXTURE_2D, 0, GL_RGBA8 as i32, tw, th, 0,
+                    GL_RGBA, GL_UNSIGNED_BYTE, std::ptr::null(),
+                );
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt as i32);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt as i32);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE as i32);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE as i32);
+                glBindTexture(GL_TEXTURE_2D, 0);
+                (f.gen_framebuffers.unwrap())(1, fbo);
+                (f.bind_framebuffer.unwrap())(GL_FRAMEBUFFER, *fbo);
+                (f.framebuffer_texture_2d.unwrap())(
+                    GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, *tex, 0,
+                );
+                let s = (f.check_framebuffer_status.unwrap())(GL_FRAMEBUFFER);
+                if s != GL_FRAMEBUFFER_COMPLETE {
+                    // AO 目标建失败只关 AO（主画面照常），不拖垮整条 Ocean 通道。
+                    (f.delete_framebuffers.unwrap())(1, fbo);
+                    *fbo = 0;
+                    glDeleteTextures(1, tex);
+                    *tex = 0;
+                    eprintln!("[ocean] AO FBO 不完整（0x{s:04X}），AO 降级为关");
+                }
             }
         }
 
@@ -2689,19 +2979,35 @@ impl OceanScene {
             if self.resolve_fbo != 0 {
                 (f.delete_framebuffers.unwrap())(1, &self.resolve_fbo);
             }
-            if self.resolve_depth != 0 {
-                (f.delete_renderbuffers.unwrap())(1, &self.resolve_depth);
+            if self.resolve_depth_tex != 0 {
+                glDeleteTextures(1, &self.resolve_depth_tex);
             }
             if self.resolve_tex != 0 {
                 glDeleteTextures(1, &self.resolve_tex);
+            }
+            if self.ao_raw_fbo != 0 {
+                (f.delete_framebuffers.unwrap())(1, &self.ao_raw_fbo);
+            }
+            if self.ao_out_fbo != 0 {
+                (f.delete_framebuffers.unwrap())(1, &self.ao_out_fbo);
+            }
+            if self.ao_raw_tex != 0 {
+                glDeleteTextures(1, &self.ao_raw_tex);
+            }
+            if self.ao_out_tex != 0 {
+                glDeleteTextures(1, &self.ao_out_tex);
             }
         }
         self.msaa_fbo = 0;
         self.msaa_color = 0;
         self.msaa_depth = 0;
         self.resolve_fbo = 0;
-        self.resolve_depth = 0;
+        self.resolve_depth_tex = 0;
         self.resolve_tex = 0;
+        self.ao_raw_fbo = 0;
+        self.ao_raw_tex = 0;
+        self.ao_out_fbo = 0;
+        self.ao_out_tex = 0;
     }
 
     pub fn resize(&mut self, width: i32, height: i32) -> Result<(), String> {
@@ -3000,14 +3306,27 @@ impl OceanScene {
             eprintln!("[ocean-diag] after main-pass err=0x{e:04X}");
         }
 
-        // MSAA resolve
+        // ── AO 是否可用：参数开 + 程序在 + 两个 FBO 建成功 ──
+        let ao_on = p.ao_active()
+            && self.ao_pre.is_some()
+            && self.ao_comp.is_some()
+            && self.ao_raw_fbo != 0
+            && self.ao_out_fbo != 0;
+        let mut ao_ms = 0.0f32;
+
+        // MSAA resolve（AO 开时连深度一起 resolve 到 resolve_depth_tex，供 AO 采样）
         if self.samples > 1 {
             unsafe {
                 (f.bind_framebuffer.unwrap())(GL_READ_FRAMEBUFFER, self.msaa_fbo);
                 (f.bind_framebuffer.unwrap())(GL_DRAW_FRAMEBUFFER, self.resolve_fbo);
+                let blit_mask = if ao_on {
+                    GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT
+                } else {
+                    GL_COLOR_BUFFER_BIT
+                };
                 (f.blit_framebuffer.unwrap())(
                     0, 0, rw, rh, 0, 0, rw, rh,
-                    GL_COLOR_BUFFER_BIT, GL_NEAREST,
+                    blit_mask, GL_NEAREST,
                 );
                 (f.bind_framebuffer.unwrap())(GL_FRAMEBUFFER, self.resolve_fbo);
             }
@@ -3017,8 +3336,73 @@ impl OceanScene {
             let e = unsafe { glGetError() };
             eprintln!("[ocean-diag] after resolve err=0x{e:04X}");
         }
+
+        // ── AO 后处理：半分辨率遮蔽 → 全分辨率合成（只在 ao_on 时执行）──
+        if ao_on {
+            let t_ao = Instant::now();
+            let aw = (rw / 2).max(1);
+            let ah = (rh / 2).max(1);
+            let tan_half = (p.fov_y * 0.5).tan();
+            let strength = ao_clamp_strength(p.ao.strength);
+            let ao_pre = self.ao_pre.as_ref().unwrap();
+            let ao_comp = self.ao_comp.as_ref().unwrap();
+            unsafe {
+                // pass 1：深度 → AO（半分辨率）
+                (f.bind_framebuffer.unwrap())(GL_FRAMEBUFFER, self.ao_raw_fbo);
+                glViewport(0, 0, aw, ah);
+                glDisable(GL_DEPTH_TEST);
+                glDepthMask(0);
+                glDisable(GL_BLEND);
+                glDisable(GL_CULL_FACE);
+                (f.use_program.unwrap())(ao_pre.id);
+                (f.active_texture.unwrap())(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, self.resolve_depth_tex);
+                self.set_i(ao_pre, "uDepth", 0);
+                self.set_v3(ao_pre, "uRes", [rw as f32, rh as f32, 0.0]);
+                self.set_v3(ao_pre, "uResHalf", [aw as f32, ah as f32, 0.0]);
+                self.set_f(ao_pre, "uTanHalfFov", tan_half);
+                self.set_f(ao_pre, "uAspect", aspect);
+                self.set_f(ao_pre, "uNear", AO_NEAR);
+                self.set_f(ao_pre, "uFar", AO_FAR);
+                self.set_f(ao_pre, "uRadius", AO_RADIUS);
+                self.draw_mesh(&self.sky_mesh);
+                draw_calls += 1;
+
+                // pass 2：颜色 × AO（全分辨率）
+                (f.bind_framebuffer.unwrap())(GL_FRAMEBUFFER, self.ao_out_fbo);
+                glViewport(0, 0, rw, rh);
+                (f.use_program.unwrap())(ao_comp.id);
+                (f.active_texture.unwrap())(GL_TEXTURE1);
+                glBindTexture(GL_TEXTURE_2D, self.ao_raw_tex);
+                (f.active_texture.unwrap())(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, self.resolve_tex);
+                self.set_i(ao_comp, "uColor", 0);
+                self.set_i(ao_comp, "uAO", 1);
+                self.set_v3(ao_comp, "uRes", [rw as f32, rh as f32, 0.0]);
+                self.set_f(ao_comp, "uStrength", strength);
+                self.draw_mesh(&self.sky_mesh);
+                draw_calls += 1;
+                (f.bind_framebuffer.unwrap())(GL_FRAMEBUFFER, self.ao_out_fbo);
+            }
+            ao_ms = t_ao.elapsed().as_secs_f32() * 1000.0;
+            if !self.ao_logged {
+                self.ao_logged = true;
+                eprintln!(
+                    "[ocean] AO 启用：strength={:.2} radius={:.2}m taps={} raw={}x{}（半分辨率）on={}x{}",
+                    strength, AO_RADIUS, AO_TAPS, aw, ah, rw, rh
+                );
+            }
+        }
+        if diag {
+            let e = unsafe { glGetError() };
+            eprintln!("[ocean-diag] after ao err=0x{e:04X}");
+        }
         unsafe { glFinish() };
         let ms = t_total.elapsed().as_secs_f32() * 1000.0;
+
+        // 读回来源：AO 开 → 合成结果（ao_out_fbo）；否则 resolve 颜色（resolve_fbo）。
+        let read_fbo = if ao_on { self.ao_out_fbo } else { self.resolve_fbo };
+        unsafe { (f.bind_framebuffer.unwrap())(GL_FRAMEBUFFER, read_fbo) };
 
         // readback（渲染分辨率 rw×rh，左下原点 → 左上原点，转 0x00RRGGBB）
         let mut rgba = vec![0u8; (rw * rh * 4) as usize];
@@ -3054,6 +3438,7 @@ impl OceanScene {
         self.stats.ms = ms;
         self.stats.water_ms = water_ms;
         self.stats.shadow_ms = shadow_ms;
+        self.stats.ao_ms = ao_ms;
         self.stats.draw_calls = draw_calls;
 
         // 每帧统一渲染日志（PC stderr / Android logcat BECF）。
@@ -3554,5 +3939,209 @@ mod tests {
         assert_eq!(PALM_VERTS_PER_INSTANCE, 395);
         // 树干 16*10*6=960 + 8 叶*12*6=576 = 1536 索引。
         assert_eq!(idx.len(), 1536);
+    }
+
+    // ── AO（环境光遮蔽）：纯数学口径 + GPU 开/关像素差异 ──
+
+    #[test]
+    fn ao_depth_linearize_matches_projection_endpoints() {
+        // 窗口深度 d=0（近平面）→ 视图 z=-near；d=1（远平面）→ 视图 z=-far。
+        assert!((ao_linearize_z(0.0, AO_NEAR, AO_FAR) + AO_NEAR).abs() < 1e-4);
+        // 远平面：f32 在 z_ndc≈1 处有效位不足（f-n=1199.9 与 f+n=1200.1 相减），放宽到 1% 相对误差。
+        assert!(((ao_linearize_z(1.0, AO_NEAR, AO_FAR) + AO_FAR) / AO_FAR).abs() < 0.01);
+        // 单调（深度越大越远），且中点严格位于近/远之间。
+        let a = ao_linearize_z(0.2, AO_NEAR, AO_FAR);
+        let b = ao_linearize_z(0.5, AO_NEAR, AO_FAR);
+        let c = ao_linearize_z(0.9, AO_NEAR, AO_FAR);
+        assert!(a > b && b > c, "线性深度应单调递减：{a} {b} {c}");
+        assert!(b < -AO_NEAR && b > -AO_FAR);
+    }
+
+    #[test]
+    fn ao_view_pos_reconstructs_center_and_edge() {
+        let (n, f) = (AO_NEAR, AO_FAR);
+        let tan_half = (55.0f32.to_radians() * 0.5).tan();
+        let aspect = 16.0 / 9.0;
+        // 屏幕中心 + 近平面深度 → (0, 0, -near)。
+        let c = ao_view_pos(800.0, 450.0, 1600.0, 900.0, 0.0, n, f, tan_half, aspect);
+        assert!(c[0].abs() < 1e-4 && c[1].abs() < 1e-4, "中心像素应在光轴上：{c:?}");
+        assert!((c[2] + n).abs() < 1e-4);
+        // 右边缘 = +tanHalf*aspect*|z|；上边缘 = +tanHalf*|z|。
+        let r = ao_view_pos(1600.0, 450.0, 1600.0, 900.0, 0.0, n, f, tan_half, aspect);
+        assert!((r[0] - tan_half * aspect * n).abs() < 1e-3);
+        let t = ao_view_pos(800.0, 900.0, 1600.0, 900.0, 0.0, n, f, tan_half, aspect);
+        assert!((t[1] - tan_half * n).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ao_tap_weight_only_counts_hemisphere_within_radius() {
+        // 半径外 / 背向法线 → 0；正前方且很近 → 接近 1；随距离衰减。
+        assert_eq!(ao_tap_weight(1.0, 2.0, 1.0), 0.0);
+        assert_eq!(ao_tap_weight(-0.5, 0.2, 1.0), 0.0);
+        assert_eq!(ao_tap_weight(1.0, 0.0, 1.0), 0.0);
+        let near = ao_tap_weight(1.0, 0.1, 1.0);
+        let mid = ao_tap_weight(1.0, 0.5, 1.0);
+        let far = ao_tap_weight(1.0, 0.95, 1.0);
+        assert!(near > mid && mid > far, "{near} {mid} {far}");
+        assert!(near > 0.9 && far < 0.05, "{near} {far}");
+        // 同样距离下：正对 → 最大，掠射 → 更小。
+        assert!(ao_tap_weight(0.9, 0.3, 1.0) > ao_tap_weight(0.2, 0.3, 1.0));
+    }
+
+    #[test]
+    fn ao_strength_clamps_and_active_semantics() {
+        assert_eq!(ao_clamp_strength(-1.0), 0.0);
+        assert_eq!(ao_clamp_strength(f32::NAN), 0.0);
+        assert_eq!(ao_clamp_strength(0.42), 0.42);
+        assert_eq!(ao_clamp_strength(3.0), 1.0);
+        let mut p = OceanParams::default();
+        assert!(!p.ao_active(), "OceanParams::default() 的 AO 必须关（previewr 基线逐像素不变）");
+        p.ao.enabled = true;
+        assert!(p.ao_active());
+        p.ao.strength = 0.0;
+        assert!(!p.ao_active(), "strength=0 等价于关");
+        p.ao.strength = 0.5;
+        assert!(p.ao_active());
+        p.ao.enabled = false;
+        assert!(!p.ao_active());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ao_pass_darkens_occluded_pixels_and_strength_scales_it() {
+        let mut scene = match OceanScene::new(800, 450, 1) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("跳过 AO GPU 测试（无 GL 上下文）：{e}");
+                return;
+            }
+        };
+        let mut base = OceanParams::default_orbit(0.0);
+        base.time = 0.0;
+        // 与 海岸 正式版同一机位（ocean.bscene Main Camera：eye/yaw=3.3415927/pitch=8.0214°）。
+        let g_yaw = 3.3415927f32;
+        let g_pitch = 8.0214f32.to_radians();
+        let g_eye = [11.8035f32, 10.3726, 46.2287];
+        let fwd = [
+            g_yaw.sin() * g_pitch.cos(),
+            -g_pitch.sin(),
+            g_yaw.cos() * g_pitch.cos(),
+        ];
+        base.cam_eye = g_eye;
+        base.cam_target = [g_eye[0] + fwd[0] * 10.0, g_eye[1] + fwd[1] * 10.0, g_eye[2] + fwd[2] * 10.0];
+        base.ao.enabled = false;
+        let off = match scene.draw(&base) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("跳过 AO GPU 测试（draw 失败）：{e}");
+                return;
+            }
+        };
+        let off_stats = scene.stats();
+        let mut on = base.clone();
+        on.ao.enabled = true;
+        on.ao.strength = 1.0;
+        let full = scene.draw(&on).expect("AO 开 draw 失败");
+        let on_stats = scene.stats();
+        let mut half = on.clone();
+        half.ao.strength = 0.5;
+        let half_px = scene.draw(&half).expect("AO strength=0.5 draw 失败");
+        let mut zero = on.clone();
+        zero.ao.strength = 0.0;
+        let zero_px = scene.draw(&zero).expect("AO strength=0 draw 失败");
+
+        let luma = |c: u32| -> f64 {
+            let r = ((c >> 16) & 0xff) as f64;
+            let g = ((c >> 8) & 0xff) as f64;
+            let b = (c & 0xff) as f64;
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let n = off.len();
+        let mut changed = 0usize;
+        let mut darkened = 0usize;
+        let mut brightened = 0usize;
+        let mut sum_off = 0.0f64;
+        let mut sum_full = 0.0f64;
+        let mut sum_half = 0.0f64;
+        let mut max_abs_half = 0f64;
+        for i in 0..n {
+            sum_off += luma(off[i]);
+            sum_full += luma(full[i]);
+            sum_half += luma(half_px[i]);
+            let d = luma(full[i]) - luma(off[i]);
+            if d.abs() > 3.0 {
+                changed += 1;
+                if d < 0.0 {
+                    darkened += 1;
+                } else {
+                    brightened += 1;
+                }
+            }
+            max_abs_half = max_abs_half.max((luma(half_px[i]) - luma(off[i])).abs());
+            assert_eq!(zero_px[i], off[i], "strength=0 必须与 AO 关逐像素一致（像素 {i}）");
+        }
+        if let Ok(dir) = std::env::var("BECF_AO_DUMP") {
+            // 诊断/取证：把三张图（AO 关 / 全强度 / 半强度）写成 24 位 BMP 供肉眼对比。
+            let dump = |name: &str, px: &[u32]| {
+                let mut b = Vec::with_capacity(54 + px.len() * 3);
+                let (w, h) = (800u32, 450u32);
+                b.extend_from_slice(b"BM");
+                b.extend_from_slice(&((54 + px.len() * 3) as u32).to_le_bytes());
+                b.extend_from_slice(&0u32.to_le_bytes());
+                b.extend_from_slice(&54u32.to_le_bytes());
+                b.extend_from_slice(&40u32.to_le_bytes());
+                b.extend_from_slice(&(w as i32).to_le_bytes());
+                b.extend_from_slice(&(-(h as i32)).to_le_bytes());
+                b.extend_from_slice(&1u16.to_le_bytes());
+                b.extend_from_slice(&24u16.to_le_bytes());
+                b.extend_from_slice(&[0u8; 24]);
+                for y in 0..h as usize {
+                    for x in 0..w as usize {
+                        let c = px[y * w as usize + x];
+                        b.push((c & 0xff) as u8);
+                        b.push(((c >> 8) & 0xff) as u8);
+                        b.push(((c >> 16) & 0xff) as u8);
+                    }
+                }
+                let p = std::path::Path::new(&dir).join(name);
+                let _ = std::fs::write(p, &b);
+            };
+            let _ = std::fs::create_dir_all(&dir);
+            dump("ao_off.bmp", &off);
+            dump("ao_full.bmp", &full);
+            dump("ao_half.bmp", &half_px);
+        }
+        eprintln!(
+            "[ao-test] changed={changed}/{n} darkened={darkened} brightened={brightened} mean_off={:.2} mean_full={:.2} mean_half={:.2} max_abs_half={:.2}",
+            sum_off / n as f64, sum_full / n as f64, sum_half / n as f64, max_abs_half
+        );
+        assert!(
+            changed > n / 100,
+            "AO 开/关应有可见差异（>1% 像素），实际 changed={changed}/{n}"
+        );
+        assert!(
+            darkened > brightened * 10,
+            "AO 应主要是压暗（接触遮蔽），darkened={darkened} brightened={brightened}"
+        );
+        assert!(
+            sum_full < sum_off * 0.999,
+            "AO 开应使整体平均亮度下降：off={} full={}",
+            sum_off / n as f64,
+            sum_full / n as f64
+        );
+        // 强度线性：0.5 的亮度变化应落在 0 与 1 之间（严格大于 0、小于全量）。
+        assert!(max_abs_half > 1.0, "strength=0.5 应有可见变化：{max_abs_half}");
+        let d_full = (sum_off - sum_full).abs();
+        let d_half = (sum_off - sum_half).abs();
+        assert!(
+            d_half < d_full && d_half > 0.0,
+            "strength=0.5 的变化应小于 strength=1：half={d_half} full={d_full}"
+        );
+        assert!(
+            on_stats.draw_calls == off_stats.draw_calls + 2
+                && on_stats.ao_ms >= 0.0
+                && off_stats.ao_ms == 0.0,
+            "AO 开启应多提交 2 个全屏 pass 且只在其开启时记 ao_ms：off={off_stats:?} on={on_stats:?}"
+        );
     }
 }

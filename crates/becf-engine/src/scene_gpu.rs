@@ -48,6 +48,10 @@ pub struct SceneDrawItem<'a> {
     pub cast_shadow: bool,
     /// GPU 蒙皮：每关节矩阵 `G·IBM`（`[f32;16]` 列主序）；None = 非蒙皮。
     pub bones: Option<&'a [[f32; 16]]>,
+    /// 不透明度（0..=1）。<1 时走透明混合 pass（LOD 交叉溶解）；默认 1.0。
+    pub alpha: f32,
+    /// 透明排序距离（相机到实体的世界距离，越大越远）；不透明项忽略。
+    pub sort_dist: f32,
 }
 
 /// 一帧 GPU 通道统计（写 `[frame] shadow_ms=… water_ms=…`）。
@@ -96,6 +100,10 @@ pub struct GpuSceneRenderer {
     /// Ocean 初始化/绘制失败原因（只记第一次，避免每帧刷屏）。
     ocean_failed: Option<String>,
     ocean_logged: bool,
+    /// 已打过日志的 `(owner, surface_kind)`（render.surface 归类诊断，每组合只打一次）。
+    surface_logged: HashSet<(u64, u8)>,
+    /// SceneGl 通道 AO 参数是否已打过诊断日志（render.ao）。
+    ao_logged: bool,
 }
 
 impl Default for GpuSceneRenderer {
@@ -119,6 +127,8 @@ impl GpuSceneRenderer {
             ocean_dim: (0, 0),
             ocean_failed: None,
             ocean_logged: false,
+            surface_logged: HashSet::new(),
+            ao_logged: false,
         }
     }
 
@@ -240,6 +250,19 @@ impl GpuSceneRenderer {
         if let Err(e) = gl.set_shadow_quality(self.shadow_q) {
             eprintln!("[gpu-scene] set_shadow_quality 失败：{e}");
         }
+        // render.ao：SceneGl 通道每帧同步开关/强度（能力位 ∩ env BECF_AO）；关时画面与旧版逐像素一致。
+        let (ao_on, ao_strength) = effective_ao_cfg(
+            becf_gpu::ao_cap(),
+            std::env::var("BECF_AO").ok().as_deref(),
+        );
+        gl.set_ao(ao_on, ao_strength);
+        if ao_on && !self.ao_logged {
+            self.ao_logged = true;
+            eprintln!(
+                "[gpu-scene] 环境光遮蔽：scene_gl 通道 enabled={} strength={:.2}（render.ao.enabled/strength）",
+                ao_on, ao_strength
+            );
+        }
 
         // 阴影贴图：先按光源的投射者算一次场景包围（中心/半径取绘制项 AABB 近似）。
         let (center, radius) = scene_sphere(items);
@@ -249,7 +272,8 @@ impl GpuSceneRenderer {
         if self.shadow_q != ShadowQuality::Off {
             let casters: Vec<(u64, GpuMesh, Mat4, Option<Vec<[f32; 16]>>)> = items
                 .iter()
-                .filter(|it| it.cast_shadow)
+                // 半透明（LOD 溶解中）的片不投实心阴影，避免溶解期出现硬边黑影。
+                .filter(|it| it.cast_shadow && it.alpha >= 0.999)
                 .map(|it| {
                     (
                         it.key,
@@ -317,7 +341,37 @@ impl GpuSceneRenderer {
                 total
             );
         }
+        // render.surface：程序化表面是否生效（能力位 ∩ env BECF_SURFACE）。
+        let surface_on = effective_surface_enabled(
+            becf_gpu::surface_cap(),
+            std::env::var("BECF_SURFACE").ok().as_deref(),
+        );
         for it in items {
+            // alpha≈0 的溶解片直接跳过（省 draw call，也避免 0 透明片进排序）。
+            if it.alpha <= 0.001 {
+                continue;
+            }
+            // 程序化表面归类（render.surface）：模型/卷名 → 0 无 / 1 木纹 / 2 墙面 / 3 布绒。
+            let surf_kind = if surface_on {
+                world
+                    .entities
+                    .iter()
+                    .find(|e| e.id.as_u64() == it.owner)
+                    .and_then(|e| e.mesh.as_ref())
+                    .map(|m| crate::surfaces::surface_kind_of_mesh(&m.volume, &m.segment))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if surf_kind > 0 && self.surface_logged.insert((it.owner, surf_kind)) {
+                eprintln!(
+                    "[gpu-scene] 程序化表面：owner={} kind={}（render.surface.enabled={}）",
+                    it.owner,
+                    crate::surfaces::surface_name(surf_kind),
+                    surface_on
+                );
+            }
+            gl.set_surface_kind(surf_kind);
             let tex_key = match it.tex {
                 Some(t) => match upload_tex(&mut self.uploaded_tex, gl, t) {
                     Ok(k) => Some(k),
@@ -332,10 +386,13 @@ impl GpuSceneRenderer {
                 None => None,
             };
             let drawn = match it.bones {
-                Some(bones) if !bones.is_empty() => gl.draw_mesh_skinned(
+                Some(bones) if !bones.is_empty() => gl.draw_mesh_skinned_alpha(
                     it.key, it.mesh, &it.model, &it.mat, tex_key, bones,
+                    it.alpha, it.sort_dist,
                 ),
-                _ => gl.draw_mesh_textured(it.key, it.mesh, &it.model, &it.mat, tex_key),
+                _ => gl.draw_mesh_textured_alpha(
+                    it.key, it.mesh, &it.model, &it.mat, tex_key, it.alpha, it.sort_dist,
+                ),
             };
             if let Err(e) = drawn {
                 eprintln!("[gpu-scene] 绘制失败：{e}");
@@ -575,6 +632,41 @@ fn debug_ocean_params(p: &OceanParams, tag: &str) {
         p.caustic.enabled,
         p.water.level
     );
+    eprintln!(
+        "[ocean-ao] enabled={} strength={:.2}（render.ao.enabled/strength → OceanParams::ao）",
+        p.ao.enabled, p.ao.strength
+    );
+}
+
+/// 程序化表面是否生效：`BECF_SURFACE` 环境变量 > 能力位 `render.surface.enabled`。
+/// env `0/off/false/no` → 关；`1/on/true/yes` → 开；其它/未设 → 能力位。
+fn effective_surface_enabled(cap: bool, env: Option<&str>) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => cap,
+    }
+}
+
+/// 生效的 AO 配置 `(enabled, strength)`：`BECF_AO` 环境变量 > 能力面板/配置 > 默认。
+///
+/// * env 为 `0/off/false/no` → 关；为 `0..=1` 的数字 → 开且用该强度（0 视为关）；
+/// * 其它/未设 → 用面板值 `cap`（`becf_gpu::ao_cap()`，默认 `(true, 1.0)`）。
+/// 纯函数便于单测（不碰进程环境变量）。
+fn effective_ao_cfg(cap: (bool, f32), env: Option<&str>) -> (bool, f32) {
+    let clamp = |s: f32| if s.is_nan() { 0.0 } else { s.clamp(0.0, 1.0) };
+    if let Some(raw) = env {
+        let v = raw.trim();
+        let low = v.to_ascii_lowercase();
+        if matches!(low.as_str(), "0" | "off" | "false" | "no") {
+            return (false, clamp(cap.1));
+        }
+        if let Ok(n) = v.parse::<f32>() {
+            let s = clamp(n);
+            return (s > 0.0, s);
+        }
+    }
+    (cap.0, clamp(cap.1))
 }
 
 /// 场景组件 → `OceanParams`（这是"组件驱动渲染"的唯一翻译层）。
@@ -586,6 +678,11 @@ fn debug_ocean_params(p: &OceanParams, tag: &str) {
 fn ocean_params(world: &EntityWorld, cam: EditorCamera, time: f32) -> OceanParams {
     let mut p = OceanParams::default();
     p.time = env_num("BECF_OCEAN_TIME", time);
+    // ── 环境光遮蔽（render.ao.enabled / render.ao.strength；env BECF_AO 诊断覆盖）──
+    let (ao_on, ao_strength) =
+        effective_ao_cfg(becf_gpu::ao_cap(), std::env::var("BECF_AO").ok().as_deref());
+    p.ao.enabled = ao_on;
+    p.ao.strength = ao_strength;
 
     // ── Sky 组件 ──
     if let Some(sky) = world
@@ -971,6 +1068,39 @@ mod tests {
         std::env::set_var("BECF_SCENE_GPU", "1");
         assert!(!env_off("BECF_SCENE_GPU"));
         std::env::remove_var("BECF_SCENE_GPU");
+    }
+
+    #[test]
+    fn surface_cfg_env_overrides_cap() {
+        assert!(effective_surface_enabled(true, None));
+        assert!(!effective_surface_enabled(false, None));
+        for v in ["0", "off", "FALSE", " no "] {
+            assert!(!effective_surface_enabled(true, Some(v)), "BECF_SURFACE={v:?} 应关");
+        }
+        for v in ["1", "on", "TRUE", "yes"] {
+            assert!(effective_surface_enabled(false, Some(v)), "BECF_SURFACE={v:?} 应开");
+        }
+        // 未知文本 → 回落能力位。
+        assert!(!effective_surface_enabled(false, Some("bogus")));
+        assert!(effective_surface_enabled(true, Some("bogus")));
+    }
+
+    #[test]
+    fn ao_cfg_env_overrides_cap_and_clamps() {
+        // 未设 env → 面板/默认值原样透传（默认开、强度 1.0）。
+        assert_eq!(effective_ao_cfg((true, 1.0), None), (true, 1.0));
+        assert_eq!(effective_ao_cfg((false, 0.4), None), (false, 0.4));
+        // env 关断词 → 关（强度保留但被 enabled=false 门控）。
+        for v in ["0", "off", "OFF", "false", "no", " off "] {
+            assert!(!effective_ao_cfg((true, 1.0), Some(v)).0, "BECF_AO={v:?} 应视为关");
+        }
+        // env 数值 → 开 + 该强度（钳到 [0,1]；0 = 关）。
+        assert_eq!(effective_ao_cfg((false, 0.5), Some("0.6")), (true, 0.6));
+        assert_eq!(effective_ao_cfg((true, 1.0), Some("2.5")), (true, 1.0));
+        assert_eq!(effective_ao_cfg((true, 1.0), Some("0.0")), (false, 0.0));
+        assert_eq!(effective_ao_cfg((false, 0.3), Some("1")), (true, 1.0));
+        // 未知文本 → 回落面板值。
+        assert_eq!(effective_ao_cfg((false, 0.3), Some("maybe")), (false, 0.3));
     }
 
     #[test]

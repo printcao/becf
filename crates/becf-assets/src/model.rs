@@ -31,7 +31,7 @@
 //! 所有整数小端；f32 为 IEEE754 小端。解码严格校验长度，截断/越界返回
 //! [`AssetError::Format`]，绝不 panic。
 
-use crate::import::{CpuMesh, SkinWeight};
+use crate::import::{CpuMesh, SkinWeight, SkinWeightSet};
 use crate::{AssetError, Result};
 
 pub const MFP_MAGIC: &[u8; 4] = b"MFP1";
@@ -320,6 +320,8 @@ pub fn decode_models(payload: &[u8]) -> Result<Vec<CpuMesh>> {
                 uvs,
                 indices,
                 skins,
+                // MFP1 几何段只持久化第 0 组权重；多组权重不进二进制。
+                extra_skin_sets: Vec::new(),
             });
             continue;
         }
@@ -374,6 +376,8 @@ pub fn decode_models(payload: &[u8]) -> Result<Vec<CpuMesh>> {
             uvs,
             indices,
             skins,
+            // MFP1 旧布局同样只有第 0 组。
+            extra_skin_sets: Vec::new(),
         });
     }
 
@@ -660,6 +664,7 @@ mod tests {
             uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
             indices: vec![0, 1, 2],
             skins: Vec::new(),
+            extra_skin_sets: Vec::new(),
         };
         if with_skin {
             m.skins = vec![
@@ -695,6 +700,37 @@ mod tests {
             }
             assert_eq!(decoded[1].name, "");
         }
+    }
+
+    #[test]
+    fn extra_skin_sets_do_not_break_mfp_and_are_not_persisted() {
+        // 多组权重（JOINTS_1/…）是导入期内存数据；MFP1 几何段只写第 0 组，
+        // 因此编码不得 panic，解码后 extra 为空、第 0 组原样往返。
+        let mut m = sample_mesh(true);
+        m.extra_skin_sets.push(SkinWeightSet {
+            set_index: 1,
+            weights: vec![
+                SkinWeight {
+                    joints: [9, 8, 0, 0],
+                    weights: [0.25, 0.75, 0.0, 0.0],
+                };
+                3
+            ],
+        });
+
+        let payload = encode_models(&[m.clone()]);
+        let decoded = decode_models(&payload).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].skins.len(), 3);
+        assert_eq!(decoded[0].skins[0].joints, [1, 2, 0, 0]);
+        assert!(
+            decoded[0].extra_skin_sets.is_empty(),
+            "MFP1 不持久化额外权重组（当前格式限制）"
+        );
+        // 编码前的内存对象仍保留完整多组数据。
+        assert_eq!(m.extra_skin_sets.len(), 1);
+        assert_eq!(m.extra_skin_sets[0].set_index, 1);
+        assert_eq!(m.extra_skin_sets[0].weights[0].joints, [9, 8, 0, 0]);
     }
 
     #[test]

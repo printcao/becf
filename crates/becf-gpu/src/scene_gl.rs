@@ -53,6 +53,7 @@ extern "system" {
     fn glDisable(cap: u32);
     fn glDepthFunc(f: u32);
     fn glDepthMask(flag: u8);
+    fn glBlendFunc(sfactor: u32, dfactor: u32);
     fn glCullFace(mode: u32);
     fn glFrontFace(mode: u32);
     fn glPolygonOffset(factor: f32, units: f32);
@@ -286,6 +287,9 @@ const GL_UNSIGNED_BYTE: u32 = 0x1401;
 const GL_DEPTH_COMPONENT: u32 = 0x1902;
 const GL_DEPTH_COMPONENT24: u32 = 0x81A6;
 const GL_DEPTH24_STENCIL8: u32 = 0x88F0;
+const GL_DEPTH_STENCIL: u32 = 0x84F9;
+const GL_UNSIGNED_INT_24_8: u32 = 0x84FA;
+const GL_DEPTH_STENCIL_ATTACHMENT: u32 = 0x821A;
 const GL_DEPTH_ATTACHMENT: u32 = 0x8D00;
 const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
 const GL_FRAMEBUFFER: u32 = 0x8D40;
@@ -570,6 +574,13 @@ struct OpaqueCmd {
     tex: Option<u64>,
     /// GPU 蒙皮：每关节 4x4（列主序，行优先存储同 GL）；None = 非蒙皮指令。
     bones: Option<Vec<[f32; 16]>>,
+    /// 程序化表面种类（0 无 / 1 木纹 / 2 墙面 / 3 布绒；见 `render.surface`）。
+    surface: u8,
+    /// 不透明度（0..=1）。<1 时进入透明 pass：开 blend、关深度写、按距离从远到近排序。
+    /// LOD 交叉溶解期间新旧两档各带一个 alpha；默认 1.0（旧行为：不透明、不排序）。
+    alpha: f32,
+    /// 透明排序用的相机距离（世界空间，越大越远）；不透明命令忽略。
+    sort_dist: f32,
 }
 
 fn parse_f32(v: &str) -> Option<f32> {
@@ -721,6 +732,27 @@ pub struct SceneGl {
     fbo_depth_only: u32,
     tex_depth: u32,
 
+    // ── 环境光遮蔽（render.ao）：深度 resolve → 半分辨率 raw → 全分辨率合成 ──
+    /// AO 两个程序（计算 + 合成）；0 = 不可用 → AO 自动关。
+    ao_prog: u32,
+    ao_comp_prog: u32,
+    /// 空 VAO（全屏三角用 gl_VertexID，不需要顶点属性）。
+    vao_full: u32,
+    /// 深度 resolve 目标（GL_DEPTH24_STENCIL8 纹理，与 fbo_ms.rb_depth 同格式才能 blit）。
+    ao_depth_fbo: u32,
+    ao_depth_tex: u32,
+    /// 半分辨率 AO 原始值（RGBA8，R=遮蔽值 1=无遮蔽）。
+    ao_raw_fbo: u32,
+    ao_raw_tex: u32,
+    /// 全分辨率合成结果（tex_color × AO）。
+    ao_out_fbo: u32,
+    ao_out_tex: u32,
+    /// 能力开关（引擎每帧 set_ao 同步；默认关 = 未接线调用方保持旧画面）。
+    ao_enabled: bool,
+    ao_strength: f32,
+    /// 本帧是否跑了 AO（end_frame 决定回读结果 / blit_to_default 的源）。
+    ao_applied: bool,
+
     shadow_fbo: u32,
     shadow_tex_2d: u32,
     shadow_tex_spot: u32,
@@ -782,6 +814,9 @@ pub struct SceneGl {
     // ── 延迟不透明 draw list（反射重画 + 焦散接收者在 draw_water 前才确定） ──
     opaque_list: Vec<OpaqueCmd>,
     opaque_flushed: bool,
+    /// 下一条入队命令的程序化表面种类（`render.surface`：0 无 / 1 木纹 / 2 墙面 / 3 布绒）。
+    /// 由引擎在每条 `draw_mesh*` 前用 [`SceneGl::set_surface_kind`] 设置（缺省 0 = 不调制）。
+    surface_kind: u8,
     /// 本帧 view_proj 的逆矩阵（水面深度重建用）。
     inv_vp: Mat4,
     /// 方向光阴影槽位与光照方向（焦散可见度用；-1 = 无方向光阴影）。
@@ -873,6 +908,18 @@ impl SceneGl {
             tex_color: 0,
             fbo_depth_only: 0,
             tex_depth: 0,
+            ao_prog: 0,
+            ao_comp_prog: 0,
+            vao_full: 0,
+            ao_depth_fbo: 0,
+            ao_depth_tex: 0,
+            ao_raw_fbo: 0,
+            ao_raw_tex: 0,
+            ao_out_fbo: 0,
+            ao_out_tex: 0,
+            ao_enabled: false,
+            ao_strength: 1.0,
+            ao_applied: false,
             shadow_fbo: 0,
             shadow_tex_2d: 0,
             shadow_tex_spot: 0,
@@ -914,6 +961,7 @@ impl SceneGl {
             sky_params: None,
             opaque_list: Vec::new(),
             opaque_flushed: false,
+            surface_kind: 0,
             inv_vp: Mat4::identity(),
             dir_shadow_slot: -1,
             sun_dir: [0.0, -1.0, 0.0],
@@ -925,6 +973,8 @@ impl SceneGl {
         me.create_water_targets()?;
         me.water_prog = me.build_water_program()?;
         me.build_water_mesh()?;
+        // AO 程序（render.ao）：失败只降级 AO（主画面不受影响）。
+        me.build_ao_programs();
         // 默认天空（引擎/探针不调 set_sky 时也有 IBL）。
         me.rebuild_sky(
             [0.32, 0.52, 0.82],
@@ -970,6 +1020,19 @@ impl SceneGl {
         self.linear_debug = on;
     }
 
+    /// 环境光遮蔽开关与强度（`render.ao.enabled` / `render.ao.strength`，强度钳 [0,1]）。
+    /// 引擎每帧从能力配置同步（`becf_gpu::ao_cap()`）；从未调用时默认关 = 旧画面不变。
+    /// AO 只在 `linear_debug == false` 时生效（线性对拍路径保持逐像素一致）。
+    pub fn set_ao(&mut self, enabled: bool, strength: f32) {
+        self.ao_enabled = enabled;
+        self.ao_strength = if strength.is_nan() { 0.0 } else { strength.clamp(0.0, 1.0) };
+    }
+
+    /// 环境光遮蔽是否可用（程序与目标都建好了）。
+    pub fn ao_available(&self) -> bool {
+        self.ao_prog != 0 && self.ao_comp_prog != 0 && self.ao_depth_fbo != 0 && self.ao_raw_fbo != 0 && self.ao_out_fbo != 0
+    }
+
     pub fn set_shadow_quality(&mut self, q: ShadowQuality) -> Result<(), String> {
         if q != self.shadow_quality {
             self.shadow_quality = q;
@@ -997,6 +1060,7 @@ impl SceneGl {
         // 每帧重置：不透明命令列表与水面统计（draw_water/end_frame 会 flush）。
         self.opaque_list.clear();
         self.opaque_flushed = false;
+        self.ao_applied = false;
         self.stats.draw_calls = 0;
         self.stats.tris = 0;
         self.stats.water = false;
@@ -1213,6 +1277,24 @@ impl SceneGl {
         mat: &GpuMaterial,
         albedo: Option<u64>,
     ) -> Result<(), String> {
+        self.draw_mesh_textured_alpha(key, mesh, model, mat, albedo, 1.0, 0.0)
+    }
+
+    /// 同 [`Self::draw_mesh_textured`]，但带逐命令不透明度与透明排序距离。
+    ///
+    /// `alpha < 1.0` 的命令在 flush 时走透明 pass（`SRC_ALPHA`/`ONE_MINUS_SRC_ALPHA`、
+    /// 关深度写、按 `sort_dist` 从远到近）；`alpha=1.0` 保持原不透明路径。
+    /// LOD 交叉溶解用它同时提交新旧两档。
+    pub fn draw_mesh_textured_alpha(
+        &mut self,
+        key: u64,
+        mesh: &GpuMesh,
+        model: &Mat4,
+        mat: &GpuMaterial,
+        albedo: Option<u64>,
+        alpha: f32,
+        sort_dist: f32,
+    ) -> Result<(), String> {
         // 几何缓冲立即上传（幂等），但不发 draw call。
         self.mesh_buffers(key, mesh)?;
         self.opaque_list.push(OpaqueCmd {
@@ -1221,8 +1303,19 @@ impl SceneGl {
             mat: *mat,
             tex: albedo,
             bones: None,
+            surface: self.surface_kind,
+            alpha: alpha.clamp(0.0, 1.0),
+            sort_dist: if sort_dist.is_finite() { sort_dist } else { 0.0 },
         });
         Ok(())
+    }
+
+    /// 设置下一条入队网格的程序化表面种类（`render.surface`）。
+    ///
+    /// `kind`：0 无 / 1 木纹 / 2 墙面 / 3 布绒（`becf-engine::surfaces::surface_kind_of`）。
+    /// 实际是否调制还受全局能力位 `render.surface.enabled`（[`crate::surface_cap`]）控制。
+    pub fn set_surface_kind(&mut self, kind: u8) {
+        self.surface_kind = kind.min(3);
     }
 
     /// 提交一条 GPU 蒙皮网格：`bones` 为每关节蒙皮矩阵 `G·IBM`（`[f32;16]`，
@@ -1240,6 +1333,21 @@ impl SceneGl {
         albedo: Option<u64>,
         bones: &[[f32; 16]],
     ) -> Result<(), String> {
+        self.draw_mesh_skinned_alpha(key, mesh, model, mat, albedo, bones, 1.0, 0.0)
+    }
+
+    /// 同 [`Self::draw_mesh_skinned`]，但带逐命令 alpha 与透明排序距离（LOD 溶解用）。
+    pub fn draw_mesh_skinned_alpha(
+        &mut self,
+        key: u64,
+        mesh: &GpuMesh,
+        model: &Mat4,
+        mat: &GpuMaterial,
+        albedo: Option<u64>,
+        bones: &[[f32; 16]],
+        alpha: f32,
+        sort_dist: f32,
+    ) -> Result<(), String> {
         self.mesh_buffers(key, mesh)?;
         let n = bones.len().min(MAX_SKIN_BONES);
         self.opaque_list.push(OpaqueCmd {
@@ -1248,6 +1356,9 @@ impl SceneGl {
             mat: *mat,
             tex: albedo,
             bones: Some(bones[..n].to_vec()),
+            surface: self.surface_kind,
+            alpha: alpha.clamp(0.0, 1.0),
+            sort_dist: if sort_dist.is_finite() { sort_dist } else { 0.0 },
         });
         Ok(())
     }
@@ -1279,12 +1390,48 @@ impl SceneGl {
         self.bind_main_program(&vp, cam);
         let receivers = &self.caustic_receivers;
         let water_on = self.water.enabled && self.water.caustic > 0.0;
-        for cmd in &self.opaque_list {
+        // 不透明命令（alpha>=1）：深度写开、blend 关，按提交顺序画（与旧行为一致）。
+        for cmd in self.opaque_list.iter().filter(|c| c.alpha >= 0.999) {
             let caustic = water_on && receivers.contains(&cmd.key);
             self.draw_opaque_cmd(cmd, caustic);
             if let Some(b) = self.meshes.get(&cmd.key) {
                 self.stats.draw_calls += 1;
                 self.stats.tris += (b.index_count / 3) as u64;
+            }
+        }
+        // 透明命令（LOD 交叉溶解的新旧两档）：从远到近排序后混合，关深度写避免
+        // 半透明片互相遮挡；深度测试仍开（被不透明物体遮挡正确）。
+        let mut trans: Vec<usize> = self
+            .opaque_list
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.alpha < 0.999)
+            .map(|(i, _)| i)
+            .collect();
+        if !trans.is_empty() {
+            trans.sort_by(|&a, &b| {
+                self.opaque_list[b]
+                    .sort_dist
+                    .partial_cmp(&self.opaque_list[a].sort_dist)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            unsafe {
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                glDepthMask(0);
+            }
+            for i in trans {
+                let cmd = &self.opaque_list[i];
+                let caustic = water_on && receivers.contains(&cmd.key);
+                self.draw_opaque_cmd(cmd, caustic);
+                if let Some(b) = self.meshes.get(&cmd.key) {
+                    self.stats.draw_calls += 1;
+                    self.stats.tris += (b.index_count / 3) as u64;
+                }
+            }
+            unsafe {
+                glDepthMask(1);
+                glDisable(GL_BLEND);
             }
         }
     }
@@ -1338,6 +1485,8 @@ impl SceneGl {
             self.set_f("u_mat_roughness", cmd.mat.roughness.clamp(0.03, 1.0));
             self.set_f("u_mat_metallic", cmd.mat.metallic.clamp(0.0, 1.0));
             self.set_vec3("u_mat_emissive", cmd.mat.emissive);
+            // LOD 交叉溶解：逐命令 alpha（不透明命令恒 1.0，shader 输出不变）。
+            self.set_f("u_alpha", cmd.alpha);
 
             let has_tex = cmd
                 .tex
@@ -1350,6 +1499,9 @@ impl SceneGl {
                 (f.active_texture.unwrap())(GL_TEXTURE0);
             }
             self.set_i("u_caustic_receiver", if caustic_receiver { 1 } else { 0 });
+            // 程序化表面（render.surface）：能力位关 → 强制 0（不调制）。
+            let surf = if crate::surface_cap() { cmd.surface as i32 } else { 0 };
+            self.set_i("u_surface_kind", surf);
             self.apply_skin_uniforms(self.prog, "u_skinned", cmd.bones.as_deref());
 
             (f.bind_vertex_array.unwrap())(b.vao);
@@ -1561,6 +1713,12 @@ impl SceneGl {
     pub fn end_frame(&mut self) -> Result<Vec<u32>, String> {
         // 水面未画时（或未启用），在这里把延迟的不透明命令补画完。
         self.flush_opaque();
+        // 环境光遮蔽（render.ao）：linear_debug 时强制关（对拍要求逐像素一致）。
+        let ao_on = self.ao_enabled
+            && self.ao_strength > 0.0
+            && !self.linear_debug
+            && self.ao_available();
+        self.ao_applied = false;
         unsafe {
             let f = &self.fns;
             if self.samples > 1 {
@@ -1581,6 +1739,55 @@ impl SceneGl {
                 (f.bind_framebuffer.unwrap())(GL_FRAMEBUFFER, self.fbo_resolve);
             } else {
                 (f.bind_framebuffer.unwrap())(GL_FRAMEBUFFER, self.fbo_resolve);
+            }
+            if ao_on {
+                // ── 环境光遮蔽：深度 resolve → pass1 半分辨率 AO → pass2 全分辨率合成 ──
+                let (w, h) = (self.width, self.height);
+                let (aw, ah) = (w / 2, h / 2);
+                // 1) 深度 resolve（fbo_ms.rb_depth → ao_depth_fbo，同为 GL_DEPTH24_STENCIL8，GL_NEAREST）
+                (f.bind_framebuffer.unwrap())(GL_READ_FRAMEBUFFER, self.fbo_ms);
+                (f.bind_framebuffer.unwrap())(GL_DRAW_FRAMEBUFFER, self.ao_depth_fbo);
+                (f.blit_framebuffer.unwrap())(0, 0, w, h, 0, 0, w, h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+                // 2) pass1：半分辨率世界空间重建 AO
+                (f.bind_framebuffer.unwrap())(GL_FRAMEBUFFER, self.ao_raw_fbo);
+                glViewport(0, 0, aw, ah);
+                glDisable(GL_DEPTH_TEST);
+                glDepthMask(0);
+                glDisable(GL_BLEND);
+                glDisable(GL_CULL_FACE);
+                (f.use_program.unwrap())(self.ao_prog);
+                (f.active_texture.unwrap())(GL_TEXTURE6);
+                glBindTexture(GL_TEXTURE_2D, self.ao_depth_tex);
+                self.set_i_prog(self.ao_prog, "uDepth", 6);
+                let inv_vp = self.inv_vp;
+                self.set_mat4_prog(self.ao_prog, "uInvVp", &inv_vp);
+                let vp = self.view_proj;
+                self.set_mat4_prog(self.ao_prog, "uViewProj", &vp);
+                self.set_vec3_prog(self.ao_prog, "uCamPos", self.cam_pos);
+                self.set_vec3_prog(self.ao_prog, "uRes", [w as f32, h as f32, 0.0]);
+                self.set_vec3_prog(self.ao_prog, "uResHalf", [aw as f32, ah as f32, 0.0]);
+                (f.bind_vertex_array.unwrap())(self.vao_full);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                (f.bind_vertex_array.unwrap())(0);
+                // 3) pass2：全分辨率 4 tap 轻模糊 AO + 线性空间 mix 合成
+                (f.bind_framebuffer.unwrap())(GL_FRAMEBUFFER, self.ao_out_fbo);
+                glViewport(0, 0, w, h);
+                (f.use_program.unwrap())(self.ao_comp_prog);
+                (f.active_texture.unwrap())(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, self.tex_color);
+                (f.active_texture.unwrap())(GL_TEXTURE6);
+                glBindTexture(GL_TEXTURE_2D, self.ao_raw_tex);
+                self.set_i_prog(self.ao_comp_prog, "uColor", 0);
+                self.set_i_prog(self.ao_comp_prog, "uAO", 6);
+                self.set_vec3_prog(self.ao_comp_prog, "uRes", [w as f32, h as f32, 0.0]);
+                self.set_f_prog(self.ao_comp_prog, "uStrength", self.ao_strength);
+                (f.bind_vertex_array.unwrap())(self.vao_full);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                (f.bind_vertex_array.unwrap())(0);
+                (f.active_texture.unwrap())(GL_TEXTURE0);
+                (f.bind_framebuffer.unwrap())(GL_FRAMEBUFFER, self.ao_out_fbo);
+                self.ao_applied = true;
+                self.stats.draw_calls += 2;
             }
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
             let mut rgba = vec![0u8; (self.width * self.height * 4) as usize];
@@ -1680,7 +1887,9 @@ impl SceneGl {
     pub fn blit_to_default(&mut self) {
         unsafe {
             let f = &self.fns;
-            (f.bind_framebuffer.unwrap())(GL_READ_FRAMEBUFFER, self.fbo_resolve);
+            // AO 开启时本帧结果在 ao_out_fbo（全分辨率合成），否则仍是 fbo_resolve。
+            let src_fbo = if self.ao_applied { self.ao_out_fbo } else { self.fbo_resolve };
+            (f.bind_framebuffer.unwrap())(GL_READ_FRAMEBUFFER, src_fbo);
             (f.bind_framebuffer.unwrap())(GL_DRAW_FRAMEBUFFER, 0);
     (f.blit_framebuffer.unwrap())(
                 0,
@@ -1742,6 +1951,9 @@ impl SceneGl {
                 self.opaque_depth,
                 self.wr_color,
                 self.wr_depth,
+                self.ao_depth_tex,
+                self.ao_raw_tex,
+                self.ao_out_tex,
             ] {
                 if t != 0 {
                     glDeleteTextures(1, &t);
@@ -1758,6 +1970,9 @@ impl SceneGl {
                 self.fbo_depth_only,
                 self.opaque_fbo,
                 self.wr_fbo,
+                self.ao_depth_fbo,
+                self.ao_raw_fbo,
+                self.ao_out_fbo,
             ] {
                 if fb != 0 {
                     (f.delete_framebuffers.unwrap())(1, &fb);
@@ -1769,6 +1984,12 @@ impl SceneGl {
             self.opaque_depth = 0;
             self.wr_color = 0;
             self.wr_depth = 0;
+            self.ao_depth_tex = 0;
+            self.ao_raw_tex = 0;
+            self.ao_out_tex = 0;
+            self.ao_depth_fbo = 0;
+            self.ao_raw_fbo = 0;
+            self.ao_out_fbo = 0;
             self.rb_color = 0;
             self.rb_depth = 0;
             self.fbo_ms = 0;
@@ -1776,6 +1997,7 @@ impl SceneGl {
             self.fbo_depth_only = 0;
             self.opaque_fbo = 0;
             self.wr_fbo = 0;
+            self.ao_applied = false;
         }
         self.width = w;
         self.height = h;
@@ -2094,6 +2316,11 @@ impl SceneGl {
         self.bind_main_program(&reflect_vp, mirror_eye);
         let mut tris = 0u64;
         for cmd in &self.opaque_list {
+            // LOD 溶解中的半透明片不进平面反射（反射 pass 不做排序/混合，
+            // 画进去会是硬边 alpha 片）；过渡仅 0.3s，反射里短暂缺这一档可接受。
+            if cmd.alpha < 0.999 {
+                continue;
+            }
             // 反射里不重复加焦散（镜像地板的焦散无意义且会污染反射色）。
             self.draw_opaque_cmd(cmd, false);
             if let Some(b) = self.meshes.get(&cmd.key) {
@@ -2548,6 +2775,36 @@ impl SceneGl {
         Ok(prog)
     }
 
+    // ── 环境光遮蔽（render.ao）程序 ──
+    /// 编译 AO 两遍程序（深度重建 AO + 全分辨率合成）；失败只把 AO 降级为关。
+    fn build_ao_programs(&mut self) {
+        unsafe {
+            let f = &self.fns;
+            (f.gen_vertex_arrays.unwrap())(1, &mut self.vao_full);
+            (f.bind_vertex_array.unwrap())(0);
+        }
+        let pre_fs = ao_pre_fs_src();
+        let comp_fs = AO_COMP_FS_SRC.to_string();
+        let build = |fs_src: &str| -> Result<u32, String> {
+            let vs = compile_shader(&self.fns, GL_VERTEX_SHADER, AO_VS_SRC)?;
+            let fs = compile_shader(&self.fns, GL_FRAGMENT_SHADER, fs_src)?;
+            link_program(&self.fns, vs, fs)
+        };
+        let pre = build(&pre_fs);
+        let comp = build(&comp_fs);
+        match (pre, comp) {
+            (Ok(p), Ok(c)) => {
+                self.ao_prog = p;
+                self.ao_comp_prog = c;
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                self.ao_prog = 0;
+                self.ao_comp_prog = 0;
+                eprintln!("[scene-gl] AO 着色器编译失败，环境光遮蔽降级为关：{e}");
+            }
+        }
+    }
+
     fn build_water_program(&mut self) -> Result<u32, String> {
         let vs = compile_shader(&self.fns, GL_VERTEX_SHADER, WATER_VS_SRC)?;
         let fs = compile_shader(&self.fns, GL_FRAGMENT_SHADER, WATER_FS_SRC)?;
@@ -2626,6 +2883,65 @@ impl SceneGl {
                     return Err(format!("MSAA FBO 不完整：0x{s:04X}"));
                 }
                 samples /= 2;
+            }
+
+            // ── 环境光遮蔽目标（render.ao）：深度 resolve + 半分辨率 raw + 全分辨率 out ──
+            let (aw, ah) = ((w / 2).max(1), (h / 2).max(1));
+            glGenTextures(1, &mut self.ao_depth_tex);
+            glBindTexture(GL_TEXTURE_2D, self.ao_depth_tex);
+            glTexImage2D(
+                GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8 as i32, w, h, 0,
+                GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, std::ptr::null(),
+            );
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST as i32);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST as i32);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE as i32);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE as i32);
+            glBindTexture(GL_TEXTURE_2D, 0);
+            (f.gen_framebuffers.unwrap())(1, &mut self.ao_depth_fbo);
+            (f.bind_framebuffer.unwrap())(GL_FRAMEBUFFER, self.ao_depth_fbo);
+            (f.framebuffer_texture_2d.unwrap())(
+                GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, self.ao_depth_tex, 0,
+            );
+            (f.draw_buffers.unwrap())(1, &GL_NONE);
+            let s_d = (f.check_framebuffer_status.unwrap())(GL_FRAMEBUFFER);
+            if s_d != GL_FRAMEBUFFER_COMPLETE {
+                (f.delete_framebuffers.unwrap())(1, &self.ao_depth_fbo);
+                self.ao_depth_fbo = 0;
+                glDeleteTextures(1, &self.ao_depth_tex);
+                self.ao_depth_tex = 0;
+                eprintln!("[scene-gl] AO 深度 FBO 不完整（0x{s_d:04X}），AO 降级为关");
+            }
+            // raw（半分辨率）/ out（全分辨率）：RGBA8 线性过滤
+            for (which, tw, th) in [(0u8, aw, ah), (1u8, w, h)] {
+                let mut tex = 0u32;
+                let mut fbo = 0u32;
+                glGenTextures(1, &mut tex);
+                glBindTexture(GL_TEXTURE_2D, tex);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8 as i32, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, std::ptr::null());
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR as i32);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR as i32);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE as i32);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE as i32);
+                glBindTexture(GL_TEXTURE_2D, 0);
+                (f.gen_framebuffers.unwrap())(1, &mut fbo);
+                (f.bind_framebuffer.unwrap())(GL_FRAMEBUFFER, fbo);
+                (f.framebuffer_texture_2d.unwrap())(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+                let s = (f.check_framebuffer_status.unwrap())(GL_FRAMEBUFFER);
+                if s != GL_FRAMEBUFFER_COMPLETE {
+                    (f.delete_framebuffers.unwrap())(1, &fbo);
+                    glDeleteTextures(1, &tex);
+                    fbo = 0;
+                    tex = 0;
+                    eprintln!("[scene-gl] AO 颜色 FBO 不完整（0x{s:04X}），AO 降级为关");
+                }
+                if which == 0 {
+                    self.ao_raw_tex = tex;
+                    self.ao_raw_fbo = fbo;
+                } else {
+                    self.ao_out_tex = tex;
+                    self.ao_out_fbo = fbo;
+                }
             }
             (f.bind_framebuffer.unwrap())(GL_FRAMEBUFFER, 0);
             (f.bind_renderbuffer.unwrap())(GL_RENDERBUFFER, 0);
@@ -2774,93 +3090,39 @@ fn sky_gradient(y: f32, top: [f32; 3], horizon: [f32; 3], bottom: [f32; 3]) -> [
 
 /// 4×4 矩阵求逆（列主序输入/输出；奇异时返回单位阵）。
 fn invert_mat4(m: &Mat4) -> Mat4 {
-    // 先转成行主序，套用标准逆矩阵公式，再转回列主序。
-    let mut a = [0f32; 16];
-    for c in 0..4 {
-        for r in 0..4 {
-            a[r * 4 + c] = m.m[c][r];
+    // m.m[col][row]（列主序）；用 3×3 余子式求逆（行主序计算，再写回列主序）。
+    // 注意：旧实现（第四轮 AO 首次接线时）索引口径写错，逆矩阵并不满足 M × M⁻¹ = I；
+    // 只有 AO 世界空间重建用到它，已由单测 `invert_mat4_inverts_projection_view_and_roundtrips_world_points` 锁定。
+    let a = |r: usize, c: usize| m.m[c][r];
+    let det3 = |r0: usize, r1: usize, r2: usize, c0: usize, c1: usize, c2: usize| -> f32 {
+        a(r0, c0) * (a(r1, c1) * a(r2, c2) - a(r1, c2) * a(r2, c1))
+            - a(r0, c1) * (a(r1, c0) * a(r2, c2) - a(r1, c2) * a(r2, c0))
+            + a(r0, c2) * (a(r1, c0) * a(r2, c1) - a(r1, c1) * a(r2, c0))
+    };
+    let mut cof = [[0f32; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            let rows: Vec<usize> = (0..4).filter(|&i| i != r).collect();
+            let cols: Vec<usize> = (0..4).filter(|&j| j != c).collect();
+            let minor = det3(rows[0], rows[1], rows[2], cols[0], cols[1], cols[2]);
+            let sign = if (r + c) % 2 == 0 { 1.0 } else { -1.0 };
+            cof[r][c] = sign * minor;
         }
     }
-    let inv = [
-        a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15]
-            + a[9] * a[7] * a[14]
-            + a[13] * a[6] * a[11]
-            - a[13] * a[7] * a[10],
-        -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15]
-            - a[8] * a[7] * a[14]
-            - a[12] * a[6] * a[11]
-            + a[12] * a[7] * a[10],
-        a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15]
-            + a[8] * a[7] * a[13]
-            + a[12] * a[5] * a[11]
-            - a[12] * a[7] * a[9],
-        -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14]
-            - a[8] * a[6] * a[13]
-            - a[12] * a[5] * a[10]
-            + a[12] * a[6] * a[9],
-        -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15]
-            - a[9] * a[3] * a[14]
-            - a[13] * a[2] * a[11]
-            + a[13] * a[3] * a[10],
-        a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15]
-            + a[8] * a[3] * a[14]
-            + a[12] * a[2] * a[11]
-            - a[12] * a[3] * a[10],
-        -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15]
-            - a[8] * a[3] * a[13]
-            - a[12] * a[1] * a[11]
-            + a[12] * a[3] * a[9],
-        a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14]
-            + a[8] * a[2] * a[13]
-            + a[12] * a[1] * a[10]
-            - a[12] * a[2] * a[9],
-        a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15]
-            + a[5] * a[3] * a[14]
-            + a[13] * a[2] * a[7]
-            - a[13] * a[3] * a[6],
-        -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15]
-            - a[4] * a[3] * a[14]
-            - a[12] * a[2] * a[7]
-            + a[12] * a[3] * a[6],
-        a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15]
-            + a[4] * a[3] * a[13]
-            + a[12] * a[1] * a[7]
-            - a[12] * a[3] * a[5],
-        -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14]
-            - a[4] * a[2] * a[13]
-            - a[12] * a[1] * a[6]
-            + a[12] * a[2] * a[5],
-        -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11]
-            - a[5] * a[3] * a[10]
-            - a[9] * a[2] * a[7]
-            + a[9] * a[3] * a[6],
-        a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11]
-            + a[4] * a[3] * a[10]
-            + a[8] * a[2] * a[7]
-            - a[8] * a[3] * a[6],
-        -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11]
-            - a[4] * a[3] * a[9]
-            - a[8] * a[1] * a[7]
-            + a[8] * a[3] * a[5],
-        a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10]
-            + a[4] * a[2] * a[9]
-            + a[8] * a[1] * a[6]
-            - a[8] * a[2] * a[5],
-    ];
-    let det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
+    let det = a(0, 0) * cof[0][0] + a(0, 1) * cof[0][1] + a(0, 2) * cof[0][2] + a(0, 3) * cof[0][3];
     if det.abs() < 1e-12 {
         return Mat4::identity();
     }
     let inv_det = 1.0 / det;
     let mut out = Mat4::identity();
-    for c in 0..4 {
-        for r in 0..4 {
-            out.m[c][r] = inv[r * 4 + c] * inv_det;
+    for row in 0..4 {
+        for col in 0..4 {
+            // 逆矩阵 inv[row][col] = cof[col][row] / det；存回 m[col][row]
+            out.m[col][row] = cof[col][row] * inv_det;
         }
     }
     out
 }
-
 fn compile_shader(f: &GlFns, kind: u32, src: &str) -> Result<u32, String> {
     unsafe {
         let sh = (f.create_shader.unwrap())(kind);
@@ -3005,6 +3267,141 @@ fn choose_and_set_pixel_format(hdc: Hdc) -> bool {
 
 // ───────────────────────────── 着色器 ─────────────────────────────
 
+const AO_VS_SRC: &str = r#"#version 330
+// 全屏三角：gl_VertexID 0/1/2 → (-1,-1) (3,-1) (-1,3)，不需要顶点缓冲/属性。
+void main() {
+    vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+    gl_Position = vec4(p, 0.0, 1.0);
+}
+"#;
+
+/// 半分辨率 AO 计算：从深度纹理用 uInvVp 重建世界坐标，法线用相邻像素世界位置叉积，
+/// 16 tap 黄金角螺旋（半径 __RADIUS__ m、增益 __GAIN__）；半径像素数按 dFdx(P) 的世界像素尺寸换算并夹到 1..48 px。
+/// 数值与 Ocean 后端（scene_ocean.rs ao_fs）同一套，只把视图空间换成世界空间。
+fn ao_pre_fs_src() -> String {
+    AO_PRE_FS_SRC_T
+        .replace("__TAPS__", &crate::scene_ocean::AO_TAPS.to_string())
+        .replace("__RADIUS__", &format!("{:.4}", crate::scene_ocean::AO_RADIUS))
+        .replace("__GAIN__", &format!("{:.4}", crate::scene_ocean::AO_GAIN))
+}
+
+const AO_PRE_FS_SRC_T: &str = r#"#version 330
+uniform sampler2D uDepth;   // 单元 6：resolve 后的 GL_DEPTH24_STENCIL8 深度
+uniform mat4 uInvVp;        // 逆 view_proj（世界空间重建）
+uniform mat4 uViewProj;     // view_proj（半球采样点投影回屏幕）
+uniform vec3 uCamPos;       // 世界空间相机位置
+uniform vec3 uRes;          // 全分辨率 (w, h)
+uniform vec3 uResHalf;      // 本 pass 目标 (aw, ah)
+out vec4 frag_color;
+
+const int AO_TAPS = __TAPS__;
+const float AO_RADIUS = __RADIUS__;
+const float AO_GAIN = __GAIN__;
+const float AO_BIAS = 0.04;   // 采样点判定的世界空间深度偏差（m）
+
+vec3 ao_world_pos(vec2 uv, float d) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 w = uInvVp * vec4(ndc, d * 2.0 - 1.0, 1.0);
+    return w.xyz / (abs(w.w) < 1e-6 ? 1e-6 : w.w);
+}
+float ao_hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+void main() {
+    // 当前半分辨率纹素中心（uv 归一化后同比例映射到全分辨率深度纹理）
+    vec2 cell = floor(gl_FragCoord.xy);
+    vec2 uv = (cell + 0.5) / uResHalf.xy;
+    float d0 = texture(uDepth, uv).r;
+    if (d0 >= 1.0) { frag_color = vec4(1.0); return; }
+    vec3 P = ao_world_pos(uv, d0);
+    vec2 h = 1.0 / uResHalf.xy;                                // 半分辨率纹素步长（uv 空间）
+    // 法线：显式取 4 邻居重建世界位置做差分；优先用「更近的那一侧」，
+    // 避免轮廓处把背景的巨大重建点带进导数（dFdx 跨深度断崖 → 轮廓黑边）。
+    float dL = texture(uDepth, uv - vec2(h.x, 0.0)).r;
+    float dR = texture(uDepth, uv + vec2(h.x, 0.0)).r;
+    float dD = texture(uDepth, uv - vec2(0.0, h.y)).r;
+    float dU = texture(uDepth, uv + vec2(0.0, h.y)).r;
+    vec3 PL = ao_world_pos(uv - vec2(h.x, 0.0), dL);
+    vec3 PR = ao_world_pos(uv + vec2(h.x, 0.0), dR);
+    vec3 PD = ao_world_pos(uv - vec2(0.0, h.y), dD);
+    vec3 PU = ao_world_pos(uv + vec2(0.0, h.y), dU);
+    vec3 dx = P - PL;
+    if (dL >= 1.0 || (dR < 1.0 && length(PR - P) < length(P - PL))) { dx = PR - P; }
+    if (dL >= 1.0 && dR >= 1.0) { dx = vec3(0.0); }
+    vec3 dy = P - PD;
+    if (dD >= 1.0 || (dU < 1.0 && length(PU - P) < length(P - PD))) { dy = PU - P; }
+    if (dD >= 1.0 && dU >= 1.0) { dy = vec3(0.0); }
+    vec3 N = vec3(0.0);
+    if (dot(dx, dx) > 1e-12 && dot(dy, dy) > 1e-12) {
+        N = normalize(cross(dx, dy));
+    } else if (dot(dx, dx) > 1e-12) {
+        N = normalize(cross(dx, uCamPos - P));
+    } else if (dot(dy, dy) > 1e-12) {
+        N = normalize(cross(uCamPos - P, dy));
+    } else {
+        N = normalize(uCamPos - P);
+    }
+    if (dot(N, uCamPos - P) < 0.0) { N = -N; }
+    // 半球切空间基（tangent/bitangent）
+    vec3 up = abs(N.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 T = normalize(cross(up, N));
+    vec3 B = cross(N, T);
+    float rot = ao_hash12(cell) * 6.2831853;
+    float occ = 0.0;
+    for (int i = 0; i < AO_TAPS; i++) {
+        // 16 tap：半球内按面积均匀分布（sqrt 半径 + 黄金角），带每像素旋转去带状
+        float fi = float(i) + 0.5;
+        float rr = sqrt(fi / float(AO_TAPS));                 // 0..1（半径比例）
+        float a = fi * 2.39996323 + rot;
+        vec2 disc = vec2(cos(a), sin(a)) * rr;
+        float z = sqrt(max(1.0 - dot(disc, disc), 0.0));
+        vec3 dir = T * disc.x + B * disc.y + N * z;           // 法线朝向半球单位方向
+        vec3 S = P + dir * (AO_RADIUS * rr);                  // 采样点（半球内半径 AO_RADIUS）
+        // 采样点投影回屏幕：若该像素的真实几何比采样点更靠近相机 → 采样点被遮挡
+        // （「采样点穿进几何体内」判据，背景墙在轮廓后方不会被误判成遮蔽 → 无轮廓黑边）
+        vec4 clip = uViewProj * vec4(S, 1.0);
+        if (clip.w <= 1e-4) { continue; }
+        vec2 suv = clip.xy / clip.w * 0.5 + 0.5;
+        if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) { continue; }
+        float ds = texture(uDepth, suv).r;
+        if (ds >= 1.0) { continue; }
+        vec3 Q = ao_world_pos(suv, ds);
+        if (length(Q - uCamPos) < length(S - uCamPos) - AO_BIAS) {
+            float t = clamp(length(Q - P) / AO_RADIUS, 0.0, 1.0);
+            occ += 1.0 - t * t * (3.0 - 2.0 * t);
+        }
+    }
+    float ao = clamp(1.0 - occ * AO_GAIN / float(AO_TAPS), 0.0, 1.0);
+    frag_color = vec4(ao, ao, ao, 1.0);
+}
+"#;
+
+/// 全分辨率合成：4 tap 双线性轻模糊 AO，线性空间 `color × mix(1, ao, strength)`。
+const AO_COMP_FS_SRC: &str = r#"#version 330
+uniform sampler2D uColor;   // 单元 0：resolve 后的主画面（sRGB 8 位）
+uniform sampler2D uAO;      // 单元 6：半分辨率 AO raw（R=AO）
+uniform vec3 uRes;          // 全分辨率 (w, h)
+uniform float uStrength;    // render.ao.strength（0..1）
+out vec4 frag_color;
+void main() {
+    vec2 uv = gl_FragCoord.xy / uRes.xy;
+    vec3 c = texture(uColor, uv).rgb;
+    // 9 tap（3x3，步长 1.5 全分辨率像素 = 0.75 AO 纹素）压半分辨率逐像素旋转噪声
+    float a = 0.0;
+    for (int yy = -1; yy <= 1; ++yy) {
+        for (int xx = -1; xx <= 1; ++xx) {
+            a += texture(uAO, uv + vec2(float(xx), float(yy)) * (1.5 / uRes.xy)).r;
+        }
+    }
+    a /= 9.0;
+    float k = mix(1.0, clamp(a, 0.0, 1.0), clamp(uStrength, 0.0, 1.0));
+    vec3 lin = pow(max(c, vec3(0.0)), vec3(2.2)) * k;
+    frag_color = vec4(pow(lin, vec3(1.0 / 2.2)), 1.0);
+}
+"#;
+
 const VS_SRC: &str = r#"#version 330
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_normal;
@@ -3067,6 +3464,8 @@ uniform float u_mat_roughness;
 uniform float u_mat_metallic;
 uniform vec3 u_mat_emissive;
 
+// 逐绘制命令不透明度（LOD 交叉溶解）；不透明命令恒 1.0。
+uniform float u_alpha;
 uniform float u_linear_debug;
 uniform int u_light_count;
 uniform int u_dir_count;
@@ -3095,6 +3494,8 @@ uniform float u_water_caustic;
 uniform int u_caustic_receiver;
 uniform vec3 u_sun_dir;
 uniform int u_dir_shadow_slot;
+// 程序化表面（render.surface）：0 无 / 1 木纹 / 2 墙面 / 3 布绒（能力位关时引擎传 0）。
+uniform int u_surface_kind;
 
 struct Light {
     vec4 pos_range;
@@ -3185,6 +3586,58 @@ float caustic_pattern(vec2 p, float t) {
     return clamp(c1 * 0.75 + c2 * 0.55, 0.0, 1.0);
 }
 
+// ── 程序化表面（render.surface）：世界空间三平面程序化花纹，乘到 albedo ──
+float surf_hash(vec2 p) {
+    p = fract(p * vec2(123.34, 345.45));
+    p += dot(p, p + 34.345);
+    return fract(p.x * p.y);
+}
+float surf_noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(surf_hash(i), surf_hash(i + vec2(1.0, 0.0)), u.x),
+               mix(surf_hash(i + vec2(0.0, 1.0)), surf_hash(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+float surf_fbm(vec2 p) {
+    float s = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 4; ++i) { s += a * surf_noise(p); p = p * 2.03 + vec2(17.1, 9.2); a *= 0.5; }
+    return s;
+}
+// 木纹：扭曲年轮环带（0..1 明暗）+ 纵向纤维条纹 → 约 0.72..1.16 倍
+float surf_wood(vec2 p) {
+    float warp = surf_fbm(p * vec2(0.9, 0.55)) * 1.6;
+    float rings = 0.5 + 0.5 * sin((p.x * 0.55 + p.y * 1.1 + warp) * 7.0);
+    rings = smoothstep(0.12, 0.88, rings);
+    float fiber = surf_noise(vec2(p.x * 0.35 + p.y * 0.1, p.y * 9.0));
+    return mix(0.72, 1.16, rings * (0.72 + 0.28 * fiber));
+}
+// 墙面（灰泥）：低频斑驳 + 中频麻点 → 约 0.70..1.16 倍
+float surf_plaster(vec2 p) {
+    float m = surf_fbm(p * 0.85);
+    float pit = surf_noise(p * 7.0);
+    return clamp(0.78 + 0.34 * m + 0.10 * (pit - 0.5), 0.70, 1.16);
+}
+// 布绒：经纬编织凸点 + 绒面低频起伏 → 约 0.72..1.14 倍
+float surf_cloth(vec2 p) {
+    float wx = 0.5 + 0.5 * sin(p.x * 38.0);
+    float wy = 0.5 + 0.5 * sin(p.y * 38.0);
+    float pile = surf_fbm(p * 3.2);
+    return clamp(0.78 + 0.20 * (wx * wy) + 0.22 * (pile - 0.5), 0.72, 1.14);
+}
+float surf_eval(vec2 p, int kind) {
+    if (kind == 1) { return surf_wood(p); }
+    if (kind == 2) { return surf_plaster(p); }
+    return surf_cloth(p);
+}
+// 三平面混合：按法线主轴权重在 YZ/XZ/XY 三个平面投影上采样（不依赖 UV）。
+float surface_mod(vec3 world, vec3 n, int kind) {
+    vec3 w = pow(abs(n), vec3(4.0));
+    w /= max(w.x + w.y + w.z, 1e-4);
+    return surf_eval(world.zy, kind) * w.x + surf_eval(world.xz, kind) * w.y + surf_eval(world.xy, kind) * w.z;
+}
+
 void main() {
     vec3 n = normalize(v_normal);
     if (u_linear_debug > 0.5) {
@@ -3195,13 +3648,17 @@ void main() {
             ndl += max(dot(n, normalize(-L[i].dir_cone.xyz)), 0.0);
         }
         ndl = clamp(ndl, 0.0, 1.0);
-        frag_color = vec4(u_mat_albedo * max(v_albedo, vec3(1e-4)) * (u_ambient + (1.0 - u_ambient) * ndl), 1.0);
+        frag_color = vec4(u_mat_albedo * max(v_albedo, vec3(1e-4)) * (u_ambient + (1.0 - u_ambient) * ndl), u_alpha);
         return;
     }
     vec3 v = normalize(u_cam_pos - v_world);
     // 贴图 albedo（sRGB 已由硬件转线性）；无贴图走材质色。顶点色当前恒为白，保留乘法兼容。
     vec3 albedo = (u_has_albedo != 0) ? texture(u_albedo, v_uv).rgb : u_mat_albedo;
     albedo *= max(v_albedo, vec3(1e-4));
+    // 程序化表面调制（木纹/墙面/布绒）：只改漫反射 albedo，不碰精度；线性调试路径不经过这里。
+    if (u_surface_kind > 0) {
+        albedo *= surface_mod(v_world, n, u_surface_kind);
+    }
     float rough = clamp(u_mat_roughness, 0.03, 1.0);
     vec3 f0 = mix(vec3(0.04), albedo, u_mat_metallic);
     vec3 diffuse_color = albedo * (1.0 - u_mat_metallic);
@@ -3285,7 +3742,7 @@ void main() {
     // 简单的 Reinhard 压缩，避免强光过曝成纯白块
     color = color / (color + vec3(1.0));
     color = pow(color, vec3(1.0 / 2.2));
-    frag_color = vec4(color, 1.0);
+    frag_color = vec4(color, u_alpha);
 }
 "#;
 
@@ -3474,6 +3931,46 @@ void main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invert_mat4_inverts_projection_view_and_roundtrips_world_points() {
+        // AO 世界空间重建依赖 `inv_vp = invert(view_proj)` 与 `uViewProj`（半球采样点投影回屏幕）
+        // 严格互逆：这里用真实透视机位数值校验。
+        let proj = Mat4::perspective(55f32.to_radians(), 984.0 / 582.0, 0.1, 200.0);
+        let view = Mat4::look_at(
+            becf_core::math::Vec3::new(3.2, 3.0, -5.0),
+            becf_core::math::Vec3::new(2.556_765_8, 2.860_827, -4.247_085_6),
+            becf_core::math::Vec3::new(0.0, 1.0, 0.0),
+        );
+        let vp = proj.mul(&view);
+        let inv = invert_mat4(&vp);
+        let id = vp.mul(&inv);
+        for c in 0..4 {
+            for r in 0..4 {
+                let want = if c == r { 1.0 } else { 0.0 };
+                assert!(
+                    (id.m[c][r] - want).abs() < 2e-4,
+                    "view_proj × inv_vp 应为单位阵：m[{c}][{r}] = {}",
+                    id.m[c][r]
+                );
+            }
+        }
+        // world → clip(ndc) → inv_vp → world 往返
+        for w in [
+            becf_core::math::Vec3::new(-3.6, 2.0, 3.2),
+            becf_core::math::Vec3::new(0.0, 0.0, 0.0),
+            becf_core::math::Vec3::new(0.2, -0.6, -1.2),
+        ] {
+            let ndc = vp.transform_point(w);
+            let back = inv.transform_point(ndc);
+            assert!(
+                (back.x - w.x).abs() < 1e-3
+                    && (back.y - w.y).abs() < 1e-3
+                    && (back.z - w.z).abs() < 1e-3,
+                "重建应还原世界点：{w:?} → {ndc:?} → {back:?}"
+            );
+        }
+    }
 
     #[test]
     fn face_normal_is_unit() {

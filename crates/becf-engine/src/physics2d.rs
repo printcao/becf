@@ -791,8 +791,17 @@ pub fn step_world_tracked(
     if !ccd_prev.is_empty() {
         let matrix = world.phys2d.clone();
         apply_ccd_frame(world, dt, &ccd_prev, &tile_solids, &matrix);
-        // 动态-动态 CCD：双方都开 ccd 的动态对做相对扫掠，TOI 截停 + 冲量响应。
-        apply_ccd_dynamic_pairs(world, dt, &dyn_prev, &matrix, &mut stats);
+        // 动态-动态 CCD：双方都开 ccd 的动态对做相对扫掠，TOI 截停 + 冲量响应；
+        // 截停成功时补发接触进入边沿（state/events 由本帧统一持有）。
+        apply_ccd_dynamic_pairs(
+            world,
+            dt,
+            &dyn_prev,
+            &matrix,
+            state,
+            &mut events,
+            &mut stats,
+        );
     }
 
     // 帧级 Stay：上一帧结束接触、本帧结束仍接触，且本帧不是刚 enter 的。
@@ -2402,12 +2411,19 @@ fn ccd_dynamic_pair_snapshot(
 /// * 扫掠用子步后的真实位移（含重力/阻尼/子步碰撞截断），不是匀速外推；
 /// * 只在 `1e-3 < t < 1-1e-3`（帧内早期接触）且当前相对法向速度仍接近时响应；
 ///   起点已重叠（`t≈0`）或帧末才接触的交给子步离散求解，已反弹/分离的不重复冲量；
-/// * 截停后本帧剩余时间不再补模拟（与静态 CCD 一致），下一帧继续。
+/// * 截停后本帧剩余时间不再补模拟（与静态 CCD 一致），下一帧继续；
+/// * 截停成功时补发固体接触边沿：若帧末离散接触集合未记录该对、且本帧尚未发过同对
+///   `contact_entered`，则把它写入 `state.last_contacts`/法线并追加进入事件；子步已
+///   记录或本帧已发过 enter 的不重复发。帧级 stay 由 [`step_world_tracked`] 在本函数
+///   之后统一判定（`frame_last_contacts` 与新 `last_contacts` 的交集，且已有 enter 时
+///   跳过 stay）。
 fn apply_ccd_dynamic_pairs(
     world: &mut EntityWorld,
     dt: f32,
     dyn_prev: &[Option<(f32, f32)>],
     matrix: &Physics2DWorld,
+    state: &mut Physics2DState,
+    events: &mut TriggerEvents,
     stats: &mut StepStats,
 ) {
     if dt <= 0.0 {
@@ -2419,6 +2435,7 @@ fn apply_ccd_dynamic_pairs(
             let Some(s) = ccd_dynamic_pair_snapshot(world, ia, ib, dyn_prev, matrix) else {
                 continue;
             };
+            let (id_a, id_b) = (world.entities[ia].id, world.entities[ib].id);
 
             let dxa = s.ga.cx - s.pa.0;
             let dya = s.ga.cy - s.pa.1;
@@ -2535,6 +2552,42 @@ fn apply_ccd_dynamic_pairs(
                 }
             }
             stats.pair_resolves += 1;
+
+            // 补发接触边沿：高速隧穿时离散子步从未把该对放进 current_contacts，
+            // 这里在 TOI 截停后把它补进帧末接触集合/法线与事件流。
+            // * 最后一个子步已记录该对（`state.last_contacts` 含它）时，离散路径
+            //   已发过 enter，不重复发；
+            // * 本帧已发过同对 enter（子步内先接触、后分离，再被 CCD 截停）也不重复；
+            // * 帧级 stay 由 `step_world_tracked` 在本函数返回后统一判定：若该对
+            //   上一帧末就在接触且本帧仍在，会发 stay；若本帧刚补发 enter，则 stay
+            //   逻辑因 enter 已存在而跳过。
+            let pair = (id_a, id_b);
+            let already_in_last = state.last_contacts.contains(&pair);
+            record_contact(
+                &mut state.last_contacts,
+                &mut state.normals,
+                id_a,
+                id_b,
+                hit.nx,
+                hit.ny,
+                stats,
+            );
+            if !already_in_last
+                && !events
+                    .contact_entered
+                    .iter()
+                    .any(|e| (e.a, e.b) == pair)
+            {
+                let edge = ContactEdge {
+                    kind: TriggerEventKind::Enter,
+                    a: id_a,
+                    b: id_b,
+                    nx: hit.nx,
+                    ny: hit.ny,
+                };
+                events.contact_entered.push(edge);
+                events.contact_transitions.push(ContactTransition { edge });
+            }
         }
     }
 }
@@ -4411,6 +4464,98 @@ mod tests {
             body_of(&w, b).velocity_x.abs() < 1.0,
             "等质量非弹性碰撞后 B 应近静止：{}",
             body_of(&w, b).velocity_x
+        );
+    }
+
+    #[test]
+    fn dynamic_dynamic_ccd_tunneled_pair_emits_contact_enter() {
+        // 1200u/s 相向：16 个子步内相对位移仍大于直径，离散窄相全程不记录接触；
+        // 帧末 CCD 在 TOI 截停后必须补发恰好一条 contact_entered，并把该对写入
+        // 帧末/帧级接触记忆，法线为 B→A（A 在左时为 -X）。
+        let mut w = make_world();
+        let mut ra = dyn_body();
+        ra.gravity_scale = 0.0;
+        ra.velocity_x = 1200.0;
+        ra.ccd = true;
+        let a = add_circle(&mut w, "a", -0.6, 0.0, 0.5, Some(ra), false);
+        let mut rb = dyn_body();
+        rb.gravity_scale = 0.0;
+        rb.velocity_x = -1200.0;
+        rb.ccd = true;
+        let b = add_circle(&mut w, "b", 0.6, 0.0, 0.5, Some(rb), false);
+
+        let mut state = Physics2DState::default();
+        let (_stats, events) = step_world_tracked(&mut w, FIXED_DT, &mut state);
+
+        let enters: Vec<_> = events
+            .contact_entered
+            .iter()
+            .filter(|e| (e.a, e.b) == (a, b))
+            .collect();
+        assert_eq!(
+            enters.len(),
+            1,
+            "高速隧穿被 CCD 截停后应补发恰好一次进入事件，实际 {:?}",
+            events.contact_entered
+        );
+        let edge = enters[0];
+        assert_eq!(edge.kind, TriggerEventKind::Enter);
+        assert!(
+            (edge.nx + 1.0).abs() < 1e-4 && edge.ny.abs() < 1e-4,
+            "法线应为 B→A 的 -X：nx={} ny={}",
+            edge.nx,
+            edge.ny
+        );
+        assert!(
+            state.last_contacts.contains(&(a, b)),
+            "帧末接触集合应包含 CCD 截停对"
+        );
+        assert!(
+            state.frame_last_contacts.contains(&(a, b)),
+            "帧级接触记忆应包含 CCD 截停对"
+        );
+        assert_eq!(
+            events
+                .contact_transitions
+                .iter()
+                .filter(|t| (t.edge.a, t.edge.b) == (a, b))
+                .count(),
+            1,
+            "contact_transitions 也应记录这一次进入"
+        );
+    }
+
+    #[test]
+    fn dynamic_dynamic_discrete_contact_does_not_duplicate_ccd_enter() {
+        // 低速、子步可捕获：离散求解器已在帧内发过 enter 并把对留在帧末集合，
+        // CCD 后处理不得再补发第二条进入事件。
+        let mut w = make_world();
+        let mut ra = dyn_body();
+        ra.gravity_scale = 0.0;
+        ra.velocity_x = 10.0;
+        ra.ccd = true;
+        let a = add_circle(&mut w, "a", -0.6, 0.0, 0.5, Some(ra), false);
+        let mut rb = dyn_body();
+        rb.gravity_scale = 0.0;
+        rb.velocity_x = -10.0;
+        rb.ccd = true;
+        let b = add_circle(&mut w, "b", 0.6, 0.0, 0.5, Some(rb), false);
+
+        let mut state = Physics2DState::default();
+        let (_stats, events) = step_world_tracked(&mut w, FIXED_DT, &mut state);
+
+        assert!(
+            state.last_contacts.contains(&(a, b)),
+            "离散求解后该对应在帧末接触集合中"
+        );
+        let enter_count = events
+            .contact_entered
+            .iter()
+            .filter(|e| (e.a, e.b) == (a, b))
+            .count();
+        assert_eq!(
+            enter_count, 1,
+            "离散已发 enter 时 CCD 不得重复补发，实际 {enter_count}"
         );
     }
 

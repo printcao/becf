@@ -9,6 +9,7 @@ pub mod bmp_tex;
 pub mod fbx;
 pub mod glb;
 pub mod jpeg_tex;
+pub mod meshopt_codec;
 pub mod obj;
 pub mod png_tex;
 pub mod tga_tex;
@@ -35,8 +36,13 @@ pub struct CpuMesh {
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
-    /// 每顶点 4 骨骼索引 + 4 权重（v1 只透传，不做蒙皮）。
+    /// 第 0 组骨骼权重（glTF `JOINTS_0`/`WEIGHTS_0`）：每顶点 4 骨骼索引 +
+    /// 4 权重（v1 只透传，不做蒙皮）。MFP1 几何段与运行时目前只消费这一组。
     pub skins: Vec<SkinWeight>,
+    /// 第 1 组及以后的骨骼权重（`JOINTS_1`/`WEIGHTS_1`、`JOINTS_2`/…），
+    /// 按 `set_index` 升序。glTF 规范允许每组最多 4 个影响，超过 4 骨骼时
+    /// 用额外的 `JOINTS_n`/`WEIGHTS_n` 对承载；导入期原样保留，MFP1 暂不持久化。
+    pub extra_skin_sets: Vec<SkinWeightSet>,
 }
 
 impl CpuMesh {
@@ -54,6 +60,19 @@ impl CpuMesh {
 pub struct SkinWeight {
     pub joints: [u16; 4],
     pub weights: [f32; 4],
+}
+
+/// 第 n 组每顶点骨骼权重（glTF `JOINTS_n`/`WEIGHTS_n`，n≥1）。
+///
+/// 第 0 组为兼容既有 MFP/运行时 ABI 仍放在 [`CpuMesh::skins`]；
+/// 其余组按 `set_index` 升序存于 [`CpuMesh::extra_skin_sets`]。
+/// 同一 n 的 `JOINTS_n` 与 `WEIGHTS_n` 必须成对出现（glTF 规范）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SkinWeightSet {
+    /// glTF 属性后缀 n（`JOINTS_n`/`WEIGHTS_n`）。
+    pub set_index: u32,
+    /// 每顶点 4 关节索引 + 4 权重；长度通常等于顶点数。
+    pub weights: Vec<SkinWeight>,
 }
 
 /// 解码后的纹理（RGBA8）。
