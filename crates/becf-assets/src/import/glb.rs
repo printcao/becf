@@ -147,11 +147,36 @@ fn parse_glb(bytes: &[u8]) -> Result<GlbImport> {
 /// GLB 容器路径与文本 glTF 路径（[`load_gltf_text`]）共用本函数，
 /// 避免两份几何/材质逻辑漂移。`image_resolver` 仅文本 glTF 传 `Some`
 /// （读取相对 URI 的外部图片）；GLB 传 `None`，外部图片维持“占位 + 错误原因”。
+/// meshopt（`EXT_meshopt_compression`）暂不支持解码：bufferView 带该扩展**且没有**
+/// 未压缩回退（`bufferView.buffer` 缺省）时显式返回 `Unsupported`；
+/// 有回退的视图按回退的原样数据照常解析（符合扩展的 fallback 语义）。
+fn reject_meshopt_compressed_views(gltf: &Value) -> Result<()> {
+    let Some(views) = gltf.get("bufferViews").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for (bi, bv) in views.iter().enumerate() {
+        let has_ext = bv
+            .get("extensions")
+            .and_then(|e| e.get("EXT_meshopt_compression"))
+            .is_some();
+        if has_ext && bv.get("buffer").is_none() {
+            return Err(AssetError::Unsupported(format!(
+                "bufferView {bi} 使用 EXT_meshopt_compression（meshopt 压缩）且无未压缩回退，暂不支持；请重新导出为未压缩或 KHR_draco_mesh_compression"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn parse_gltf_document(
     gltf: &Value,
     buffers: Vec<Vec<u8>>,
     image_resolver: Option<&dyn Fn(&str) -> Option<Vec<u8>>>,
 ) -> Result<GlbImport> {
+    // meshopt（EXT_meshopt_compression）评估结论：暂不接入解码器（纯 Rust 候选
+    // `meshopt-pure` 1.3.0，见 docs/reports/meshopt-eval-20261216.md）。对没有未压缩
+    // 回退的压缩 bufferView 必须显式报 Unsupported，绝不把压缩位流当成顶点数据读出乱码。
+    reject_meshopt_compressed_views(gltf)?;
     let ctx = GltfCtx { gltf, buffers };
 
     // 内嵌图像（先于材质：baseColorTexture 经 textures.source 指向 images）。
@@ -941,45 +966,58 @@ pub fn parse_glb_rig(bytes: &[u8]) -> Result<Rig> {
         let node = nodes.get(ni).ok_or_else(|| {
             AssetError::Format(format!("skin joint {ji} 指向不存在的 node {ni}"))
         })?;
-        if node.get("matrix").is_some() {
-            return Err(AssetError::Unsupported(format!(
-                "关节 `{}` 使用 matrix 而非 TRS；当前烘焙器仅支持 TRS",
-                node_name(nodes, ni)
-            )));
-        }
-        let translation = node
-            .get("translation")
-            .and_then(Value::as_array)
-            .map(|a| {
-                let mut v = [0.0f32; 3];
-                for (k, x) in a.iter().take(3).enumerate() {
-                    v[k] = x.as_f64().unwrap_or(0.0) as f32;
-                }
-                v
-            })
-            .unwrap_or([0.0; 3]);
-        let rotation = node
-            .get("rotation")
-            .and_then(Value::as_array)
-            .map(|a| {
-                let mut v = [0.0f32, 0.0, 0.0, 1.0];
-                for (k, x) in a.iter().take(4).enumerate() {
-                    v[k] = x.as_f64().unwrap_or(if k == 3 { 1.0 } else { 0.0 }) as f32;
-                }
-                v
-            })
-            .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-        let scale = node
-            .get("scale")
-            .and_then(Value::as_array)
-            .map(|a| {
-                let mut v = [1.0f32; 3];
-                for (k, x) in a.iter().take(3).enumerate() {
-                    v[k] = x.as_f64().unwrap_or(1.0) as f32;
-                }
-                v
-            })
-            .unwrap_or([1.0; 3]);
+        // 关节节点的局部变换：优先 matrix（Khronos 样本如 RiggedSimple 的关节用 matrix 给出），
+        // 分解为 T*R*S 后照常烘焙；否则读 translation/rotation/scale。
+        let (translation, rotation, scale) = if let Some(arr) = node.get("matrix").and_then(Value::as_array) {
+            if arr.len() != 16 {
+                return Err(AssetError::Format(format!(
+                    "关节 `{}` 的 matrix 必须 16 个元素",
+                    node_name(nodes, ni)
+                )));
+            }
+            let mut m = [0.0f32; 16];
+            for (k, x) in arr.iter().enumerate() {
+                m[k] = x.as_f64().ok_or_else(|| {
+                    AssetError::Format(format!("关节 `{}` 的 matrix 含非数值", node_name(nodes, ni)))
+                })? as f32;
+            }
+            decompose_matrix_trs(&m)?
+        } else {
+            let translation = node
+                .get("translation")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    let mut v = [0.0f32; 3];
+                    for (k, x) in a.iter().take(3).enumerate() {
+                        v[k] = x.as_f64().unwrap_or(0.0) as f32;
+                    }
+                    v
+                })
+                .unwrap_or([0.0; 3]);
+            let rotation = node
+                .get("rotation")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    let mut v = [0.0f32, 0.0, 0.0, 1.0];
+                    for (k, x) in a.iter().take(4).enumerate() {
+                        v[k] = x.as_f64().unwrap_or(if k == 3 { 1.0 } else { 0.0 }) as f32;
+                    }
+                    v
+                })
+                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            let scale = node
+                .get("scale")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    let mut v = [1.0f32; 3];
+                    for (k, x) in a.iter().take(3).enumerate() {
+                        v[k] = x.as_f64().unwrap_or(1.0) as f32;
+                    }
+                    v
+                })
+                .unwrap_or([1.0; 3]);
+            (translation, rotation, scale)
+        };
         let parent_node = parent_of[ni];
         // 仅当父节点本身也是 skin 关节时才建立关节父子关系；否则 -1（蒙皮根）。
         let parent_joint = if parent_node >= 0 {
@@ -1623,6 +1661,68 @@ fn walk_node(
     Ok(())
 }
 
+/// 把 glTF 列主序 4x4 仿射矩阵（`arr[col*4+row]`）分解为 `T * R * S`。
+/// 用于 skin joint 节点以 `matrix` 给出局部变换的模型（如 Khronos `RiggedSimple`）。
+/// 镜像（det<0）折叠为 X 轴负缩放；非仿射底行或零缩放列返回错误。
+fn decompose_matrix_trs(m: &[f32; 16]) -> Result<([f32; 3], [f32; 4], [f32; 3])> {
+    if m.iter().any(|v| !v.is_finite()) {
+        return Err(AssetError::Format("节点 matrix 含非有限值".into()));
+    }
+    if m[3].abs() > 1e-5 || m[7].abs() > 1e-5 || m[11].abs() > 1e-5 || (m[15] - 1.0).abs() > 1e-4 {
+        return Err(AssetError::Unsupported(
+            "节点 matrix 不是仿射变换（底行须为 0,0,0,1），无法分解为 TRS".into(),
+        ));
+    }
+    let t = [m[12], m[13], m[14]];
+    let c0 = [m[0], m[1], m[2]];
+    let c1 = [m[4], m[5], m[6]];
+    let c2 = [m[8], m[9], m[10]];
+    let len = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let (mut sx, sy, sz) = (len(c0), len(c1), len(c2));
+    if sx < 1e-12 || sy < 1e-12 || sz < 1e-12 {
+        return Err(AssetError::Unsupported(
+            "节点 matrix 含零长度缩放列，无法分解为 TRS".into(),
+        ));
+    }
+    // det = c0 · (c1 × c2)；负行列式（镜像）把符号吸收到 X 缩放下。
+    let cross = [
+        c1[1] * c2[2] - c1[2] * c2[1],
+        c1[2] * c2[0] - c1[0] * c2[2],
+        c1[0] * c2[1] - c1[1] * c2[0],
+    ];
+    let det = c0[0] * cross[0] + c0[1] * cross[1] + c0[2] * cross[2];
+    if det < 0.0 {
+        sx = -sx;
+    }
+    // 去缩放后的旋转列（列主序），r_ij = 行 i 列 j。
+    let r0 = [c0[0] / sx, c0[1] / sx, c0[2] / sx];
+    let r1 = [c1[0] / sy, c1[1] / sy, c1[2] / sy];
+    let r2 = [c2[0] / sz, c2[1] / sz, c2[2] / sz];
+    let (r00, r01, r02) = (r0[0], r1[0], r2[0]);
+    let (r10, r11, r12) = (r0[1], r1[1], r2[1]);
+    let (r20, r21, r22) = (r0[2], r1[2], r2[2]);
+    let trace = r00 + r11 + r22;
+    let q = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        [(r21 - r12) / s, (r02 - r20) / s, (r10 - r01) / s, 0.25 * s]
+    } else if r00 > r11 && r00 > r22 {
+        let s = (1.0 + r00 - r11 - r22).max(0.0).sqrt() * 2.0;
+        [0.25 * s, (r01 + r10) / s, (r02 + r20) / s, (r21 - r12) / s]
+    } else if r11 > r22 {
+        let s = (1.0 + r11 - r00 - r22).max(0.0).sqrt() * 2.0;
+        [(r01 + r10) / s, 0.25 * s, (r12 + r21) / s, (r02 - r20) / s]
+    } else {
+        let s = (1.0 + r22 - r00 - r11).max(0.0).sqrt() * 2.0;
+        [(r02 + r20) / s, (r12 + r21) / s, 0.25 * s, (r10 - r01) / s]
+    };
+    let ql = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if ql < 1e-12 {
+        return Err(AssetError::Format("节点 matrix 旋转分量退化".into()));
+    }
+    let q = [q[0] / ql, q[1] / ql, q[2] / ql, q[3] / ql];
+    Ok((t, q, [sx, sy, sz]))
+}
+
 fn node_matrix(node: &Value) -> Result<Mat4> {
     if let Some(m) = node.get("matrix").and_then(Value::as_array) {
         if m.len() != 16 {
@@ -2049,5 +2149,72 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decompose_matrix_trs_round_trips_trs_and_mirror() {
+        // 非平凡四元数（单位化）+ 非均匀缩放 + 平移。
+        let v = [0.2f32, 0.3, 0.4];
+        let w = 0.8f32;
+        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + w * w).sqrt();
+        let q = [v[0] / n, v[1] / n, v[2] / n, w / n];
+        let rot = quat_to_mat4(q);
+        let t = [1.0f32, -2.0, 3.5];
+        let compose = |s: [f32; 3]| -> [f32; 16] {
+            let mut arr = [0.0f32; 16];
+            for c in 0..3 {
+                for r in 0..3 {
+                    arr[c * 4 + r] = rot.m[c][r] * s[c];
+                }
+            }
+            arr[12] = t[0];
+            arr[13] = t[1];
+            arr[14] = t[2];
+            arr[15] = 1.0;
+            arr
+        };
+        let rebuild = |t: [f32; 3], q: [f32; 4], s: [f32; 3]| -> [f32; 16] {
+            let rot = quat_to_mat4(q);
+            let mut arr = [0.0f32; 16];
+            for c in 0..3 {
+                for r in 0..3 {
+                    arr[c * 4 + r] = rot.m[c][r] * s[c];
+                }
+            }
+            arr[12] = t[0];
+            arr[13] = t[1];
+            arr[14] = t[2];
+            arr[15] = 1.0;
+            arr
+        };
+        let max_diff = |a: &[f32; 16], b: &[f32; 16]| -> f32 {
+            a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+        };
+
+        // 正缩放：分解出的 TRS 重量级应还原原矩阵。
+        let orig = compose([2.0, 0.5, 1.5]);
+        let (t2, q2, s2) = decompose_matrix_trs(&orig).expect("仿射矩阵应可分解");
+        assert_eq!(t2, t);
+        assert!((s2[0] - 2.0).abs() < 1e-5 && (s2[1] - 0.5).abs() < 1e-5 && (s2[2] - 1.5).abs() < 1e-5, "s2={s2:?}");
+        let rebuilt = rebuild(t2, q2, s2);
+        assert!(max_diff(&orig, &rebuilt) < 1e-4, "正缩放重建矩阵偏差过大\norig={orig:?}\nrebuilt={rebuilt:?}");
+
+        // 镜像（det<0）：分解折叠为 X 负缩放，重建矩阵仍必须等于原矩阵。
+        let mir = compose([2.0, 0.5, -1.5]);
+        let (t3, q3, s3) = decompose_matrix_trs(&mir).expect("镜像仿射矩阵应可分解");
+        assert!(s3[0] < 0.0, "镜像应折叠到 X 负缩放，s3={s3:?}");
+        let rebuilt3 = rebuild(t3, q3, s3);
+        assert!(max_diff(&mir, &rebuilt3) < 1e-4, "镜像重建矩阵偏差过大\nmir={mir:?}\nrebuilt={rebuilt3:?}");
+
+        // 非仿射（投影底行）应显式报错，不静默。
+        let mut bad = orig;
+        bad[3] = 0.5;
+        assert!(decompose_matrix_trs(&bad).is_err(), "非仿射矩阵必须报错");
+        // 零缩放列应报错。
+        let mut flat = compose([1.0, 1.0, 1.0]);
+        for r in 0..3 {
+            flat[4 + r] = 0.0;
+        }
+        assert!(decompose_matrix_trs(&flat).is_err(), "零缩放列必须报错");
     }
 }

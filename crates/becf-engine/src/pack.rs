@@ -1460,8 +1460,9 @@ pub fn diagnostic_cli_help() -> &'static str {
      \x20                          （无 swap 直显），其它值不覆盖默认。\n\
      \x20 BECF_AA=<档位>          抗锯齿档位（off|msaa4|msaa8|ssaa2）；优先级低于 --aa、高于引擎配置。\n\
      \x20 BECF_PROJECT_ROOT=<目录> 项目根覆盖（日志目录、.level 宿主查找等）；未设置时按 exe 所在目录解析。\n\
-     \x20 BECF_SCENE_GPU=0      关闭 3D Game/Play 视图的 GPU 场景通道（阴影贴图/贴图 albedo/IBL/水面），\n\
-     \x20                          回退旧的 CPU 顶点着色路径；默认开（仅 Game/Play，Scene 视图始终走旧路径）。\n\
+     \x20 BECF_SCENE_GPU=0      关闭 3D 视图的 GPU 场景通道（阴影贴图/贴图 albedo/IBL/水面），\n\
+     \x20                          回退旧的 CPU 顶点着色路径；默认开（Scene 与 Game/Play 的 3D 透视视图\n\
+     \x20                          均走 GPU 场景通道；正交相机/2D 视图不走）。\n\
      \x20 BECF_SHADOW_QUALITY=<档>  方向光阴影图档位：off|low(1024)|mid(2048，默认)|high(4096)；\n\
      \x20                          off = 不建阴影图也不跑阴影 pass（阴影对比图的\"关\"档）。\n\
      \x20 BECF_WATER=0/1        关闭/开启水面 pass（默认由场景里名为 Water 或\"水面\"的实体决定）。\n\

@@ -153,6 +153,54 @@ fn plain_triangle_glb_still_loads() {
     assert_eq!(import.meshes[0].positions.len(), 3);
 }
 
+/// meshopt（EXT_meshopt_compression）评估后的口径（第三轮）：
+/// 没有未压缩回退的压缩 bufferView 必须显式报 Unsupported（不得把压缩位流当顶点读）；
+/// 带未压缩回退（bufferView 仍有 buffer）时按回退数据照常解析。
+#[test]
+fn meshopt_compressed_view_without_fallback_is_rejected_and_fallback_decodes() {
+    let mut bin = Vec::new();
+    for v in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        bin.extend_from_slice(&v.to_le_bytes());
+    }
+    let base = |view: &str, buffers: &str| {
+        format!(
+            r#"{{
+              "asset": {{"version": "2.0"}},
+              "extensionsUsed": ["EXT_meshopt_compression"],
+              "scene": 0,
+              "scenes": [{{"nodes": [0]}}],
+              "nodes": [{{"mesh": 0}}],
+              "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}, "mode": 4}}]}}],
+              "accessors": [{{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                "min": [0,0,0], "max": [1,1,1]}}],
+              "bufferViews": [{view}],
+              "buffers": [{buffers}]
+            }}"#
+        )
+    };
+    let ext = r#""extensions": {"EXT_meshopt_compression": {"buffer": 0, "byteOffset": 0, "byteLength": 36, "byteStride": 12, "count": 3, "mode": "ATTRIBUTES", "filter": "NONE"}}"#;
+
+    // 无回退（bufferView 没有 buffer 字段）：显式 Unsupported，点名扩展。
+    let json = base(&format!(r#"{{"byteLength": 36, {ext}}}"#), r#"{"byteLength": 36, "extensions": {"EXT_meshopt_compression": {"fallback": true}}}"#);
+    let err = becf_assets::load_glb_full(&glb_bytes(&json, &bin))
+        .expect_err("无回退的 meshopt 压缩视图必须报错");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("EXT_meshopt_compression"),
+        "错误必须点名扩展，实际：{msg}"
+    );
+
+    // 带回退（bufferView 仍有 buffer）：按回退数据解析出 3 个顶点。
+    let json_ok = base(
+        &format!(r#"{{"buffer": 0, "byteOffset": 0, "byteLength": 36, {ext}}}"#),
+        r#"{"byteLength": 36}"#,
+    );
+    let import = becf_assets::load_glb_full(&glb_bytes(&json_ok, &bin))
+        .expect("有未压缩回退的 bufferView 应照常解析回退数据");
+    assert_eq!(import.meshes.len(), 1);
+    assert_eq!(import.meshes[0].positions.len(), 3);
+}
+
 /// Khronos Box/glTF-Draco 的真实 Draco 位流（Box.bin 前 118B；bufferView
 /// byteLength=118，原 buffer 120B 尾部 2B 为对齐填充）。
 /// 来源 URL 见模块文档；SHA256 见 docs/reports/draco-20261216.md。
@@ -242,4 +290,84 @@ fn real_draco_box_decodes_vertices_and_indices() {
     // 统计信息应反映解码后的几何。
     assert_eq!(import.stats.vertex_count, 24);
     assert_eq!(import.stats.triangle_count, 12);
+}
+
+/// Khronos `RiggedSimple/glTF-Draco` 真实带骨骼 Draco 样本（gltf+bin 合成 GLB）。
+///
+/// 来源：
+/// https://cdn.jsdelivr.net/gh/KhronosGroup/glTF-Sample-Models@master/2.0/RiggedSimple/glTF-Draco/RiggedSimple.gltf
+/// https://cdn.jsdelivr.net/gh/KhronosGroup/glTF-Sample-Models@master/2.0/RiggedSimple/glTF-Draco/RiggedSimple0.bin
+/// （本机 raw.githubusercontent 连接重置，经 fastly.jsdelivr.net 下载；两文件合成 GLB 后内联进仓库。）
+/// SHA256：RiggedSimple.gltf `EF345D43…`、RiggedSimple0.bin `C0196C3E…`、
+/// 合成 GLB `346C2254C4ADB2C50759D208462DA983EE0ED98F488E378BE415C6B616A08BAE`。
+const RIGGED_SIMPLE_DRACO_GLB: &[u8] = include_bytes!("data/riggedsimple_draco.glb");
+
+#[test]
+fn real_draco_skinned_sample_decodes_joints_and_weights() {
+    // 第三轮收口：Draco 压缩的 JOINTS_0（u16，unique id 0）+ WEIGHTS_0（float×4，unique id 3）
+    // 的端到端验证。原 Round2 只覆盖 POSITION/NORMAL/UV，骨骼属性未用真实样本验证过。
+    let import = becf_assets::load_glb_full(RIGGED_SIMPLE_DRACO_GLB)
+        .expect("真实带骨骼 Draco 样本必须解码成功");
+    assert_eq!(import.meshes.len(), 1, "RiggedSimple 应只有 1 个网格");
+    let m = &import.meshes[0];
+    eprintln!(
+        "[draco-skin] verts={} indices={} tris={} skins(per-vertex)={} skinInfo={:?}",
+        m.positions.len(),
+        m.indices.len(),
+        m.triangle_count(),
+        m.skins.len(),
+        import.skins
+    );
+    assert_eq!(m.positions.len(), 160, "POSITION 顶点数应为 160");
+    assert_eq!(m.indices.len(), 564, "索引数应为 564");
+    assert_eq!(m.triangle_count(), 188, "三角数应为 188");
+    assert!(
+        m.indices.iter().all(|&i| (i as usize) < m.positions.len()),
+        "所有索引必须落在顶点范围内"
+    );
+
+    // 每顶点 4 骨骼索引 + 4 权重必须与顶点数对齐（Draco 解码得到，不是补零默认）。
+    assert_eq!(m.skins.len(), m.positions.len(), "JOINTS_0/WEIGHTS_0 必须每顶点一份");
+    for (vi, sw) in m.skins.iter().enumerate() {
+        for &j in &sw.joints {
+            assert!(j < 2, "顶点 {vi} 的关节索引 {j} 超出 skin.joints=2");
+        }
+        let sum: f32 = sw.weights.iter().sum();
+        assert!(
+            (sum - 1.0).abs() < 0.05,
+            "顶点 {vi} 权重和应≈1（归一化/反量化正确），实际 {sum}：{:?}",
+            sw.weights
+        );
+        assert!(
+            sw.weights.iter().all(|w| w.is_finite() && *w > -0.02),
+            "顶点 {vi} 权重不应为负数/NaN：{:?}",
+            sw.weights
+        );
+    }
+    // 真实分配：既不是全 0 也不是全同一关节（证明解码出的是样本权重而不是默认值）。
+    let j0 = m.skins.iter().filter(|s| s.joints[0] == 0).count();
+    let j1 = m.skins.iter().filter(|s| s.joints[0] == 1).count();
+    eprintln!("[draco-skin] 主关节分布 joint0={j0} joint1={j1}");
+    assert!(j0 > 0 && j1 > 0, "样本应同时包含两根骨骼的权重，实际 joint0={j0} joint1={j1}");
+
+    // skins 元数据（glTF skin 描述）也必须解析出来。
+    assert_eq!(import.skins.len(), 1, "RiggedSimple 应有 1 个 skin");
+    assert_eq!(import.skins[0].joint_count, 2, "skin 应有 2 个关节");
+    assert!(
+        import.skins[0].has_inverse_bind_matrices,
+        "skin 应声明 inverseBindMatrices"
+    );
+
+    // 骨骼层级（parse_glb_rig）走同一 GLB，Draco 扩展不应阻碍 Rig 解析。
+    let rig = becf_assets::parse_glb_rig(RIGGED_SIMPLE_DRACO_GLB)
+        .expect("带骨骼 Draco GLB 的 Rig 必须解析成功");
+    assert_eq!(rig.joints.len(), 2, "Rig 应有 2 个关节");
+    eprintln!(
+        "[draco-skin] rig joints: {:?}",
+        rig.joints
+            .iter()
+            .map(|j| (j.name.clone(), j.parent))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(rig.joints.iter().filter(|j| j.parent < 0).count(), 1, "应恰好 1 个根关节");
 }

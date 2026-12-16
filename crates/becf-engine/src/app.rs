@@ -1990,6 +1990,13 @@ impl App {
             self.game.set_3d(is_3d);
             // GPU 场景通道的时间基准（水面波纹/焦散）：与游戏时钟同源，保证同一 t 可复现。
             self.edit_render.scene_time = self.time;
+            // 第三轮收口：render.shadow 能力面板值（配置文件显式写的 render.shadow）同步到
+            // GPU 场景通道阴影档位；环境变量 BECF_SHADOW_QUALITY 存在时优先（沿用既有语义）。
+            if std::env::var_os("BECF_SHADOW_QUALITY").is_none() {
+                if let Some(q) = crate::caps::render_shadow_quality_config(&self.editor.cap_state) {
+                    self.edit_render.set_shadow_quality_cap(&q);
+                }
+            }
             // Edit/Play 分离门禁（第 24 轮）：Edit 态只跑编辑器输入与渲染。
             // 模拟/脚本/物理由 `ctx.playing|ctx.editor` 下传后统一不推进，
             // 模型时钟由 becf-engine `set_editor_freeze` 压回 bind pose(t=0)。
@@ -2080,11 +2087,23 @@ impl App {
             // Edit 态场景渲染（Unity Scene 语义）：引擎按 `EditorModel.world` 自己出图，
             // 不依赖宿主画世界；随后给选中实体画黄色 GPU 反向壳剪影（贴模型边缘）。
             // 位置在宿主 update 之后、`reset_clip` 之前：吃到视口裁剪，也不与 Play 自绘叠加。
+            // 第三轮收口：stats overlay 的 Scene 统计默认清空（本帧不是 GPU 场景通道时
+            // 回退读 fb 计数）；实际走 edit_render.draw 的路径在 draw 之后注入。
+            self.editor.scene_gpu_stats = None;
             if let Some(cam) = editor_view {
                 let mut icon_screens: Vec<(u64, f32, f32)> = Vec::new();
+                let mut overlay_stats: Option<(u64, u64, u64)> = None;
                 if let Some(world) = self.editor.editor_entity_world() {
                     self.edit_render
                         .draw(&mut self.fb, world, cam, vp_rect, editor_near_far);
+                    if self.edit_render.gpu_active {
+                        let s = self.edit_render.gpu_stats;
+                        overlay_stats = Some((
+                            s.draw_calls as u64,
+                            s.tris,
+                            (s.total_ms * 1000.0) as u64,
+                        ));
+                    }
                     // P0-E：场景图标 GPU overlay（世界之后、剪影之前 →
                     // 图标压在世界之上但不遮黄色剪影与 gizmo；Play 态不进这段）。
                     let icons = self.editor.icon_instances();
@@ -2111,6 +2130,7 @@ impl App {
                 }
                 // 借用结束后回执图标位置（拾取下一帧用；图标关时清空）。
                 self.editor.set_icon_screens(icon_screens);
+                self.editor.scene_gpu_stats = overlay_stats;
             }
             // Play 态兜底：宿主未提供游戏相机时（如编辑器内置 EmptyGame），
             // 用编辑器静态网格渲染器绘制权威实体世界，保证“进入 Play 能看到模型”。
@@ -2153,6 +2173,14 @@ impl App {
                         vp_rect,
                         editor_near_far,
                     );
+                    if self.edit_render.gpu_active {
+                        let s = self.edit_render.gpu_stats;
+                        self.editor.scene_gpu_stats = Some((
+                            s.draw_calls as u64,
+                            s.tris,
+                            (s.total_ms * 1000.0) as u64,
+                        ));
+                    }
                     // 2026-12-14（3D 收口批 I）：回执本帧真实机位，供证据 JSON 断言
                     // 「Play 用游戏相机、不是编辑器自由相机」。
                     if self.editor.is_playing() {

@@ -13,6 +13,8 @@
 //!   "base":  ".",                      // 可选：脚本相对路径根（默认=本文件目录）
 //!   "frames": 60,                      // 可选：跑多少帧（默认 60）
 //!   "dt": 0.0166667,                   // 可选：每帧秒数（默认 1/60）
+//!   "viewport": [1280, 720],           // 可选：视口逻辑像素 [宽, 高] → 2D 相机边界 aspect=w/h
+//!   "aspect": 1.7777778,               // 可选：直接指定 2D 相机 aspect（优先于 viewport；默认 1.0）
 //!   "save_initial": "scenes/demo.bscene", // 可选：Play **前**存初始场景
 //!   "save_runtime": "logs/run/demo.runtime.bscene", // 可选：Play 后另存运行期场景（不覆盖初始）
 //!   "inventory": "logs/run/demo.entities.json",     // 可选：运行期实体/生成清单 JSON
@@ -221,6 +223,11 @@ fn run(root: &Json, script_path: &Path) -> Result<PlayRunReport, String> {
         .and_then(Json::as_f64)
         .map(|v| v as f32)
         .unwrap_or(1.0 / 60.0);
+    // 第三轮收口：2D 相机边界（camera2d::update_camera_2d_aspect）横向半宽 =
+    // ortho_size * aspect。旧实现把 aspect 写死 1.0 → 16:9 工程里无头 Play 的
+    // 相机边界夹紧范围与编辑器/游戏内（真实视口 w/h）不一致，边界用例会假绿/假红。
+    // 现在从脚本读：`aspect`（直接值，优先）或 `viewport: [w, h]`（w/h）；都没写才退 1.0。
+    let aspect = parse_aspect(root)?;
 
     let mut initial_save_path = None;
     if let Some(rel) = str_of(root, "save_initial") {
@@ -241,8 +248,8 @@ fn run(root: &Json, script_path: &Path) -> Result<PlayRunReport, String> {
     // （只剩首帧一次 press，轴向立刻回 0）。这里复用同一个 Input 走 begin_frame。
     let mut injected = crate::input::Input::new();
     let mut per_frame_calls = Vec::with_capacity(frames.min(4096) as usize);
-    // 2D 物理跨帧状态（触发进入/离开边沿）；无头回放没有视口/帧缓冲，
-    // 相机 aspect 退化为 1.0（正交半高口径下横向半宽=半高）。
+    // 2D 物理跨帧状态（触发进入/离开边沿）；无头回放没有真实帧缓冲，
+    // 相机 aspect 取脚本 `aspect`/`viewport`（缺省仍为 1.0，见 parse_aspect）。
     let mut phys_state = crate::physics2d::Physics2DState::default();
     for i in 0..frames {
         if !key_script.is_empty() || !mouse_script.is_empty() {
@@ -314,8 +321,8 @@ fn run(root: &Json, script_path: &Path) -> Result<PlayRunReport, String> {
         );
         rt.api
             .push_trigger_events(&rt.model.world, &trigger_events);
-        // 2D 相机跟随/边界：物理之后推进；无头无真实视口尺寸，aspect=1.0。
-        crate::camera2d::update_camera_2d_aspect(&mut rt.model.world, dt, 1.0);
+        // 2D 相机跟随/边界：物理之后推进；aspect 来自脚本 `aspect`/`viewport`（默认 1.0）。
+        crate::camera2d::update_camera_2d_aspect(&mut rt.model.world, dt, aspect);
         if per_frame_calls.len() < 4096 {
             per_frame_calls.push(n);
         }
@@ -507,6 +514,33 @@ fn str_of(v: &Json, key: &str) -> Option<String> {
     v.get(key).and_then(Json::as_str).map(str::to_string)
 }
 
+/// 解析无头 Play 的 2D 相机视口 aspect：
+/// - `"aspect": <正数>` —— 直接使用（优先）；
+/// - `"viewport": [宽, 高]` —— w/h；
+/// - 都缺省 → 1.0（与旧行为一致）。
+/// 显式写了但值非法 → 报错，不静默退化（否则边界用例会假绿）。
+fn parse_aspect(root: &Json) -> Result<f32, String> {
+    if let Some(v) = root.get("aspect").and_then(Json::as_f64) {
+        let a = v as f32;
+        if a.is_finite() && a > 0.0 {
+            return Ok(a);
+        }
+        return Err(format!("aspect 必须是正数：{a}"));
+    }
+    if let Some(vp) = root.get("viewport").and_then(Json::as_arr) {
+        if vp.len() != 2 {
+            return Err("viewport 必须是 [宽, 高] 两个数".to_string());
+        }
+        let w = vp[0].as_f64().unwrap_or(0.0) as f32;
+        let h = vp[1].as_f64().unwrap_or(0.0) as f32;
+        if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+            return Ok(w / h);
+        }
+        return Err(format!("viewport 宽高必须是正数：{w}×{h}"));
+    }
+    Ok(1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,5 +603,25 @@ mod tests {
         let err = run_file(&p).expect_err("未知 op 应报错");
         assert!(err.contains("未知操作"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 第三轮：headless_play 的 2D 相机 aspect 不再写死 1.0 —— 从脚本
+    /// `aspect` / `viewport` 读取，缺省 1.0，非法值报错。
+    #[test]
+    fn headless_aspect_from_script_viewport_or_aspect() {
+        // 缺省 → 1.0（保持旧行为）
+        let none = parse(r#"{"frames":1}"#).unwrap();
+        assert_eq!(parse_aspect(&none).unwrap(), 1.0);
+        // viewport: [w,h] → w/h（16:9）
+        let vp = parse(r#"{"viewport":[1280,720]}"#).unwrap();
+        assert!((parse_aspect(&vp).unwrap() - 16.0 / 9.0).abs() < 1e-6);
+        // aspect 直接给值，且优先于 viewport
+        let both = parse(r#"{"aspect":2.0,"viewport":[1280,720]}"#).unwrap();
+        assert_eq!(parse_aspect(&both).unwrap(), 2.0);
+        // 非法值必须报错（不静默退化为 1.0）
+        assert!(parse_aspect(&parse(r#"{"aspect":0}"#).unwrap()).is_err());
+        assert!(parse_aspect(&parse(r#"{"aspect":-1.5}"#).unwrap()).is_err());
+        assert!(parse_aspect(&parse(r#"{"viewport":[1280]}"#).unwrap()).is_err());
+        assert!(parse_aspect(&parse(r#"{"viewport":[0,720]}"#).unwrap()).is_err());
     }
 }

@@ -1173,7 +1173,7 @@ fn project_file_badge(name: &str) -> (&'static str, u32) {
         "py" => ("Py", INFO),
         "cs" => ("C#", WARN),
         "bscene" => ("S", TEXT_MUTED),
-        "png" | "jpg" | "jpeg" | "tga" => ("T", OK),
+        "png" | "jpg" | "jpeg" | "bmp" | "tga" => ("T", OK),
         "obj" | "gltf" | "glb" => ("M", WARN),
         "ogg" | "wav" | "opus" => ("A", INFO),
         "json" | "toml" => ("{}", TEXT_FAINT),
@@ -1597,6 +1597,10 @@ pub struct Editor {
     pub hover_scene: bool,
     pub caps: CapabilityRegistry,
     pub cap_state: CapabilityState,
+    /// 第三轮收口：Scene 视图 GPU 场景通道本帧统计 `(draw_calls, tris, gpu_us)`。
+    /// 由宿主在 `edit_render.draw(...)` 之后每帧注入；`None` 表示本帧不是 GPU 场景通道
+    /// （CPU/旧路径），stats_overlay 回退读 `fb.gpu_draw_calls()`。
+    pub scene_gpu_stats: Option<(u64, u64, u64)>,
     pub cap_panel: CapabilityPanel,
     pub runtime: RenderRuntimeStatus,
     /// 编辑器进程内时钟，用于给面板投递的日志打 mm:ss 时间戳。
@@ -1887,6 +1891,7 @@ impl Default for Editor {
             hover_scene: false,
             caps,
             cap_state,
+            scene_gpu_stats: None,
             cap_panel: CapabilityPanel::new(),
             runtime: RenderRuntimeStatus::default(),
             started_at: std::time::Instant::now(),
@@ -5619,6 +5624,23 @@ fn stats_overlay_enabled_for(env_on: bool, config_on: Option<bool>) -> bool {
     env_on || config_on == Some(true)
 }
 
+/// 统计覆盖层的数据源选择（纯函数，便于单测）。
+///
+/// - `scene` = 宿主注入的 GPU 场景通道本帧统计 `(draw_calls, tris, gpu_us)`；
+///   Scene 视图走 `GpuSceneRenderer`（SceneGl/Ocean）时整帧由它自己的 GL 上下文提交，
+///   `fb`（gl_fixed 批次）只有叠加层，`fb.gpu_draw_calls()` 恒为 0 → 必须优先读 `scene`。
+/// - `scene=None`（CPU / 旧通道 / Game 视图宿主自绘）时回退到 fb 计数与 `RfStats`。
+fn stats_overlay_pick(
+    scene: Option<(u64, u64, u64)>,
+    fb_draws: u64,
+    fb_stats: Option<(u64, u64)>,
+) -> (u64, Option<u64>, Option<u64>) {
+    match scene {
+        Some((dc, t, us)) => (dc, Some(t), if us > 0 { Some(us) } else { None }),
+        None => (fb_draws, fb_stats.map(|s| s.0), fb_stats.map(|s| s.1)),
+    }
+}
+
 /// 编辑器视口左上角统计覆盖层的文本行（纯函数，便于单测）。
 /// `tris/gpu_us` 为 None 时（CPU 后端或本帧无 GPU 统计）省略对应行。
 fn stats_overlay_lines(
@@ -8792,17 +8814,18 @@ impl Editor {
         };
         if stats_on {
             let backend = ui.fb.gpu_kind().unwrap_or("cpu");
-            let (tris, gpu_us) = match ui.fb.gpu_last_stats() {
-                Some(s) => (Some(s.tris), Some(s.us)),
-                None => (None, None),
-            };
-            let lines = stats_overlay_lines(
-                fps,
-                backend,
+            // 第三轮收口：Scene 视图走 GpuSceneRenderer（SceneGl / Ocean）时，整帧场景由
+            // 该渲染器自己的 GL 上下文提交，`fb`（gl_fixed 批次）里只有 UI/叠加层，
+            // `fb.gpu_draw_calls()`/`fb.gpu_last_stats()` 恒为 0。宿主每帧把
+            // `edit_render.gpu_stats` 注入 `scene_gpu_stats`，此处优先读它；
+            // 非 GPU 场景路径（CPU/旧通道）仍回退到 fb 计数。
+            let fb_stats = ui.fb.gpu_last_stats().map(|s| (s.tris, s.us));
+            let (draw_calls, tris, gpu_us) = stats_overlay_pick(
+                self.scene_gpu_stats,
                 ui.fb.gpu_draw_calls(),
-                tris,
-                gpu_us,
+                fb_stats,
             );
+            let lines = stats_overlay_lines(fps, backend, draw_calls, tris, gpu_us);
             let ox = l.center.x + 8.0;
             let oy = l.center.y + 8.0;
             let pw = 176.0;
@@ -10611,17 +10634,16 @@ impl Editor {
                 // 「创建 Sprite 实体」。其它条目只有常规资产操作。
                 let sel = self.project_sel.clone().unwrap_or_default();
                 let is_prefab = Self::is_prefab_rel(&sel);
-                let ext = std::path::Path::new(&sel)
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
-                    .unwrap_or_default();
                 let mut items = Vec::new();
                 if is_prefab {
                     items.push(CtxItem::new("实例化到场景", "proj_instantiate_prefab"));
                     items.push(CtxItem::sep());
                 }
-                // PNG → Sprite 实体（jpg/bmp/tga 不能做精灵贴图，见教程"支持格式"）。
-                if ext == "png" {
+                // 五格式贴图（png/jpg/jpeg/bmp/tga，大小写不敏感；解码按魔数优先）→
+                // 「创建 Sprite 实体」。第三轮收口：门控从「只认 .png」改为与
+                // `create_sprite_from_texture` / 教程完全一致的白名单 `sprite_texture_ok`，
+                // 不再是「能力支持五格式、右键只给 png」的口径打架。
+                if sprite_texture_ok(&sel) {
                     items.push(CtxItem::new("创建 Sprite 实体", "proj_new_sprite"));
                     items.push(CtxItem::sep());
                 }
@@ -13998,6 +14020,21 @@ mod tests {
     }
 
     #[test]
+    fn stats_overlay_prefers_scene_gpu_stats_over_fb_zero() {
+        // 第三轮：Scene 走 GpuSceneRenderer 时 fb 计数为 0，应显示场景通道的真实数值。
+        let (dc, tris, us) = stats_overlay_pick(Some((19, 98752, 3310)), 0, Some((0, 0)));
+        assert_eq!(dc, 19);
+        assert_eq!(tris, Some(98752));
+        assert_eq!(us, Some(3310));
+        // us=0 时省略 gpu 行（不显示 "gpu 0.00 ms" 误导）。
+        let (_, _, us0) = stats_overlay_pick(Some((1, 294, 0)), 0, Some((0, 0)));
+        assert_eq!(us0, None);
+        // 非 GPU 场景通道：回退 fb 计数。
+        let (dc, tris, us) = stats_overlay_pick(None, 7, Some((1200, 900)));
+        assert_eq!((dc, tris, us), (7, Some(1200), Some(900)));
+    }
+
+    #[test]
     fn script_scroll_reaches_last_page_and_never_overflows() {
         // 100 行文件、10 行视图 → 最大 scroll = 90（末页刚好显示 91..100 行）。
         let total = 100usize;
@@ -16249,5 +16286,191 @@ mod hud_halo_capture {
             "[hud-halo] 修前/修后差异像素={diff_px} 最大差={max_d}（0 说明光晕没生效）"
         );
         assert!(diff_px > 0, "修前/修后完全相同 → 光晕没打开，取证无效");
+    }
+
+    // ---- 第三轮收口：拖拽相关纯函数/落点语义单测 ----
+
+    /// 面板分隔条拖拽尺寸计算：Right 分隔条 = Inspector 左缘（缩小/放大 Inspector），
+    /// 三个方向都必须夹紧在 [MIN, MAX] 且跟随鼠标。
+    /// 第三轮收口：Project 条目右键菜单的「创建 Sprite 实体」门控 = `sprite_texture_ok`
+    /// （png/jpg/jpeg/bmp/tga，大小写不敏感），不再是「只认 .png」。
+    #[test]
+    fn project_ctx_menu_sprite_entry_gate_accepts_five_texture_formats() {
+        for rel in [
+            "assets/imported/hero.png",
+            "assets/imported/hero.jpg",
+            "assets/imported/hero.jpeg",
+            "assets/imported/hero.bmp",
+            "assets/imported/hero.tga",
+            "assets/imported/HERO.PNG",
+        ] {
+            let mut ed = Editor::default();
+            ed.project_sel = Some(rel.to_string());
+            ed.open_project_ctx(Vec2::new(10.0, 10.0), Some(rel.to_string()));
+            let menu = ed.ctx_menu.as_ref().expect("右键菜单应打开");
+            assert!(
+                menu.items.iter().any(|it| it.action == "proj_new_sprite"),
+                "{rel} 右键菜单应出现「创建 Sprite 实体」"
+            );
+        }
+        for rel in [
+            "assets/imported/hero.gif",
+            "assets/imported/hero.webp",
+            "scripts/main.becf",
+            "assets/models/box/box.obj",
+        ] {
+            let mut ed = Editor::default();
+            ed.project_sel = Some(rel.to_string());
+            ed.open_project_ctx(Vec2::new(10.0, 10.0), Some(rel.to_string()));
+            let menu = ed.ctx_menu.as_ref().expect("右键菜单应打开");
+            assert!(
+                !menu.items.iter().any(|it| it.action == "proj_new_sprite"),
+                "{rel} 不是五格式贴图，不应出现「创建 Sprite 实体」"
+            );
+        }
+    }
+
+    #[test]
+    fn dragged_panel_size_right_inspector_divider_clamps() {
+        let (w, h) = (960.0, 560.0);
+        let (left_w, right_w) = (201.6, 230.4);
+        // 鼠标从 (723,200) 拖到 (640,200)：右栏宽度 = w - GAP - x。
+        let wide = dragged_panel_size(
+            PanelDrag::Right,
+            Vec2::new(640.0, 200.0),
+            w,
+            h,
+            left_w,
+            right_w,
+        );
+        assert!(
+            (wide - (w - GAP - 640.0)).abs() < 1e-3,
+            "右栏宽度应紧跟鼠标：{wide}"
+        );
+        // 拖到最右：夹到 RIGHT_PANEL_MIN_W（不会消失）。
+        let min = dragged_panel_size(
+            PanelDrag::Right,
+            Vec2::new(950.0, 200.0),
+            w,
+            h,
+            left_w,
+            right_w,
+        );
+        assert!((min - RIGHT_PANEL_MIN_W).abs() < 1e-3, "右栏最窄应夹到 MIN：{min}");
+        // 拖到最左：不超过 RIGHT_PANEL_MAX_W 且给中央视口留足最小宽度。
+        let max = dragged_panel_size(
+            PanelDrag::Right,
+            Vec2::new(0.0, 200.0),
+            w,
+            h,
+            left_w,
+            right_w,
+        );
+        assert!(max <= RIGHT_PANEL_MAX_W + 1e-3, "右栏最宽应夹到 MAX：{max}");
+        assert!(
+            w - GAP * 4.0 - left_w - max >= CENTER_VIEWPORT_MIN_W - 1e-3,
+            "右栏拉满后中央视口不得小于最小宽度"
+        );
+        // Left / Bottom 同样夹紧。
+        let lmin = dragged_panel_size(PanelDrag::Left, Vec2::new(0.0, 200.0), w, h, left_w, right_w);
+        assert!((lmin - LEFT_PANEL_MIN_W).abs() < 1e-3, "左栏最窄应夹到 MIN：{lmin}");
+        let bmax = dragged_panel_size(
+            PanelDrag::Bottom,
+            Vec2::new(300.0, 0.0),
+            w,
+            h,
+            left_w,
+            right_w,
+        );
+        assert!(bmax <= BOTTOM_PANEL_MAX_H + 1e-3, "底部面板最高应夹到 MAX：{bmax}");
+        let bmin = dragged_panel_size(
+            PanelDrag::Bottom,
+            Vec2::new(300.0, 560.0),
+            w,
+            h,
+            left_w,
+            right_w,
+        );
+        assert!(bmin >= BOTTOM_PANEL_MIN_H - 1e-3, "底部面板最矮应夹到 MIN：{bmin}");
+    }
+
+    /// Prefab 拖到 Hierarchy 行 / 视口的落点路径
+    /// （`project_drop_target` → `instantiate_model_asset` → `instantiate_prefab_asset`）
+    /// 的落点语义：parent 生效、world_pos 改写根变换、缺失文件不新增实体。
+    #[test]
+    fn instantiate_prefab_asset_parent_and_world_pos_semantics() {
+        let dir = std::env::temp_dir().join(format!(
+            "becf_prefab_drag_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("prefabs")).unwrap();
+        std::fs::write(
+            dir.join("prefabs/box.bscene"),
+            "# becf prefab v1\nprefab box\nnode 0 box kind Group parent -\n\
+             component 0 Transform pos 0,0,-4\n\
+             component 0 Mesh volume obj segment assets/models/box/box.obj\n",
+        )
+        .unwrap();
+
+        let mut editor = Editor::default();
+        editor.project_root = Some(dir.clone());
+        editor.entity_model = Some(EditorModel::new("prefab-drag-test"));
+
+        // 模拟 Hierarchy 里已有一行父实体。
+        editor.entity_execute(
+            "00:00",
+            EntityCommand::CreateEntity {
+                name: "Parent".to_string(),
+                parent: None,
+            },
+        );
+        let parent = editor.entity_selection.expect("新建实体应被选中");
+        let before = editor.entity_model.as_ref().unwrap().world.entities.len();
+
+        // 1) 拖到 Hierarchy 行：parent=Some(row)，world_pos=None → 挂在父下，局部变换保持源值。
+        let root = editor
+            .instantiate_prefab_asset("00:00", "prefabs/box.bscene", Some(parent), None)
+            .expect("预制体应实例化成功");
+        {
+            let model = editor.entity_model.as_ref().unwrap();
+            assert_eq!(model.world.entities.len(), before + 1, "1 节点预制体应 +1 实体");
+            let e = model.entity(root).expect("实例根实体存在");
+            assert_eq!(e.parent, Some(parent), "拖到 Hierarchy 行应挂在目标实体下");
+            assert_eq!(e.transform.pos, [0.0, 0.0, -4.0], "局部变换应与源一致");
+            assert!(e.mesh.is_some(), "Mesh 组件应拷贝进实例");
+        }
+        assert!(editor.scene_dirty, "实例化后应标脏");
+
+        // 2) 拖到视口：parent=None，world_pos=Some(落点) → 根实体位置改写为落点。
+        let root2 = editor
+            .instantiate_prefab_asset(
+                "00:00",
+                "prefabs/box.bscene",
+                None,
+                Some([1.5, 0.0, -2.0]),
+            )
+            .expect("预制体应实例化成功");
+        {
+            let model = editor.entity_model.as_ref().unwrap();
+            let e = model.entity(root2).expect("实例根实体存在");
+            assert_eq!(e.parent, None);
+            assert_eq!(e.transform.pos, [1.5, 0.0, -2.0], "视口落点应写入根变换");
+        }
+
+        // 3) 缺失预制体 → None 且不新增实体（绝不半改）。
+        let n = editor.entity_model.as_ref().unwrap().world.entities.len();
+        assert!(
+            editor
+                .instantiate_prefab_asset("00:00", "prefabs/missing.bscene", None, None)
+                .is_none()
+        );
+        assert_eq!(editor.entity_model.as_ref().unwrap().world.entities.len(), n);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

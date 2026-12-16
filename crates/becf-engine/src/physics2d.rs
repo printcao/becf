@@ -766,16 +766,20 @@ pub fn step_world_tracked(
     let n = n_fixed.max(n_sweep).min(MAX_SUBSTEPS_PER_FRAME.max(n_fixed));
     let h = dt / n as f32;
 
-    // CCD（项3）：记录 ccd=true 动态体的帧初变换，子步结束后做整帧扫掠截停。
-    let ccd_prev: Vec<(EntityId, f32, f32, f32)> = world
-        .entities
-        .iter()
-        .filter(|e| {
-            is_mover(e) == Some(BodyType2D::Dynamic)
-                && body_of(e).map(|b| b.ccd).unwrap_or(false)
-        })
-        .map(|e| (e.id, e.transform.pos[0], e.transform.pos[1], e.transform.yaw))
-        .collect();
+    // CCD（项3 + 动态-动态）：记录全部动态体的帧初中心（动态对相对扫掠需要对方
+    // 帧初位置），以及 ccd=true 动态体的帧初变换（静态/运动学扫掠用）。
+    let mut dyn_prev: Vec<Option<(f32, f32)>> = vec![None; world.entities.len()];
+    let mut ccd_prev: Vec<(EntityId, f32, f32, f32)> = Vec::new();
+    for (i, e) in world.entities.iter().enumerate() {
+        if is_mover(e) != Some(BodyType2D::Dynamic) {
+            continue;
+        }
+        let xy = (e.transform.pos[0], e.transform.pos[1]);
+        dyn_prev[i] = Some(xy);
+        if body_of(e).map(|b| b.ccd).unwrap_or(false) {
+            ccd_prev.push((e.id, xy.0, xy.1, e.transform.yaw));
+        }
+    }
 
     if dt > 0.0 {
         for _ in 0..n {
@@ -787,6 +791,8 @@ pub fn step_world_tracked(
     if !ccd_prev.is_empty() {
         let matrix = world.phys2d.clone();
         apply_ccd_frame(world, dt, &ccd_prev, &tile_solids, &matrix);
+        // 动态-动态 CCD：双方都开 ccd 的动态对做相对扫掠，TOI 截停 + 冲量响应。
+        apply_ccd_dynamic_pairs(world, dt, &dyn_prev, &matrix, &mut stats);
     }
 
     // 帧级 Stay：上一帧结束接触、本帧结束仍接触，且本帧不是刚 enter 的。
@@ -2081,6 +2087,456 @@ fn sweep_segment_vs_solid(
         hy: (maxy - miny) * 0.5,
     };
     ray_aabb(px, py, dx, dy, &expanded, 1.0)
+}
+
+/// 动态-动态连续碰撞的最早接触结果（TOI）。
+///
+/// `time` 为从扫掠起点到首次接触的秒数（`0..=dt`），`t = time/dt` 为帧内比例；
+/// `nx,ny` 为单位法向，**由 B 指向 A**（A 沿 `+n` 被推出）；`px,py` 为近似接触
+/// 点（圆-圆取 B 表面点，与 [`ColliderGeom::contact`] 同口径；盒类取 A 表面点）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DynamicPairHit {
+    pub time: f32,
+    pub t: f32,
+    pub nx: f32,
+    pub ny: f32,
+    pub px: f32,
+    pub py: f32,
+}
+
+/// 两个移动碰撞体在 `[0,dt]` 内的最早接触时间（TOI）。
+///
+/// 线性扫掠假设：两体中心分别以 `va/vb` 匀速平移，碰撞体形状（含旋转角）在
+/// `dt` 内不变。形状支持：
+/// * 圆-圆：精确二次方程；
+/// * 轴对齐盒（含圆 vs 轴对齐盒）：Minkowski 扩张 AABB 的 slab 求交；圆按外接方
+///   扩张，角点处偏保守（与既有 [`sweep_segment_vs_solid`] 口径一致）；
+/// * 任一为旋转 OBB：双方改用外接圆（半对角线）做保守扫掠——可能在实际形状
+///   尚未接触时提前报接触，但不会漏检（不隧穿）；旋转角速度本身不参与扫掠。
+///
+/// 起点已重叠时返回 `time=0`（法线取当前窄相）；窗口内无接触、相对远离或
+/// `dt<=0` 时返回 `None`。
+pub fn dynamic_pair_toi(
+    a0: (f32, f32),
+    va: (f32, f32),
+    b0: (f32, f32),
+    vb: (f32, f32),
+    ga: &ColliderGeom,
+    gb: &ColliderGeom,
+    dt: f32,
+) -> Option<DynamicPairHit> {
+    if dt <= 0.0 {
+        return None;
+    }
+    // 形状只取 hx/hy/angle/circle；中心用扫掠起点覆盖。
+    let mut sa = *ga;
+    sa.cx = a0.0;
+    sa.cy = a0.1;
+    let mut sb = *gb;
+    sb.cx = b0.0;
+    sb.cy = b0.1;
+
+    // 起点已重叠：TOI=0（离散求解器负责推出，这里只给时间/法线）。
+    if let Some(ct) = sa.contact(&sb) {
+        return Some(DynamicPairHit {
+            time: 0.0,
+            t: 0.0,
+            nx: ct.nx,
+            ny: ct.ny,
+            px: ct.px,
+            py: ct.py,
+        });
+    }
+
+    let rvx = va.0 - vb.0;
+    let rvy = va.1 - vb.1;
+    let rv2 = rvx * rvx + rvy * rvy;
+    if rv2 <= 1e-12 {
+        return None; // 无相对运动且起点不重叠
+    }
+
+    // 圆-圆：精确二次方程（相对中心距 = 半径和）。
+    if ga.circle && gb.circle {
+        let dx = a0.0 - b0.0;
+        let dy = a0.1 - b0.1;
+        let r = ga.hx + gb.hx;
+        let a = rv2;
+        let b = 2.0 * (dx * rvx + dy * rvy);
+        let c = dx * dx + dy * dy - r * r;
+        let disc = b * b - 4.0 * a * c;
+        if disc < 0.0 {
+            return None;
+        }
+        let sq = disc.sqrt();
+        let mut t = (-b - sq) / (2.0 * a);
+        if t < 0.0 {
+            t = (-b + sq) / (2.0 * a);
+        }
+        if t < 0.0 || t > dt {
+            return None;
+        }
+        let ax = a0.0 + va.0 * t;
+        let ay = a0.1 + va.1 * t;
+        let bx = b0.0 + vb.0 * t;
+        let by = b0.1 + vb.1 * t;
+        let (nx, ny) = {
+            let ddx = ax - bx;
+            let ddy = ay - by;
+            let l = (ddx * ddx + ddy * ddy).sqrt().max(1e-6);
+            (ddx / l, ddy / l)
+        };
+        if rvx * nx + rvy * ny >= 0.0 {
+            return None; // 接触时正在分离
+        }
+        return Some(DynamicPairHit {
+            time: t,
+            t: t / dt,
+            nx,
+            ny,
+            px: bx + nx * gb.hx,
+            py: by + ny * gb.hx,
+        });
+    }
+
+    // 轴对齐（圆按外接方）：相对线段 vs B 的 Minkowski 扩张盒。
+    let a_rot = !ga.circle && ga.angle.abs() > YAW_EPS;
+    let b_rot = !gb.circle && gb.angle.abs() > YAW_EPS;
+    if !a_rot && !b_rot {
+        let expanded = Aabb2 {
+            cx: 0.0,
+            cy: 0.0,
+            hx: gb.hx + ga.hx,
+            hy: gb.hy + ga.hy,
+        };
+        let (t, nx, ny) = ray_aabb(
+            a0.0 - b0.0,
+            a0.1 - b0.1,
+            rvx * dt,
+            rvy * dt,
+            &expanded,
+            1.0,
+        )?;
+        if t <= 0.0 || t > 1.0 {
+            return None;
+        }
+        if rvx * nx + rvy * ny >= 0.0 {
+            return None;
+        }
+        let time = t * dt;
+        let ax = a0.0 + va.0 * time;
+        let ay = a0.1 + va.1 * time;
+        let sup_a = if ga.circle {
+            ga.hx
+        } else {
+            ga.hx * nx.abs() + ga.hy * ny.abs()
+        };
+        return Some(DynamicPairHit {
+            time,
+            t,
+            nx,
+            ny,
+            px: ax - nx * sup_a,
+            py: ay - ny * sup_a,
+        });
+    }
+
+    // 旋转 OBB：外接圆保守扫掠（中心平移是线性的，旋转不改变外接圆半径）。
+    let ra = if ga.circle {
+        ga.hx
+    } else {
+        (ga.hx * ga.hx + ga.hy * ga.hy).sqrt()
+    };
+    let rb = if gb.circle {
+        gb.hx
+    } else {
+        (gb.hx * gb.hx + gb.hy * gb.hy).sqrt()
+    };
+    let dx = a0.0 - b0.0;
+    let dy = a0.1 - b0.1;
+    let r = ra + rb;
+    let a = rv2;
+    let b = 2.0 * (dx * rvx + dy * rvy);
+    let c = dx * dx + dy * dy - r * r;
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 {
+        return None;
+    }
+    let sq = disc.sqrt();
+    let mut t = (-b - sq) / (2.0 * a);
+    if t < 0.0 {
+        t = (-b + sq) / (2.0 * a);
+    }
+    if t < 0.0 || t > dt {
+        return None;
+    }
+    let ax = a0.0 + va.0 * t;
+    let ay = a0.1 + va.1 * t;
+    let bx = b0.0 + vb.0 * t;
+    let by = b0.1 + vb.1 * t;
+    let (nx, ny) = {
+        let ddx = ax - bx;
+        let ddy = ay - by;
+        let l = (ddx * ddx + ddy * ddy).sqrt().max(1e-6);
+        (ddx / l, ddy / l)
+    };
+    if rvx * nx + rvy * ny >= 0.0 {
+        return None;
+    }
+    Some(DynamicPairHit {
+        time: t,
+        t: t / dt,
+        nx,
+        ny,
+        px: bx + nx * rb,
+        py: by + ny * rb,
+    })
+}
+
+/// 动态-动态 CCD 对的帧初/当前快照（全部为 Copy 标量，避免持引用写回）。
+struct CcdPairSnap {
+    pa: (f32, f32),
+    pb: (f32, f32),
+    ga: ColliderGeom,
+    gb: ColliderGeom,
+    ca: Collider2DComp,
+    cb: Collider2DComp,
+    ma: f32,
+    mb: f32,
+    vax: f32,
+    vay: f32,
+    oa: f32,
+    vbx: f32,
+    vby: f32,
+    ob: f32,
+    inv_ia: f32,
+    inv_ib: f32,
+    yaw_a: f32,
+    yaw_b: f32,
+    ox_a: f32,
+    oy_a: f32,
+    ox_b: f32,
+    oy_b: f32,
+}
+
+/// 取一对动态体的 CCD 快照；非双方 ccd/触发器/层不允许/缺几何时返回 `None`。
+fn ccd_dynamic_pair_snapshot(
+    world: &EntityWorld,
+    ia: usize,
+    ib: usize,
+    dyn_prev: &[Option<(f32, f32)>],
+    matrix: &Physics2DWorld,
+) -> Option<CcdPairSnap> {
+    let ea = &world.entities[ia];
+    let eb = &world.entities[ib];
+    if is_mover(ea) != Some(BodyType2D::Dynamic)
+        || is_mover(eb) != Some(BodyType2D::Dynamic)
+    {
+        return None;
+    }
+    let (Some(pa), Some(pb)) = (dyn_prev[ia], dyn_prev[ib]) else {
+        return None;
+    };
+    let (Some(ba), Some(bb)) = (body_of(ea), body_of(eb)) else {
+        return None;
+    };
+    if !ba.ccd || !bb.ccd {
+        return None;
+    }
+    let (Some(ca), Some(cb)) = (first_enabled_collider(ea), first_enabled_collider(eb)) else {
+        return None;
+    };
+    if ca.is_trigger || cb.is_trigger {
+        return None;
+    }
+    if !layers_allow(ca.layer, ca.mask, cb.layer, cb.mask, matrix) {
+        return None;
+    }
+    let (Some(ga), Some(gb)) = (ColliderGeom::from_entity(ea), ColliderGeom::from_entity(eb)) else {
+        return None;
+    };
+    let ma = ba.mass.max(1e-6);
+    let mb = bb.mass.max(1e-6);
+    let inv_ia = if ba.lock_rotation || inertia_of(ea, ma) <= 1e-9 {
+        0.0
+    } else {
+        1.0 / inertia_of(ea, ma)
+    };
+    let inv_ib = if bb.lock_rotation || inertia_of(eb, mb) <= 1e-9 {
+        0.0
+    } else {
+        1.0 / inertia_of(eb, mb)
+    };
+    Some(CcdPairSnap {
+        pa,
+        pb,
+        ga,
+        gb,
+        ca: *ca,
+        cb: *cb,
+        ma,
+        mb,
+        vax: ba.velocity_x,
+        vay: ba.velocity_y,
+        oa: ba.angular_velocity,
+        vbx: bb.velocity_x,
+        vby: bb.velocity_y,
+        ob: bb.angular_velocity,
+        inv_ia,
+        inv_ib,
+        yaw_a: ea.transform.yaw,
+        yaw_b: eb.transform.yaw,
+        ox_a: ca.offset_x,
+        oy_a: ca.offset_y,
+        ox_b: cb.offset_x,
+        oy_b: cb.offset_y,
+    })
+}
+
+/// 帧末动态-动态 CCD：对双方都开启 `ccd` 的动态对，用帧初→帧末的实际位移做
+/// 相对扫掠；若在帧内早期（`0<t<1`）发生接近接触，则把双方回退到 TOI 时刻、
+/// 按质量加权做位置修正，并施加法向/切向冲量。
+///
+/// 与 [`apply_ccd_frame`] 相同的边界：
+/// * 只处理**双方都 `ccd=true`** 的动态-动态对；单方开启时该体仍走静态/运动学
+///   扫掠，动态对方不参与连续扫掠；
+/// * 扫掠用子步后的真实位移（含重力/阻尼/子步碰撞截断），不是匀速外推；
+/// * 只在 `1e-3 < t < 1-1e-3`（帧内早期接触）且当前相对法向速度仍接近时响应；
+///   起点已重叠（`t≈0`）或帧末才接触的交给子步离散求解，已反弹/分离的不重复冲量；
+/// * 截停后本帧剩余时间不再补模拟（与静态 CCD 一致），下一帧继续。
+fn apply_ccd_dynamic_pairs(
+    world: &mut EntityWorld,
+    dt: f32,
+    dyn_prev: &[Option<(f32, f32)>],
+    matrix: &Physics2DWorld,
+    stats: &mut StepStats,
+) {
+    if dt <= 0.0 {
+        return;
+    }
+    let n = world.entities.len();
+    for ia in 0..n {
+        for ib in (ia + 1)..n {
+            let Some(s) = ccd_dynamic_pair_snapshot(world, ia, ib, dyn_prev, matrix) else {
+                continue;
+            };
+
+            let dxa = s.ga.cx - s.pa.0;
+            let dya = s.ga.cy - s.pa.1;
+            let dxb = s.gb.cx - s.pb.0;
+            let dyb = s.gb.cy - s.pb.1;
+            if dxa * dxa + dya * dya < 1e-12 || dxb * dxb + dyb * dyb < 1e-12 {
+                // 一方本帧未动：相对扫掠退化为静态口径，交给 apply_ccd_frame。
+                continue;
+            }
+            let va = (dxa / dt, dya / dt);
+            let vb = (dxb / dt, dyb / dt);
+            let Some(hit) =
+                dynamic_pair_toi(s.pa, va, s.pb, vb, &s.ga, &s.gb, dt)
+            else {
+                continue;
+            };
+            // 只截停帧内早期接触；帧末才接触的交给最后一个子步的离散求解。
+            if hit.t <= 1e-3 || hit.t >= 1.0 - 1e-3 {
+                continue;
+            }
+            // 当前仍在接近才响应；子步求解器已反弹/分离则不重复冲量。
+            let rvx = s.vax - s.vbx;
+            let rvy = s.vay - s.vby;
+            let vn = rvx * hit.nx + rvy * hit.ny;
+            if vn >= 0.0 {
+                continue;
+            }
+
+            // 接触时刻中心（帧初 + 实际位移·t），再按质量权重留 POSITION_SLOP 缝。
+            let mut ax = s.pa.0 + dxa * hit.t;
+            let mut ay = s.pa.1 + dya * hit.t;
+            let mut bx = s.pb.0 + dxb * hit.t;
+            let mut by = s.pb.1 + dyb * hit.t;
+            let inv_ma = 1.0 / s.ma;
+            let inv_mb = 1.0 / s.mb;
+            let sum_inv = inv_ma + inv_mb;
+            let wa = inv_ma / sum_inv;
+            let wb = inv_mb / sum_inv;
+            let corr = POSITION_SLOP;
+            ax += hit.nx * corr * wa;
+            ay += hit.ny * corr * wa;
+            bx -= hit.nx * corr * wb;
+            by -= hit.ny * corr * wb;
+
+            // 接触点力臂（用修正后的中心）。
+            let rax = hit.px - ax;
+            let ray = hit.py - ay;
+            let rbx = hit.px - bx;
+            let rby = hit.py - by;
+
+            let mut vax = s.vax;
+            let mut vay = s.vay;
+            let mut oa = s.oa;
+            let mut vbx = s.vbx;
+            let mut vby = s.vby;
+            let mut ob = s.ob;
+
+            // 法向冲量（含角动量项，与 resolve_dynamic_pair_generic 同公式）。
+            let e = s.ca.restitution.max(s.cb.restitution);
+            let e_eff = if vn.abs() >= BOUNCE_THRESHOLD { e } else { 0.0 };
+            let rna = rax * hit.ny - ray * hit.nx;
+            let rnb = rbx * hit.ny - rby * hit.nx;
+            let denom_n =
+                inv_ma + inv_mb + s.inv_ia * rna * rna + s.inv_ib * rnb * rnb;
+            let jn = -(1.0 + e_eff) * vn / denom_n;
+            vax += jn * hit.nx * inv_ma;
+            vay += jn * hit.ny * inv_ma;
+            oa += s.inv_ia * rna * jn;
+            vbx -= jn * hit.nx * inv_mb;
+            vby -= jn * hit.ny * inv_mb;
+            ob -= s.inv_ib * rnb * jn;
+
+            // Coulomb 切向摩擦（μ 几何平均），切向冲量钳到 μ·jn。
+            let tx = -hit.ny;
+            let ty = hit.nx;
+            let rvx2 = (vax - oa * ray) - (vbx - ob * rby);
+            let rvy2 = (vay + oa * rax) - (vby + ob * rbx);
+            let vt = rvx2 * tx + rvy2 * ty;
+            let rta = rax * ty - ray * tx;
+            let rtb = rbx * ty - rby * tx;
+            let denom_t =
+                inv_ma + inv_mb + s.inv_ia * rta * rta + s.inv_ib * rtb * rtb;
+            let mu = (s.ca.friction * s.cb.friction).sqrt();
+            let max_jt = mu * jn;
+            let jt = (-vt / denom_t).clamp(-max_jt, max_jt);
+            vax += jt * tx * inv_ma;
+            vay += jt * ty * inv_ma;
+            oa += s.inv_ia * rta * jt;
+            vbx -= jt * tx * inv_mb;
+            vby -= jt * ty * inv_mb;
+            ob -= s.inv_ib * rtb * jt;
+
+            // 写回位姿（offset 随当前 yaw 旋转）与速度。
+            let (px_a, py_a) = pos_from_center(ax, ay, s.yaw_a, s.ox_a, s.oy_a);
+            let (px_b, py_b) = pos_from_center(bx, by, s.yaw_b, s.ox_b, s.oy_b);
+            {
+                let ea = &mut world.entities[ia];
+                ea.transform.pos[0] = px_a;
+                ea.transform.pos[1] = py_a;
+                if let Some(b) = ea.bodies2d.iter_mut().find(|b| b.enabled) {
+                    b.velocity_x = vax;
+                    b.velocity_y = vay;
+                    b.angular_velocity = oa;
+                }
+            }
+            {
+                let eb = &mut world.entities[ib];
+                eb.transform.pos[0] = px_b;
+                eb.transform.pos[1] = py_b;
+                if let Some(b) = eb.bodies2d.iter_mut().find(|b| b.enabled) {
+                    b.velocity_x = vbx;
+                    b.velocity_y = vby;
+                    b.angular_velocity = ob;
+                }
+            }
+            stats.pair_resolves += 1;
+        }
+    }
 }
 
 /// 记一条接触边：`a` 被求解体、`b` 对方（法线由 b 指向 a）。
@@ -3740,5 +4196,339 @@ mod tests {
             hit.t,
             x - 0.5
         );
+    }
+
+    // ── 项11：动态-动态 CCD（TOI + 帧末截停）──────────────────────
+
+    fn circle_geom(r: f32) -> ColliderGeom {
+        ColliderGeom {
+            cx: 0.0,
+            cy: 0.0,
+            hx: r,
+            hy: r,
+            angle: 0.0,
+            circle: true,
+        }
+    }
+
+    fn box_geom(hx: f32, hy: f32, angle: f32) -> ColliderGeom {
+        ColliderGeom {
+            cx: 0.0,
+            cy: 0.0,
+            hx,
+            hy,
+            angle,
+            circle: false,
+        }
+    }
+
+    #[test]
+    fn dynamic_pair_toi_headon_circles_exact_time_and_normal() {
+        let ga = circle_geom(0.5);
+        let gb = circle_geom(0.5);
+        // A=-1 向右 10，B=+1 向左 10；接触时中心距 1，相对闭合 20 → t=0.05s。
+        let hit = dynamic_pair_toi(
+            (-1.0, 0.0),
+            (10.0, 0.0),
+            (1.0, 0.0),
+            (-10.0, 0.0),
+            &ga,
+            &gb,
+            0.1,
+        )
+        .expect("相向圆应在窗口内接触");
+        assert!((hit.time - 0.05).abs() < 1e-5, "time={}", hit.time);
+        assert!((hit.t - 0.5).abs() < 1e-5, "t={}", hit.t);
+        // A 在左、B 在右：法线 B→A 为 -X。
+        assert!((hit.nx + 1.0).abs() < 1e-5, "nx={}", hit.nx);
+        assert!(hit.ny.abs() < 1e-5);
+        assert!(hit.px.abs() < 1e-5 && hit.py.abs() < 1e-5, "接触点应在原点");
+    }
+
+    #[test]
+    fn dynamic_pair_toi_chase_only_hits_after_catch() {
+        let ga = circle_geom(0.5);
+        let gb = circle_geom(0.5);
+        // A 在后（左）10，B 在前（右）2；中心距 5，接触距离 1 → 0.5s 追上。
+        assert!(
+            dynamic_pair_toi(
+                (0.0, 0.0),
+                (10.0, 0.0),
+                (5.0, 0.0),
+                (2.0, 0.0),
+                &ga,
+                &gb,
+                0.1
+            )
+            .is_none(),
+            "0.1s 内不应追上"
+        );
+        assert!(
+            dynamic_pair_toi(
+                (0.0, 0.0),
+                (10.0, 0.0),
+                (5.0, 0.0),
+                (2.0, 0.0),
+                &ga,
+                &gb,
+                0.4
+            )
+            .is_none(),
+            "0.4s 仍未追上"
+        );
+        let hit = dynamic_pair_toi(
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (5.0, 0.0),
+            (2.0, 0.0),
+            &ga,
+            &gb,
+            0.6,
+        )
+        .expect("0.6s 内应已追上");
+        assert!((hit.time - 0.5).abs() < 1e-5, "time={}", hit.time);
+        assert!((hit.nx + 1.0).abs() < 1e-5, "追及时法线仍为 B→A（-X）：{}", hit.nx);
+    }
+
+    #[test]
+    fn dynamic_pair_toi_parallel_and_offset_trajectories_miss() {
+        let ga = circle_geom(0.5);
+        let gb = circle_geom(0.5);
+        // 同速平行、Y 间距 2 > 直径 1。
+        assert!(
+            dynamic_pair_toi(
+                (0.0, 0.0),
+                (10.0, 0.0),
+                (0.0, 2.0),
+                (10.0, 0.0),
+                &ga,
+                &gb,
+                1.0
+            )
+            .is_none()
+        );
+        // 轨迹在 X 上相交但 Y 错开 1.5（>1），且 B 静止。
+        assert!(
+            dynamic_pair_toi(
+                (-5.0, 0.0),
+                (10.0, 0.0),
+                (0.0, 1.5),
+                (0.0, 0.0),
+                &ga,
+                &gb,
+                1.0
+            )
+            .is_none()
+        );
+        // 相向但 Y 错开 1.2。
+        assert!(
+            dynamic_pair_toi(
+                (-5.0, 0.0),
+                (10.0, 0.0),
+                (5.0, 1.2),
+                (-10.0, 0.0),
+                &ga,
+                &gb,
+                0.5
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn dynamic_pair_toi_rotated_boxes_use_conservative_circles() {
+        let ga = box_geom(0.5, 0.5, 0.3);
+        let gb = box_geom(0.5, 0.5, -0.2);
+        // 外接圆半径 sqrt(0.5²+0.5²)≈0.7071，接触距离≈1.4142；
+        // 初始中心距 4、相对速度 20 → t≈(4-1.4142)/20≈0.1293s。
+        let hit = dynamic_pair_toi(
+            (-2.0, 0.0),
+            (10.0, 0.0),
+            (2.0, 0.0),
+            (-10.0, 0.0),
+            &ga,
+            &gb,
+            0.2,
+        )
+        .expect("相向旋转盒应在窗口内被保守扫掠命中");
+        assert!(
+            (hit.time - 0.1293).abs() < 1e-3,
+            "保守 TOI 应≈0.1293，实际 {}",
+            hit.time
+        );
+        // 平行错位（Y=3）不碰。
+        assert!(
+            dynamic_pair_toi(
+                (0.0, 0.0),
+                (10.0, 0.0),
+                (0.0, 3.0),
+                (10.0, 0.0),
+                &ga,
+                &gb,
+                1.0
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn dynamic_dynamic_headon_circles_stop_at_contact_without_tunneling() {
+        let mut w = make_world();
+        let mut ra = dyn_body();
+        ra.gravity_scale = 0.0;
+        ra.velocity_x = 1200.0;
+        ra.ccd = true;
+        let a = add_circle(&mut w, "a", -0.6, 0.0, 0.5, Some(ra), false);
+        let mut rb = dyn_body();
+        rb.gravity_scale = 0.0;
+        rb.velocity_x = -1200.0;
+        rb.ccd = true;
+        let b = add_circle(&mut w, "b", 0.6, 0.0, 0.5, Some(rb), false);
+
+        step_world(&mut w, FIXED_DT);
+
+        let (xa, xb) = (pos_x(&w, a), pos_x(&w, b));
+        assert!(xa < xb, "不得交换左右顺序（隧穿）：xa={xa} xb={xb}");
+        let gap = xb - xa;
+        assert!(
+            (gap - 1.0).abs() < 0.05,
+            "应在接触距离 1.0 附近分离，实际 gap={gap}"
+        );
+        assert!(
+            (-0.7..-0.3).contains(&xa),
+            "A 应停在接触点 x≈-0.5 附近，实际 {xa}"
+        );
+        assert!(
+            (0.3..0.7).contains(&xb),
+            "B 应停在接触点 x≈0.5 附近，实际 {xb}"
+        );
+        assert!(
+            body_of(&w, a).velocity_x.abs() < 1.0,
+            "等质量非弹性碰撞后 A 应近静止：{}",
+            body_of(&w, a).velocity_x
+        );
+        assert!(
+            body_of(&w, b).velocity_x.abs() < 1.0,
+            "等质量非弹性碰撞后 B 应近静止：{}",
+            body_of(&w, b).velocity_x
+        );
+    }
+
+    #[test]
+    fn dynamic_dynamic_chase_only_collides_when_caught() {
+        let mut w = make_world();
+        let mut ra = dyn_body();
+        ra.gravity_scale = 0.0;
+        ra.velocity_x = 8.0;
+        ra.ccd = true;
+        let a = add_circle(&mut w, "a", -2.0, 0.0, 0.5, Some(ra), false);
+        let mut rb = dyn_body();
+        rb.gravity_scale = 0.0;
+        rb.velocity_x = 2.0;
+        rb.ccd = true;
+        let b = add_circle(&mut w, "b", 0.0, 0.0, 0.5, Some(rb), false);
+
+        let mut state = Physics2DState::default();
+        let mut entered = 0usize;
+        for _ in 0..60 {
+            let (_s, ev) = step_world_tracked(&mut w, FIXED_DT, &mut state);
+            entered += ev
+                .contact_entered
+                .iter()
+                .filter(|e| e.a == a && e.b == b)
+                .count();
+        }
+
+        let (xa, xb) = (pos_x(&w, a), pos_x(&w, b));
+        assert!(xa < xb, "追上后不得穿过：xa={xa} xb={xb}");
+        assert!(xb - xa > 0.9, "接触后应保持约一个直径间距：{}", xb - xa);
+        assert!(entered >= 1, "追上时应产生接触进入事件");
+        // 等质量、e=0：A 8→5，B 2→5（切向无相对速度，摩擦不参与）。
+        assert!(
+            (body_of(&w, a).velocity_x - 5.0).abs() < 0.5,
+            "A 应被减速到≈5：{}",
+            body_of(&w, a).velocity_x
+        );
+        assert!(
+            (body_of(&w, b).velocity_x - 5.0).abs() < 0.5,
+            "B 应被加速到≈5：{}",
+            body_of(&w, b).velocity_x
+        );
+    }
+
+    #[test]
+    fn dynamic_dynamic_parallel_fast_bodies_never_collide() {
+        let mut w = make_world();
+        let mut ra = dyn_body();
+        ra.gravity_scale = 0.0;
+        ra.velocity_x = 100.0;
+        ra.ccd = true;
+        let a = add_circle(&mut w, "a", -5.0, 0.0, 0.5, Some(ra), false);
+        let mut rb = dyn_body();
+        rb.gravity_scale = 0.0;
+        rb.velocity_x = 100.0;
+        rb.ccd = true;
+        let b = add_circle(&mut w, "b", -5.0, 2.0, 0.5, Some(rb), false);
+
+        let mut pair_resolves = 0u32;
+        for _ in 0..30 {
+            let s = step_world(&mut w, FIXED_DT);
+            pair_resolves += s.pair_resolves;
+        }
+        assert_eq!(pair_resolves, 0, "平行错位轨迹不应有动态-动态解算");
+        assert!(pos_y(&w, a).abs() < 1e-6);
+        assert!((pos_y(&w, b) - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ccd_circle_vs_static_wall_stops_like_box() {
+        // 一静一动：圆 vs 薄墙，在子步可捕获的速度下停在墙左侧（不隧穿）。
+        // 注：极端速度（单步位移超过接触窗口）时圆的"深穿透兜底"会把它推到墙
+        // 另一侧并清零速度，这是既有通用求解器行为；帧末 CCD 只在速度仍接近时
+        // 截停，与 box 静态 CCD 同口径。
+        let mut w = make_world();
+        add_box(&mut w, "wall", 0.0, 0.0, 0.1, 6.0, None, false);
+        let mut rb = dyn_body();
+        rb.gravity_scale = 0.0;
+        rb.velocity_x = 200.0;
+        rb.ccd = true;
+        let ball = add_circle(&mut w, "ball", -5.0, 0.0, 0.5, Some(rb), false);
+
+        for _ in 0..30 {
+            step_world(&mut w, FIXED_DT);
+        }
+        let x = pos_x(&w, ball);
+        assert!(x < -0.4, "圆应在墙左侧截停（半径 0.5+墙半厚 0.05）：x={x}");
+        assert_eq!(body_of(&w, ball).velocity_x, 0.0);
+    }
+
+    #[test]
+    fn dynamic_dynamic_rotated_boxes_separate_after_headon() {
+        // 旋转 OBB 动态-动态：中等速度（子步可捕获）相向碰撞后不交换顺序、
+        // 不深度穿透。连续 TOI 的保守口径由 dynamic_pair_toi_rotated_boxes 覆盖。
+        let mut w = make_world();
+        let mut ra = dyn_body();
+        ra.gravity_scale = 0.0;
+        ra.velocity_x = 20.0;
+        ra.ccd = true;
+        let a = add_box(&mut w, "a", -1.2, 0.0, 1.0, 1.0, Some(ra), false);
+        set_yaw(&mut w, a, 0.3);
+        let mut rb = dyn_body();
+        rb.gravity_scale = 0.0;
+        rb.velocity_x = -20.0;
+        rb.ccd = true;
+        let b = add_box(&mut w, "b", 1.2, 0.0, 1.0, 1.0, Some(rb), false);
+        set_yaw(&mut w, b, -0.2);
+
+        for _ in 0..60 {
+            step_world(&mut w, FIXED_DT);
+        }
+
+        let (xa, xb) = (pos_x(&w, a), pos_x(&w, b));
+        assert!(xa < xb, "旋转盒不得交换左右顺序：xa={xa} xb={xb}");
+        let ga = ColliderGeom::from_entity(w.get(a).unwrap()).unwrap();
+        let gb = ColliderGeom::from_entity(w.get(b).unwrap()).unwrap();
+        let depth = ga.contact(&gb).map(|c| c.depth).unwrap_or(0.0);
+        assert!(depth < 0.05, "碰撞后不应深度穿透，depth={depth}");
     }
 }

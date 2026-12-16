@@ -55,6 +55,10 @@ pub struct SceneDrawItem<'a> {
 pub struct GpuFrameStats {
     pub active: bool,
     pub tris: u64,
+    /// 本帧 GPU 场景通道实际提交的 draw call 数（SceneGl: `SceneStats::draw_calls`；
+    /// Ocean: `OceanStats::draw_calls`）。供 stats_overlay 显示真实数值
+    /// （fb 自己的 gl_fixed 批次在 Scene 视图里只有 0 个 draw call）。
+    pub draw_calls: u32,
     pub water: bool,
     pub water_tris: u64,
     pub reflect_tris: u64,
@@ -128,6 +132,21 @@ impl GpuSceneRenderer {
 
     pub fn stats(&self) -> GpuFrameStats {
         self.stats
+    }
+
+    /// 第三轮收口：`render.shadow.quality` 能力配置（off/low/mid/high）→ 阴影贴图档位。
+    ///
+    /// 宿主在每帧/启动时按面板值调用（环境变量 `BECF_SHADOW_QUALITY` 存在时宿主不调，
+    /// 保持既有「env 优先」语义）。未知值返回 false 并保持当前档位不变。
+    pub fn set_shadow_quality_cap(&mut self, s: &str) -> bool {
+        let Some(q) = ShadowQuality::parse(s) else {
+            return false;
+        };
+        self.shadow_q = q;
+        if let Some(gl) = &mut self.gl {
+            let _ = gl.set_shadow_quality(q);
+        }
+        true
     }
 
     pub fn failed_reason(&self) -> Option<&str> {
@@ -359,6 +378,7 @@ impl GpuSceneRenderer {
         self.stats = GpuFrameStats {
             active: true,
             tris: st.tris,
+            draw_calls: st.draw_calls,
             water: water_drawn,
             water_tris: st.water_tris,
             reflect_tris: st.reflect_tris,
@@ -467,6 +487,7 @@ impl GpuSceneRenderer {
             active: true,
             ocean: true,
             tris: st.tris,
+            draw_calls: st.draw_calls,
             water: params.water_active(),
             water_tris: st.tris.saturating_sub(st.shadow_tris),
             reflect_tris: 0,

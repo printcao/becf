@@ -79,7 +79,7 @@ pub const GUIDES: &[Guide] = &[
     Guide {
         id: "physics2d",
         title: "2D 物理与碰撞：Collider2D / Rigidbody2D 全链路",
-        summary: "六段贯通（能加/能编/能拖/能看/能存/能跑能测）：字段表、body_type 分流、层与掩码、碰撞事件收件箱、raycast2d、自适应子步防穿透、编辑器线框与拖手柄、像素↔世界同一投影快照（往返 ≤0.5px）",
+        summary: "六段贯通（能加/能编/能拖/能看/能存/能跑能测）：字段表、body_type 分流、层与掩码、碰撞事件收件箱、raycast2d、自适应子步防穿透、静态与动态-动态 CCD（双方 ccd=true）、编辑器线框与拖手柄、像素↔世界同一投影快照（往返 ≤0.5px）",
         body: include_str!("../../../docs/2d/2D物理与碰撞-20261215.md"),
     },
 
@@ -87,19 +87,19 @@ pub const GUIDES: &[Guide] = &[
     Guide {
         id: "3d-tutorial",
         title: "3D 编辑器使用教程（20261216 对齐版）",
-        summary: "新建 3D 工程到太阳光/平台/方块阴影/水面/Play/打包；Mesh LOD 距离选段、Draco 解码、Animator→GPU 蒙皮、相机 yaw/pitch 朝向坑、--pipeline 新建场景黑屏现状、无头抓帧",
+        summary: "新建 3D 工程到太阳光/平台/方块阴影/水面/Play/打包；Mesh LOD 滞回选段（交叉淡入未做）、Draco 骨骼解码与 meshopt 显式拒绝、Animator→GPU 蒙皮、相机 yaw/pitch 朝向坑、--pipeline 黑屏已修、无头抓帧",
         body: include_str!("../../../docs/tutorial/3D编辑器使用教程-20261216.md"),
     },
     Guide {
         id: "errors-v2",
         title: "常见错误对照表（20261216 补充版）",
-        summary: "五格式贴图、瓦片碰撞、circle 推出/trigger、相机 yaw/pitch、Draco 解码、LOD、Animator 蒙皮、打包最小暴露与抓帧全黑的现象/根因/修法",
+        summary: "五格式贴图与 tex_filter、瓦片碰撞、circle 推出/trigger、动态-动态 CCD、LOD 滞回、stats 覆盖层、相机 yaw/pitch、Draco 骨骼/meshopt、Animator 蒙皮、打包最小暴露与抓帧全黑的现象/根因/修法",
         body: include_str!("../../../docs/tutorial/常见错误对照表-20261216.md"),
     },
     Guide {
         id: "component-fields",
         title: "组件字段参考（2D 与 3D，20261216）",
-        summary: "全部组件字段名/默认值/范围的代码核对表：Tilemap tile_tints/autotile、Rigidbody2D angular_velocity/lock_rotation/ccd、Mesh lod1/lod2 距离段、Animator 姿态发布与 GPU 蒙皮、Camera pitch 符号",
+        summary: "全部组件字段名/默认值/范围的代码核对表：Tilemap tile_tints/autotile、Rigidbody2D angular_velocity/lock_rotation/ccd（含动态-动态）、Mesh lod1/lod2 距离段与 ±10% 滞回（淡入未做）、Animator 姿态发布与 GPU 蒙皮、Camera pitch 符号",
         body: include_str!("../../../docs/tutorial/组件字段参考-2D与3D-20261216.md"),
     },
     Guide {

@@ -370,6 +370,9 @@ pub struct EditorSceneRenderer {
     pub scene_time: f32,
     /// GPU 通道是否接管了上一帧（诊断/验收回执）。
     pub gpu_active: bool,
+    /// 第三轮 LOD 滞回：实体 id → 上一帧实际档位（0=原段 / 1=LOD1 / 2=LOD2）。
+    /// 落在滞回保持带时维持上一档，避免相机在阈值附近抖动时 LOD 反复切换。
+    lod_levels: HashMap<u64, u8>,
 }
 
 /// 编辑器场景图标类型（Unity 语义：Gizmos 图标，屏幕尺寸恒定）。
@@ -390,6 +393,11 @@ pub struct IconInstance {
 }
 
 impl EditorSceneRenderer {
+    /// 第三轮收口：把 `render.shadow.quality` 面板值同步到 GPU 场景通道阴影档位。
+    pub fn set_shadow_quality_cap(&mut self, s: &str) -> bool {
+        self.gpu.set_shadow_quality_cap(s)
+    }
+
     /// 上一帧图标屏幕位置（实体 id, x, y）。
     pub fn icon_screens(&self) -> &[(u64, f32, f32)] {
         &self.icon_screens
@@ -459,7 +467,31 @@ impl EditorSceneRenderer {
             gpu_stats: crate::scene_gpu::GpuFrameStats::default(),
             scene_time: 0.0,
             gpu_active: false,
+            lod_levels: HashMap::new(),
         }
+    }
+
+    /// 第三轮：带滞回的 LOD 选段（按实体记忆上一档位）。
+    /// 首帧（无历史）按原始阈值；之后升档需超过阈值 + 滞回带，降档需低于阈值 − 滞回带。
+    fn pick_lod<'a>(
+        &mut self,
+        id: u64,
+        mesh: &'a crate::entity::MeshRef,
+        dist: f32,
+    ) -> &'a str {
+        let prev = self.lod_levels.get(&id).copied();
+        let (seg, level) = select_lod_segment_hysteretic(
+            mesh.segment.as_str(),
+            mesh.lod1_segment.as_str(),
+            mesh.lod1_distance,
+            mesh.lod2_segment.as_str(),
+            mesh.lod2_distance,
+            dist,
+            prev,
+            LOD_HYSTERESIS,
+        );
+        self.lod_levels.insert(id, level);
+        seg
     }
 
     /// 外部骨骼矩阵提供者接口：整体替换本渲染器的外部姿态表。
@@ -947,14 +979,7 @@ impl EditorSceneRenderer {
             let Some((pos, yaw, scale)) = world.world_transform(e.id) else {
                 continue;
             };
-            let seg = select_lod_segment(
-                mesh.segment.as_str(),
-                mesh.lod1_segment.as_str(),
-                mesh.lod1_distance,
-                mesh.lod2_segment.as_str(),
-                mesh.lod2_distance,
-                camera_distance(cam, pos),
-            );
+            let seg = self.pick_lod(e.id.as_u64(), mesh, camera_distance(cam, pos));
             let key = format!("{}|{}", mesh.volume, seg);
             let loaded = self.resolve(&key, mesh.volume.as_str(), seg);
             let Some(loaded) = loaded else {
@@ -1084,7 +1109,17 @@ impl EditorSceneRenderer {
         let mut terrain_tris = 0usize;
         let mut cloud_tris = 0usize;
         let mut cloud_fatal: Option<String> = None;
+        // 2026-12-16 第三轮：Ocean 后端（previewr 复刻，独立 WGL 上下文）在
+        // `try_gpu_scene` 里已经整帧画完并通过 `fb.blit` 写进像素缓冲（含地形：
+        // Terrain 组件 → `ocean_params` 的 TerrainParams）。若这里再往 fb 的
+        // gl_fixed 批次喂 CPU 地形三角形，批次 flush 会用自己的 GPU 缓冲覆盖
+        // 刚 blit 的画面并留下 GL_INVALID_OPERATION(0x0502) → Game 视口全黑。
+        // 因此 Ocean 接管本帧时跳过 CPU 地形/体积云（Terrain 组件由 Ocean 后端画）。
+        let ocean_took = gpu_done && self.gpu.stats().ocean;
         for e in &world.entities {
+            if ocean_took {
+                break;
+            }
             if !e.active || !e.visible {
                 continue;
             }
@@ -1367,14 +1402,7 @@ impl EditorSceneRenderer {
         let Some((pos, yaw, scale)) = world.world_transform(id) else {
             return false;
         };
-        let seg = select_lod_segment(
-            mesh.segment.as_str(),
-            mesh.lod1_segment.as_str(),
-            mesh.lod1_distance,
-            mesh.lod2_segment.as_str(),
-            mesh.lod2_distance,
-            camera_distance(cam, pos),
-        );
+        let seg = self.pick_lod(id.as_u64(), mesh, camera_distance(cam, pos));
         let key = format!("{}|{}", mesh.volume, seg);
         let Some(loaded) = self.resolve(&key, mesh.volume.as_str(), seg) else {
             return false;
@@ -1632,14 +1660,7 @@ impl EditorSceneRenderer {
             let Some((pos, yaw, scale)) = world.world_transform(e.id) else {
                 continue;
             };
-            let seg = select_lod_segment(
-                mesh.segment.as_str(),
-                mesh.lod1_segment.as_str(),
-                mesh.lod1_distance,
-                mesh.lod2_segment.as_str(),
-                mesh.lod2_distance,
-                camera_distance(cam, pos),
-            );
+            let seg = self.pick_lod(e.id.as_u64(), mesh, camera_distance(cam, pos));
             let key_s = format!("{}|{}", mesh.volume, seg);
             let Some(loaded) = self.resolve(&key_s, mesh.volume.as_str(), seg)
             else {
@@ -2180,6 +2201,91 @@ pub fn select_lod_segment<'a>(
     segment
 }
 
+/// LOD 滞回带宽（相对阈值的比例）：升档需 `dist >= 阈值*(1+0.10)`，
+/// 降档需 `dist < 阈值*(1-0.10)`；即阈值两侧各 10% 为保持带，消除边界抖动。
+pub const LOD_HYSTERESIS: f32 = 0.10;
+
+/// 带滞回的 LOD 选段（纯函数，第三轮收口）。
+///
+/// 档位：0 = 原段，1 = `lod1_segment`，2 = `lod2_segment`；只有「阈值 > 0 且段名非空」
+/// 的档位才算已配置（与 [`select_lod_segment`] 同口径）。
+///
+/// - `prev_level = None`（实体首帧 / 尚无历史）：直接按原始阈值选档（与旧行为一致，
+///   避免起始距离落在滞回带内时永远不切档）；
+/// - `prev_level = Some(p)`：先向粗找「`dist >= 阈值*(1+h)`」的最高档（相机瞬移可跨档），
+///   再向细逐档检查「`dist < 阈值*(1-h)`」才降档；落在保持带内维持上一档。
+/// - 已配置档位为空或 `dist` 非有限 → 原段、档位 0。
+/// - `hysteresis` 夹到 `[0, 0.45]`（0 = 无滞回，等价于原始阈值逻辑）。
+pub fn select_lod_segment_hysteretic<'a>(
+    segment: &'a str,
+    lod1_segment: &'a str,
+    lod1_distance: f32,
+    lod2_segment: &'a str,
+    lod2_distance: f32,
+    dist: f32,
+    prev_level: Option<u8>,
+    hysteresis: f32,
+) -> (&'a str, u8) {
+    // 已配置档位（按档位号升序：LOD1 → LOD2）。
+    let mut rungs: Vec<(u8, f32, &'a str)> = Vec::new();
+    if lod1_distance > 0.0
+        && lod1_distance.is_finite()
+        && !lod1_segment.trim().is_empty()
+    {
+        rungs.push((1, lod1_distance, lod1_segment));
+    }
+    if lod2_distance > 0.0
+        && lod2_distance.is_finite()
+        && !lod2_segment.trim().is_empty()
+    {
+        rungs.push((2, lod2_distance, lod2_segment));
+    }
+    if rungs.is_empty() || !dist.is_finite() {
+        return (segment, 0);
+    }
+    let h = if hysteresis.is_finite() {
+        hysteresis.clamp(0.0, 0.45)
+    } else {
+        0.0
+    };
+    let pick = |cur: usize| -> (&'a str, u8) {
+        if cur == 0 {
+            (segment, 0)
+        } else {
+            let r = rungs[cur - 1];
+            (r.2, r.0)
+        }
+    };
+    let Some(prev) = prev_level else {
+        // 首帧：按原始阈值选最高档。
+        let mut cur = 0usize;
+        for j in 0..rungs.len() {
+            if dist >= rungs[j].1 {
+                cur = j + 1;
+            }
+        }
+        return pick(cur);
+    };
+    // 上一档位对应的 rungs 下标（1..=len；0=原段）。上一档位已不再配置 → 按原段起算。
+    let mut cur = rungs
+        .iter()
+        .position(|r| r.0 == prev)
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    // 向粗（升档）：从最高档往回找第一个 dist >= 阈值*(1+h) 的档位（支持跨档瞬移）。
+    for j in (cur + 1..=rungs.len()).rev() {
+        if dist >= rungs[j - 1].1 * (1.0 + h) {
+            cur = j;
+            break;
+        }
+    }
+    // 向细（降档）：逐档检查 dist < 阈值*(1-h) 才降档。
+    while cur > 0 && dist < rungs[cur - 1].1 * (1.0 - h) {
+        cur -= 1;
+    }
+    pick(cur)
+}
+
 /// 相机到实体世界位置的距离（LOD 判定用）。
 fn camera_distance(cam: EditorCamera, pos: [f32; 3]) -> f32 {
     let dx = pos[0] - cam.eye.x;
@@ -2264,6 +2370,83 @@ mod tests {
         assert_eq!(select_lod_segment("hi", "mid", f32::NAN, "", f32::NAN, 100.0), "hi");
         // 全未配置 = 老场景行为（原段）。
         assert_eq!(select_lod_segment("hi", "", 0.0, "", 0.0, 3.0), "hi");
+    }
+
+    #[test]
+    fn lod_hysteresis_holds_inside_deadband_and_switches_outside() {
+        let h = LOD_HYSTERESIS; // 0.10
+        let sel = |d: f32, prev: Option<u8>, l1: f32, l2: f32| {
+            select_lod_segment_hysteretic("hi", "mid", l1, "low", l2, d, prev, h)
+        };
+        // 首帧（prev=None）：按原始阈值，与旧行为一致。
+        assert_eq!(sel(7.99, None, 8.0, 0.0), ("hi", 0));
+        assert_eq!(sel(8.0, None, 8.0, 0.0), ("mid", 1));
+        assert_eq!(sel(20.0, None, 8.0, 20.0), ("low", 2));
+
+        // 单档（LOD1 阈值 8）：保持带 [8*0.9, 8*1.1]。
+        let up1 = 8.0f32 * (1.0 + h);
+        let dn1 = 8.0f32 * (1.0 - h);
+        // prev=0：8.5 落在保持带内不升档；到 up1 才升。
+        assert_eq!(sel(8.5, Some(0), 8.0, 0.0), ("hi", 0));
+        assert_eq!(sel(up1 - 1e-3, Some(0), 8.0, 0.0), ("hi", 0));
+        assert_eq!(sel(up1, Some(0), 8.0, 0.0), ("mid", 1));
+        // prev=1：7.5 保持 LOD1；到 dn1-ε 才回原段。
+        assert_eq!(sel(7.5, Some(1), 8.0, 0.0), ("mid", 1));
+        assert_eq!(sel(dn1, Some(1), 8.0, 0.0), ("mid", 1));
+        assert_eq!(sel(dn1 - 1e-3, Some(1), 8.0, 0.0), ("hi", 0));
+
+        // 两档（8 / 20）：来回抖动时在保持带内不切档。
+        let up2 = 20.0f32 * (1.0 + h);
+        let dn2 = 20.0f32 * (1.0 - h);
+        assert_eq!(sel(21.5, Some(1), 8.0, 20.0), ("mid", 1)); // 20..22 保持 LOD1
+        assert_eq!(sel(up2 - 1e-3, Some(1), 8.0, 20.0), ("mid", 1));
+        assert_eq!(sel(up2, Some(1), 8.0, 20.0), ("low", 2));
+        assert_eq!(sel(19.0, Some(2), 8.0, 20.0), ("low", 2)); // 18..20 保持 LOD2
+        assert_eq!(sel(dn2 - 1e-3, Some(2), 8.0, 20.0), ("mid", 1)); // <18 降到 LOD1
+        // 逐档降级：dist=7.0 < dn1 时从 LOD2 一路降回原段。
+        assert_eq!(sel(7.0, Some(2), 8.0, 20.0), ("hi", 0));
+        // 相机瞬移跨档：prev=0 直接到 LOD2。
+        assert_eq!(sel(100.0, Some(0), 8.0, 20.0), ("low", 2));
+
+        // hysteresis=0 等价原始阈值逻辑（任意 dist、任意 prev）。
+        for d in [0.0f32, 7.99, 8.0, 15.0, 19.99, 20.0, 100.0] {
+            for prev in [None, Some(0), Some(1), Some(2)] {
+                let (s, _) = select_lod_segment_hysteretic("hi", "mid", 8.0, "low", 20.0, d, prev, 0.0);
+                assert_eq!(s, select_lod_segment("hi", "mid", 8.0, "low", 20.0, d), "d={d} prev={prev:?}");
+            }
+        }
+
+        // 未配置 / 非法输入：老语义（原段）。
+        assert_eq!(sel(100.0, Some(1), 0.0, 0.0), ("hi", 0));
+        assert_eq!(sel(f32::NAN, Some(1), 8.0, 0.0), ("hi", 0));
+        // 上一档位已不再配置（lod1 被清空）：按原段起算（10 在保持带内不切）。
+        assert_eq!(sel(10.0, Some(1), 0.0, 20.0), ("hi", 0));
+        // 只配 LOD2：22 可切，19 保持，17.9 回原段。
+        assert_eq!(sel(up2, Some(0), 0.0, 20.0), ("low", 2));
+        assert_eq!(sel(19.0, Some(2), 0.0, 20.0), ("low", 2));
+        assert_eq!(sel(dn2 - 1e-3, Some(2), 0.0, 20.0), ("hi", 0));
+    }
+
+    #[test]
+    fn renderer_pick_lod_remembers_previous_level_per_entity() {
+        let mut r = EditorSceneRenderer::new();
+        let mut m = MeshRef::default();
+        m.segment = "hi".into();
+        m.lod1_segment = "mid".into();
+        m.lod1_distance = 8.0;
+        // 首帧 8.6（原始阈值 >=8）→ 直接 LOD1 并记住档位。
+        assert_eq!(r.pick_lod(1, &m, 8.6), "mid");
+        // 下一帧退到 7.5（在 [7.2, 8.8] 保持带内）→ 维持 LOD1，不抖动。
+        assert_eq!(r.pick_lod(1, &m, 7.5), "mid");
+        // 7.0 < 7.2 → 回原段。
+        assert_eq!(r.pick_lod(1, &m, 7.0), "hi");
+        // 从原段回到 8.5（< 8.8 升档线）→ 维持原段（滞回生效）。
+        assert_eq!(r.pick_lod(1, &m, 8.5), "hi");
+        // 8.9 >= 8.8 → 升回 LOD1。
+        assert_eq!(r.pick_lod(1, &m, 8.9), "mid");
+        // 另一实体独立记忆：8.5 首帧按原始阈值 → LOD1。
+        assert_eq!(r.pick_lod(2, &m, 8.5), "mid");
+        assert_eq!(r.pick_lod(1, &m, 8.5), "mid");
     }
 
     #[test]

@@ -347,20 +347,19 @@ impl CapabilityRegistry {
                      选 vk 失败会自动回退并在状态区显示原因。"
                 ))],
             ),
+            // 第三轮收口（2026-12-16）：运行时复验发现当前仓库**没有** render.ao 的实现
+            // （caps 原文引用的 becf-engine::dynworld / RenderOptions / game.rs 读取均不存在，
+            // 配置键 render.ao.* 无任何消费方）。按「真实性原则」改回 available=false。
             Capability::new(
                 "render.ao",
                 "环境光遮蔽",
                 render,
                 ApplyMode::NeedsReload,
-                true,
-                "顶点半球 10 射线 AABB 遮挡：每个发射顶点沿法线取 10 个黄金角方向，与邻近图元世界 AABB 做 slab 射线相交，遮挡比例乘进顶点色；构建期一次性（实测约 429–507ms），之后缓存为 0，日志 [光照] AO构建=xx.xms(一次性)。game.rs 已读取 render.ao.enabled/strength（默认开、strength=1.0）注入 RenderOptions；面板写入后重进场景/重启生效（NeedsReload）。",
-                &[
-                    "becf-engine::dynworld::ensure_ao_cache",
-                    "becf-engine::dynworld::ray_aabb_hit",
-                    "becf-engine::dynworld::RenderOptions",
-                    "becf-engine::config::EngineConfig::ao_enabled/ao_strength",
-                    "becf-engine::game::EngineGame 启动与每帧注入",
-                ],
+                false,
+                "未接线：当前仓库不存在 AO 实现（无 dynworld/surfaces 模块，render.ao.* 配置键无消费方）；\
+                 此前“顶点半球 10 射线 AABB 遮挡 / game.rs 注入 RenderOptions”的描述指向旧版引擎遗留代码，\
+                 已删除以免误报。GPU 场景通道（scene_gl）目前仅有方向光阴影贴图，无 AO。",
+                &["（无实现：第三轮复验确认）"],
                 vec![
                     ParamSchema::new(
                         "enabled",
@@ -394,21 +393,16 @@ impl CapabilityRegistry {
                     Some("render.toon_bands"),
                 )],
             ),
+            // 第三轮收口：同 render.ao —— becf-engine::surfaces 模块不存在，配置键无消费方。
             Capability::new(
                 "render.surface",
                 "程序化表面（木纹/墙面/布绒）",
                 render,
                 ApplyMode::NeedsReload,
-                true,
-                "becf-engine::surfaces 按 refs/engine-main/src/render/surfaces.js:15-28、97-128、188-195 与 veilhook.js:298-304 实现确定性反照率调制；BECF 图元按世界空间三平面 UV 经 tri_world_uv 采样，未知 surface 名平涂并告警。当前仅 wood/plaster/cloth 三类有真实图案，bump 法线弯曲待软件光栅支持逐像素法线。面板写入 render.surface.enabled 后重启/重进场景生效（与 model.draw 同为 NeedsReload；引擎面板暂无即时回调）。",
-                &[
-                    "becf-engine::surfaces",
-                    "becf-engine::dynworld",
-                    "refs/engine-main/src/render/surfaces.js:15-28",
-                    "refs/engine-main/src/render/surfaces.js:97-128",
-                    "refs/engine-main/src/render/surfaces.js:188-195",
-                    "refs/engine-main/src/render/veilhook.js:298-304",
-                ],
+                false,
+                "未接线：当前仓库不存在程序化表面实现（无 becf-engine::surfaces 模块，render.surface.enabled 无消费方）；\
+                 此前 wood/plaster/cloth 反照率调制描述为旧引擎遗留，已删除。贴图 albedo 走 Mesh 的 .bf/OBJ/GLB 贴图 + scene_gl。",
+                &["（无实现：第三轮复验确认）"],
                 vec![ParamSchema::new(
                     "enabled",
                     "启用程序化表面",
@@ -423,7 +417,7 @@ impl CapabilityRegistry {
                 CapabilityCategory::Shadow,
                 ApplyMode::NeedsReload,
                 true,
-                "3D Game/Play 视图走 GPU 场景通道的方向光阴影贴图（scene_gl::render_shadow_maps，每帧一次；low=1024 / mid=2048 / high=4096，PCF 软边），太阳方向取场景里第一盏 cast_shadow 的方向光，实体 Mesh/Light 的 cast_shadow 决定是否投射。Scene 视图仍是 CPU 顶点着色（无阴影）。关闭方式：本项选 off，或环境变量 BECF_SHADOW_QUALITY=off。",
+                "3D 视图（Scene/Game/Play 的 GPU 场景通道）走方向光阴影贴图（scene_gl::render_shadow_maps，每帧一次；low=1024 / mid=2048 / high=4096，PCF 软边），太阳方向取场景里第一盏 cast_shadow 的方向光，实体 Mesh/Light 的 cast_shadow 决定是否投射。第三轮复验：Scene 视图也已走 GPU 场景通道（有阴影）；运行 A/B（m_d_tex：默认 vs BECF_SHADOW_QUALITY=off）`[frame-gl] passes=2→1`、视口像素差 17.6%。优先级：环境变量 BECF_SHADOW_QUALITY > 本项配置 > 默认 mid；本项配置每帧同步到渲染器（idempotent），改完即生效。",
                 &[
                     "becf-gpu::scene_gl::set_shadow_quality",
                     "becf-gpu::scene_gl::render_shadow_maps",
@@ -944,6 +938,16 @@ pub struct CapabilityState {
     values: BTreeMap<String, ParamValue>,
     config: ConfigStore,
     pub warnings: Vec<String>,
+}
+
+/// 第三轮收口：`render.shadow` 面板值（配置文件里显式写的 `render.shadow` 字符串）→
+/// 阴影档位字符串。未显式配置时返回 `None`（由引擎默认：env `BECF_SHADOW_QUALITY` 或 mid）。
+pub fn render_shadow_quality_config(state: &CapabilityState) -> Option<String> {
+    state
+        .config
+        .get_dotted("render.shadow")
+        .and_then(|j| j.as_str())
+        .map(|s| s.to_string())
 }
 
 /// 把「可即时生效」的渲染能力配置应用到 GPU 运行时。
