@@ -696,6 +696,11 @@ pub const MAX_SKIN_BONES: usize = 64;
 /// GL 场景渲染器：一个隐藏窗口 + WGL 上下文 + 一条前向着色管线。
 pub struct SceneGl {
     hwnd: isize,
+    /// 隐藏窗口所有者（与 hdc/hglrc 同生命周期）。之前 `create_window` 返回的
+    /// `Box<dyn Window>` 在 new() 返回时被 drop → DestroyWindow → hdc 失效 →
+    /// `make_current()` 的 wglMakeCurrent 静默失败，上下文一旦被别的 GL 上下文
+    /// （gl_fixed 直显上屏）切走就再也绑不回来（2026-12-16 正式包黑屏根因之一）。
+    _window: Box<dyn becf_platform::window::Window>,
     hdc: Hdc,
     hglrc: Hglrc,
     fns: GlFns,
@@ -850,6 +855,7 @@ impl SceneGl {
 
         let mut me = Self {
             hwnd,
+            _window: window,
             hdc,
             hglrc,
             fns,
@@ -1703,7 +1709,14 @@ impl SceneGl {
     #[cfg(windows)]
     pub fn make_current(&self) {
         unsafe {
-            wglMakeCurrent(self.hdc, self.hglrc);
+            if wglMakeCurrent(self.hdc, self.hglrc) == 0 {
+                // 上下文绑不回来 = hdc 失效/窗口被销毁；只报一次避免逐帧刷屏。
+                static LOGGED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("[scene-gl] wglMakeCurrent 失败：隐藏窗口/DC 可能已失效");
+                }
+            }
         }
     }
 

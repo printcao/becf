@@ -2243,7 +2243,14 @@ impl App {
             if cpu_ui_force {
                 self.fb.flush_external();
             }
-            self.fb.set_cpu_2d_force(cpu_ui_force);
+            // 第四轮修复：GPU-chrome（直显）下 chrome/overlay 的底板与图标是 CPU 写入
+            // HUD 透明层（overlay），而文字四边形此前仍进 GL 队列画在 GPU 主帧里——呈现时
+            // overlay 整层纹理最后叠上去，把所有落在不透明面板上的字形盖没，只剩面板透明
+            // 处的少数标签。这里让 chrome 阶段统一走 CPU-2D：字形/图标四边形写进同一张
+            // overlay（tri_clip_uv/g 已支持 hud_overlay_active 源覆盖），保持“先底板后文字”
+            // 的画家序，overlay 仍是最后上传的唯一一层。
+            let chrome_cpu_2d = cpu_ui_force || gpu_chrome;
+            self.fb.set_cpu_2d_force(chrome_cpu_2d);
             {
                 let mut ui = crate::ui::Ui::new(
                     &mut self.fb,

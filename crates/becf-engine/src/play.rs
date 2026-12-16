@@ -791,6 +791,69 @@ impl PlayApp {
         true
     }
 
+    /// GPU 场景通道帧（ocean / SceneGl）的 GPU 上屏：世界已由 GPU 渲染并回读到
+    /// `fb.pixels`（HUD overlay 已合成），这里把整帧转成 RGBA8 纹理，在 gl_fixed 的
+    /// 可见窗上下文里铺满四边后 `SwapBuffers`（GPU 上屏，不落 CPU softbuffer）。
+    /// 返回 true 表示已上屏。
+    fn present_frame_texture_gpu(&mut self) -> bool {
+        let Some((hwnd, cw, ch)) = self.visible_hwnd_and_size() else {
+            return false;
+        };
+        let (w, h) = (self.fb.width, self.fb.height);
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let rgba: Vec<u8> = match self.fb.pixels_for_read("present_frame_texture_gpu") {
+            Ok(px) => {
+                let mut v = Vec::with_capacity(px.len() * 4);
+                for &c in px.iter() {
+                    v.push(((c >> 16) & 0xFF) as u8);
+                    v.push(((c >> 8) & 0xFF) as u8);
+                    v.push((c & 0xFF) as u8);
+                    v.push(255);
+                }
+                v
+            }
+            Err(e) => {
+                eprintln!("[present] GPU 场景帧上屏失败：{e}");
+                return false;
+            }
+        };
+        let (wf, hf) = (w as f32, h as f32);
+        let mut attached = false;
+        let mut drawn = false;
+        let mut swapped = false;
+        let raster = self.fb.with_raster_mut(|r| {
+            if !r.attach_visible_hwnd(hwnd as *mut std::ffi::c_void) {
+                return;
+            }
+            attached = true;
+            r.set_direct_render(true);
+            // 本帧没往 gl_fixed 排过三角形：显式 begin 建立正交投影 + 清默认 FB。
+            r.begin(w as i32, h as i32, &[], (0.0, 0.0, wf, hf));
+            if r.upload_hud_layer(w as u32, h as u32, &rgba) {
+                drawn = r.draw_hud_quad(0.0, 0.0, wf, hf, wf, hf);
+            }
+            r.finish_frame_no_readback();
+            swapped = r.swap_present();
+        });
+        if raster.is_none() || !attached || !drawn || !swapped {
+            self.fb.with_raster_mut(|r| r.set_direct_render(false));
+            self.direct_ok = false;
+            if std::env::var_os("BECF_PRESENT_LOG").is_some() {
+                eprintln!(
+                    "[present] scene-texture failed attached={attached} drawn={drawn} swapped={swapped}"
+                );
+            }
+            return false;
+        }
+        self.fb.emit_present(hwnd, cw, ch, true);
+        if std::env::var_os("BECF_PRESENT_LOG").is_some() {
+            eprintln!("[present] mode=swapbuffers scene_texture=1 direct=1 size={w}x{h}");
+        }
+        true
+    }
+
     #[cfg(not(target_os = "android"))]
     fn present_softbuffer(&mut self) {
         let Some(s) = &mut self.surface else { return };
@@ -935,6 +998,15 @@ impl PlayApp {
             .capture
             .as_ref()
             .map_or(false, |c| c.enabled);
+        // GPU 场景通道帧（有 Mesh 的世界 / 挂了 Sky·Water·ProceduralMesh 的 FX 场景）：
+        // 世界由 EditorSceneRenderer::try_gpu_scene 在自带 GL 上下文里出图并回读到
+        // fb.pixels（ocean / SceneGl）。此类帧：
+        //   * 不走 framebuffer 直显契约（否则 CPU pixels 写入被跳过 → 正式包黑屏）；
+        //   * 不走 play 自己的天空 pass（GPU 场景通道自带天空，重复画还会让 gl_fixed 队列
+        //     与回读互相覆盖）；
+        //   * 上屏走「整帧纹理 + 可见窗 swap」（GPU 上屏，不落 CPU softbuffer）。
+        // 2026-12-16：海岸场景正式包实跑发现以上三条，见 docs/3d/阴影与水面接线-20261215.md §20。
+        let gpu_scene_frame = self.game.host_gpu_scene_frame();
         let direct_expected = self.direct_enabled && !capture_on;
         if direct_expected {
             if !self.direct_probed {
@@ -949,9 +1021,15 @@ impl PlayApp {
                     return;
                 }
             }
-            if self.direct_ok {
+            if self.direct_ok && !gpu_scene_frame {
                 self.fb.set_direct_present(true);
             }
+        }
+
+        if gpu_scene_frame {
+            // GPU 场景通道帧用 fb.pixels 当当前帧有效缓冲（世界 blit / HUD 合成都写它），
+            // 必须是「非直显」契约；上一帧若开过直显这里显式关掉。
+            self.fb.set_direct_present(false);
         }
 
         if let Some(sess) = self.capture.as_ref() {
@@ -961,6 +1039,9 @@ impl PlayApp {
 
         // ── P0-SKY：先天空，再 grid/实体（与 Scene 同一个 GPU sky pass） ──
         // 相机用 Game 的 game_camera()，MVP 与 Scene 同口径（EditorSceneRenderer::view_proj）。
+        // GPU 场景通道帧跳过：世界通道自己出天空（ocean shader 天空 / SceneGl 天空 pass），
+        // 这里再画一遍既重复，又会把三角形塞进 gl_fixed 队列与回读互相覆盖。
+        if !gpu_scene_frame {
         if let Some(cam) = self.game.game_camera() {
             let vp = Rect::new(0.0, 0.0, self.fb.width as f32, self.fb.height as f32);
             // 正式包（game-only）没有 `editor_render`，这里按同一口径现算 MVP：
@@ -984,6 +1065,7 @@ impl PlayApp {
                 eprintln!("[skybox] {f}");
             }
         }
+        } // if !gpu_scene_frame
 
         // ── 3D 世界：正式版唯一接缝（sky 之后、HUD overlay 之前） ──
         // HUD overlay 是独立的透明层，3D 三角画进去不参与合成，所以必须先画主帧。
@@ -996,6 +1078,14 @@ impl PlayApp {
             self.fb.height as f32,
         );
         self.game.draw_world_3d(&mut self.fb, full_rect, world_cam.as_ref());
+        // 本帧世界是否真的由 GPU 场景通道接管（ocean / SceneGl 出图并已 blit 进 fb.pixels）。
+        let gpu_scene_drawn = gpu_scene_frame && self.game.gpu_scene_active();
+        if gpu_scene_frame && !gpu_scene_drawn {
+            // 预计走 GPU 通道但本帧没接管（例：Mesh 资源缺失 → plan 空）：世界走的是
+            // CPU 路径（draw_with_projection 自己会画天空），直显契约下 CPU 像素无效，
+            // 这里把 framebuffer 切回非直显，末尾按 CPU 帧合成 + softbuffer 上屏。
+            self.fb.set_direct_present(false);
+        }
 
         // ── P0-PHYS：物理推进 + GPU 盒绘制（Play 与 `--capture` 同一条路径）──
         if let Some(cam) = self.game.game_camera() {
@@ -1063,7 +1153,20 @@ impl PlayApp {
         self.fb.flush_external();
         // 最终出帧：GPU 直显成功即跳过 softbuffer；失败则 fatal（不回退 CPU）。
         if direct_expected && self.direct_ok {
-            if !self.try_direct_present() {
+            let presented = if gpu_scene_frame {
+                self.fb.composite_hud_overlay();
+                if gpu_scene_drawn {
+                    // GPU 场景通道帧：整帧纹理 + 可见窗 swap（GPU 上屏）。
+                    self.present_frame_texture_gpu()
+                } else {
+                    // 预期 GPU 通道但本帧没接管：世界是 CPU 路径画的，整帧已在 fb.pixels。
+                    self.present_softbuffer();
+                    true
+                }
+            } else {
+                self.try_direct_present()
+            };
+            if !presented {
                 eprintln!(
                     "[render] fatal: 直显 swap 失败；正式版不回退 CPU softbuffer，请求退出"
                 );

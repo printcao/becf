@@ -122,12 +122,15 @@ impl GpuSceneRenderer {
         }
     }
 
-    /// previewr 复刻后端是否被环境变量打开（`BECF_OCEAN=1`；未设置或 0 = 关）。
+    /// previewr 复刻后端是否可用：**默认开**（场景里挂了 Sky/Water/ProceduralMesh 组件
+    /// 才真正接管整帧，见 `draw_ocean` / `world_has_fx`，没挂组件的场景不受影响）；
+    /// `BECF_OCEAN=0/off/false/no` 显式关闭，`1/on/true/yes` 显式开启（兼容旧口径）。
+    ///
+    /// 2026-12-16：之前只认 `BECF_OCEAN=1`，双击正式包起不来该 env，海岸场景会掉回
+    /// 旧的 scene_gl/CPU 通道（场景里没有 Mesh → 整帧只剩天空）。正式包默认必须能直接
+    /// 出海岸场景，故改为"默认开、env 显式关才关"。
     pub fn ocean_enabled_by_env() -> bool {
-        matches!(
-            std::env::var("BECF_OCEAN").ok().as_deref(),
-            Some("1") | Some("on") | Some("true") | Some("yes")
-        )
+        ocean_env_enabled(std::env::var("BECF_OCEAN").ok().as_deref())
     }
 
     pub fn stats(&self) -> GpuFrameStats {
@@ -197,7 +200,7 @@ impl GpuSceneRenderer {
         items: &[SceneDrawItem<'_>],
         time: f32,
     ) -> bool {
-        // previewr 复刻后端优先：场景里有启用的 Water 组件且 BECF_OCEAN=1 时接管整帧。
+        // previewr 复刻后端优先：场景里挂了 Sky/Water/ProceduralMesh 组件（且 BECF_OCEAN 未显式关）时接管整帧。
         if Self::ocean_enabled_by_env() && self.draw_ocean(fb, world, cam, vp, time) {
             return true;
         }
@@ -415,7 +418,7 @@ impl GpuSceneRenderer {
     /// previewr 复刻后端：把场景里的 Sky / Water / Light / ProceduralMesh 组件翻译成
     /// `OceanParams`，在自己的 WGL 上下文里画一帧，再 blit 回引擎视口。
     ///
-    /// 返回 `false` 表示本帧没接管（没有 Water 组件 / 没开 `BECF_OCEAN` / 初始化失败），
+    /// 返回 `false` 表示本帧没接管（没挂 Sky/Water/ProceduralMesh 组件 / `BECF_OCEAN=0` 显式关 / 初始化失败），
     /// 调用方继续走 `scene_gl` 通道，编辑器不会因为后端挂了而黑屏。
     fn draw_ocean(
         &mut self,
@@ -521,6 +524,15 @@ impl GpuSceneRenderer {
     }
 }
 
+/// `BECF_OCEAN` 取值 → 是否启用 ocean 后端：`None`（未设）默认开；只有显式
+/// `0/off/false/no` 才关。抽成纯函数便于单测（不碰进程环境变量）。
+fn ocean_env_enabled(v: Option<&str>) -> bool {
+    !matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0") | Some("off") | Some("false") | Some("no")
+    )
+}
+
 /// 场景是否挂了 Sky / Water / ProceduralMesh（渲染后端的"组件化入口"）。
 ///
 /// 与 `draw_ocean` 里的判定同一口径，抽出来给 `editor_render::try_gpu_scene` 用：
@@ -537,7 +549,15 @@ pub fn world_has_fx(world: &EntityWorld) -> bool {
 /// 必须能一眼看出是**参数没传下去**还是**着色器没吃**，否则只能盲猜。
 fn debug_ocean_params(p: &OceanParams, tag: &str) {
     eprintln!(
-        "[ocean-params:{tag}] sun.dir=({:.3},{:.3},{:.3}) int={:.2} cast_shadow={} shadow.enabled={} size={} pcf={} bias={:.4}/{:.4} water.enabled={} wave_count={} foam={:.2} reflect={} caustic={} level={:.2}",
+        "[ocean-params:{tag}] t={:.3} eye=({:.2},{:.2},{:.2}) tgt=({:.2},{:.2},{:.2}) fov={:.1} sun.dir=({:.3},{:.3},{:.3}) int={:.2} cast_shadow={} shadow.enabled={} size={} pcf={} bias={:.4}/{:.4} water.enabled={} wave_count={} foam={:.2} reflect={} caustic={} level={:.2}",
+        p.time,
+        p.cam_eye[0],
+        p.cam_eye[1],
+        p.cam_eye[2],
+        p.cam_target[0],
+        p.cam_target[1],
+        p.cam_target[2],
+        p.fov_y.to_degrees(),
         p.sun.dir[0],
         p.sun.dir[1],
         p.sun.dir[2],
@@ -614,9 +634,6 @@ fn ocean_params(world: &EntityWorld, cam: EditorCamera, time: f32) -> OceanParam
             };
             break;
         }
-    }
-    if std::env::var_os("BECF_GPU_SCENE_DEBUG").is_some() {
-        debug_ocean_params(&p, "editor-cam");
     }
 
     // ── Water 组件（第一个挂载的，不看 enabled：enabled 只关水面 pass） ──
@@ -711,6 +728,9 @@ fn ocean_params(world: &EntityWorld, cam: EditorCamera, time: f32) -> OceanParam
             ..TerrainParams::default()
         })
         .unwrap_or_default();
+    if std::env::var_os("BECF_GPU_SCENE_DEBUG").is_some() {
+        debug_ocean_params(&p, "game-cam");
+    }
     p
 }
 
@@ -922,6 +942,18 @@ pub fn material_of(rgb: u32, roughness: f32, metallic: f32) -> GpuMaterial {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ocean_env_default_on_and_explicit_off() {
+        // 未设 = 默认开（正式包双击可出海岸场景）；显式 0/off/false/no = 关；1/on/true/yes = 开。
+        assert!(ocean_env_enabled(None));
+        for v in ["0", "off", "OFF", "false", "no", " off "] {
+            assert!(!ocean_env_enabled(Some(v)), "BECF_OCEAN={v:?} 应视为关");
+        }
+        for v in ["1", "on", "true", "yes"] {
+            assert!(ocean_env_enabled(Some(v)), "BECF_OCEAN={v:?} 应视为开");
+        }
+    }
 
     #[test]
     fn srgb_to_linear_endpoints() {

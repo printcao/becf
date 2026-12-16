@@ -2752,11 +2752,16 @@ impl Framebuffer {
                 }
                 let inv = w0 * ainv + w1 * binv + w2 * cinv;
                 let i = row + x as usize;
-                if self.depth_passes(inv, self.depth[i]) {
+                let color = (((ar as f32 * w0 + br as f32 * w1 + cr as f32 * w2) as u32) << 16)
+                    | ((((ag as f32 * w0 + bg as f32 * w1 + cg as f32 * w2) as u32) & 0xFF) << 8)
+                    | (((ab as f32 * w0 + bb as f32 * w1 + cbb as f32 * w2) as u32) & 0xFF);
+                if self.hud_overlay_active {
+                    // HUD 透明层（编辑器 GPU-chrome / 直显）：chrome 的形状与文字同层
+                    // 按画家序写入 overlay；这里不做深度测试（overlay 是纯 2D 层）。
+                    self.write_overlay(i, color, 255);
+                } else if self.depth_passes(inv, self.depth[i]) {
                     self.depth[i] = inv;
-                    self.pixels[i] = (((ar as f32 * w0 + br as f32 * w1 + cr as f32 * w2) as u32) << 16)
-                        | ((((ag as f32 * w0 + bg as f32 * w1 + cg as f32 * w2) as u32) & 0xFF) << 8)
-                        | (((ab as f32 * w0 + bb as f32 * w1 + cbb as f32 * w2) as u32) & 0xFF);
+                    self.pixels[i] = color;
                     self.trace_record(i, self.trace_current_node);
                 }
             }
@@ -3166,7 +3171,11 @@ impl Framebuffer {
                 }
                 let inv = w0 * ainv + w1 * binv + w2 * cinv;
                 let i = row + x as usize;
-                if !self.depth_passes(inv, self.depth[i]) {
+                // HUD 透明层（编辑器 GPU-chrome / 直显）：文字/图标四边形必须写进
+                // overlay 像素层，才能与同一画家序里先画的 CPU 面板底板正确叠放
+                // （直显时 GPU 字形四边形在 overlay 全屏纹理之下，会被不透明面板盖住）。
+                let overlay = self.hud_overlay_active;
+                if !overlay && !self.depth_passes(inv, self.depth[i]) {
                     continue;
                 }
 
@@ -3187,13 +3196,24 @@ impl Framebuffer {
                 let bb = (b as f32 * mb / 255.0).clamp(0.0, 255.0) as u32;
                 let color = (rr << 16) | (gg << 8) | bb;
 
-                self.depth[i] = inv;
-                if a == 255 {
-                    self.pixels[i] = color;
+                if overlay {
+                    // tint 高字节是四边形透明度（UiBatch 夹到 1..=254），与字形覆盖率
+                    // 纹理 alpha 相乘后作为源 alpha 做 straight-alpha source-over。
+                    let tint_a = if tint == 0 { 255 } else { (tint >> 24) & 0xFF };
+                    let ea = (a as u32 * tint_a + 127) / 255;
+                    if ea == 0 {
+                        continue;
+                    }
+                    self.write_overlay(i, color, ea as u8);
                 } else {
-                    self.pixels[i] = bl(self.pixels[i], color, a);
+                    self.depth[i] = inv;
+                    if a == 255 {
+                        self.pixels[i] = color;
+                    } else {
+                        self.pixels[i] = bl(self.pixels[i], color, a);
+                    }
+                    self.trace_record(i, self.trace_current_node);
                 }
-                self.trace_record(i, self.trace_current_node);
             }
         }
     }
@@ -4297,6 +4317,57 @@ mod present_hud_tests {
         fb.clear(0);
         assert!(!fb.hud_overlay_active());
         assert_eq!(fb.hud_overlay_writes(), 0);
+    }
+
+    /// 第四轮回归（编辑器 release 包文字消失）：GPU-chrome 直显路径里 chrome 底板与
+    /// 文字同属 HUD 透明层；文字/图标四边形必须写进 overlay（先底板后文字、顺序保留），
+    /// 不能写主帧 pixels（直显时主帧被 GPU swap 覆盖、字形会被 overlay 面板底板盖没）。
+    #[test]
+    fn hud_overlay_textured_quads_write_overlay_in_painter_order_not_main_pixels() {
+        let mut fb = Framebuffer::new(32, 16);
+        fb.clear(0x00000000);
+        let main_before = fb.pixels.clone();
+        // 模拟 GPU-chrome 的 chrome 阶段：CPU-2D 强制 + overlay 写入态。
+        fb.set_cpu_2d_force(true);
+        fb.begin_hud_overlay();
+        // 先画面板底板（不透明深灰）。
+        fb.rect(Rect::new(0.0, 0.0, 32.0, 16.0), 0x00202020);
+        // 后画“字形”四边形：白色 2×2 贴图 + 红色 tint（alpha=254，同 UiBatch 夹值）。
+        let tex = Texture::new(2, 2, vec![255u8; 2 * 2 * 4]).unwrap();
+        const W: f32 = 1.0 / 7.9;
+        let clip = |x: f32, y: f32| -> [f32; 4] {
+            let nx = (x / 32.0) * 2.0 - 1.0;
+            let ny = 1.0 - (y / 16.0) * 2.0;
+            [nx * W, ny * W, 0.0, W]
+        };
+        let (a, b, c, d) = (clip(4.0, 4.0), clip(12.0, 4.0), clip(12.0, 12.0), clip(4.0, 12.0));
+        let tint = (254u32 << 24) | 0x00FF0000;
+        fb.tri_clip_uv_raw(a, b, c, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, &tex, tint);
+        fb.tri_clip_uv_raw(a, c, d, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, &tex, tint);
+        // 纯色三角（tri_clip_g）同样写 overlay。
+        fb.tri_clip(clip(20.0, 2.0), clip(30.0, 2.0), clip(25.0, 12.0), 0x0000FF00);
+        fb.end_hud_overlay();
+        fb.set_cpu_2d_force(false);
+
+        assert_eq!(fb.pixels, main_before, "overlay 区间不得写主帧 pixels");
+        let (w, h, rgba) = fb.hud_overlay_rgba().expect("overlay 应有内容");
+        assert_eq!((w, h), (32, 16));
+        // 底板角落仍是不透明面板色。
+        assert_eq!(&rgba[0..4], &[0x20, 0x20, 0x20, 0xFF]);
+        // 字形四边形内部：红通道占优、alpha 仍不透明（红压在深灰底板上）。
+        let i = ((8 * 32 + 8) * 4) as usize;
+        assert!(
+            rgba[i] > 200 && rgba[i + 1] < 40 && rgba[i + 2] < 40 && rgba[i + 3] >= 253,
+            "字形四边形应叠在底板之上，实际 {:?}",
+            &rgba[i..i + 4]
+        );
+        // 纯色三角内部：绿色占优（同样在 overlay 里）。
+        let j = ((5 * 32 + 25) * 4) as usize;
+        assert!(
+            rgba[j] < 80 && rgba[j + 1] > 200 && rgba[j + 2] < 40,
+            "纯色三角应写入 overlay，实际 {:?}",
+            &rgba[j..j + 4]
+        );
     }
 
     #[test]

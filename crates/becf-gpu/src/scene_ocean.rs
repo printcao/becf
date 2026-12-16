@@ -1102,7 +1102,7 @@ fn choose_and_set_pixel_format(hdc: Hdc) -> bool {
 }
 
 #[cfg(windows)]
-fn create_hidden_context(w: i32, h: i32) -> Result<(isize, Hdc, Hglrc), String> {
+fn create_hidden_context(w: i32, h: i32) -> Result<(Box<dyn becf_platform::window::Window>, isize, Hdc, Hglrc), String> {
     use becf_platform::window::{NativeWindowHandle, WindowDesc};
     let desc = WindowDesc {
         title: "becf ocean".into(),
@@ -1131,7 +1131,7 @@ fn create_hidden_context(w: i32, h: i32) -> Result<(isize, Hdc, Hglrc), String> 
     if unsafe { wglMakeCurrent(hdc, hglrc) } == 0 {
         return Err("wglMakeCurrent 失败".into());
     }
-    Ok((hwnd, hdc, hglrc))
+    Ok((window, hwnd, hdc, hglrc))
 }
 
 // ───────────────────────────── 着色器（逐字照抄 HTML，仅换版本头） ─────────────────────────────
@@ -2175,6 +2175,14 @@ impl OceanScene {
 pub struct OceanScene {
     #[cfg(windows)]
     _hwnd: isize,
+    /// 隐藏窗口所有者（与 hdc/hglrc 同生命周期）。之前 create_hidden_context 返回时
+    /// `Box<dyn Window>` 被 drop → DestroyWindow → hdc 失效 → 之后每次
+    /// `wglMakeCurrent(hdc, hglrc)` 都静默失败（返回 0）。编辑器/抓帧路径里上下文
+    /// 从未被切走，所以一直没暴露；正式版直显由 gl_fixed 上下文上屏，每帧把上下文
+    /// 切走，下一帧 ocean 绑不回来 → 画进 gl_fixed 上下文 → gl_err=0x0502、整帧黑
+    /// （2026-12-16 海岸场景正式包双击黑屏根因）。
+    #[cfg(windows)]
+    _window: Box<dyn becf_platform::window::Window>,
     hdc: Hdc,
     hglrc: Hglrc,
     gl: GlFns,
@@ -2238,7 +2246,7 @@ impl OceanScene {
 
         #[cfg(windows)]
         {
-            let (hwnd, hdc, hglrc) = create_hidden_context(width, height)?;
+            let (window, hwnd, hdc, hglrc) = create_hidden_context(width, height)?;
             let gl = GlFns::load();
             let missing = gl.missing();
             if !missing.is_empty() {
@@ -2252,6 +2260,7 @@ impl OceanScene {
 
             let mut scene = Self {
                 _hwnd: hwnd,
+                _window: window,
                 hdc,
                 hglrc,
                 gl,
@@ -2652,7 +2661,14 @@ impl OceanScene {
     pub fn make_current(&self) {
         #[cfg(windows)]
         unsafe {
-            wglMakeCurrent(self.hdc, self.hglrc);
+            if wglMakeCurrent(self.hdc, self.hglrc) == 0 {
+                // 上下文绑不回来 = hdc 失效/隐藏窗口被销毁；只报一次避免逐帧刷屏。
+                static LOGGED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("[ocean] wglMakeCurrent 失败：隐藏窗口/DC 可能已失效");
+                }
+            }
         }
         #[cfg(not(windows))]
         let _ = self;
@@ -2751,6 +2767,12 @@ impl OceanScene {
         let rw = self.render_w();
         let rh = self.render_h();
         let aspect = w as f32 / h as f32;
+        // 诊断（BECF_OCEAN_DIAG=1）：在关键节点读 glGetError 定位首个出错阶段。
+        let diag = std::env::var_os("BECF_OCEAN_DIAG").is_some();
+        if diag {
+            let e = unsafe { glGetError() };
+            eprintln!("[ocean-diag] draw enter err=0x{e:04X}");
+        }
 
         let eye = p.cam_eye;
         let target = p.cam_target;
@@ -2815,6 +2837,10 @@ impl OceanScene {
             }
         }
         let shadow_ms = t_shadow.elapsed().as_secs_f32() * 1000.0;
+        if diag {
+            let e = unsafe { glGetError() };
+            eprintln!("[ocean-diag] after shadow err=0x{e:04X}");
+        }
 
         // ── 主 pass ──
         passes += 1;
@@ -2969,6 +2995,10 @@ impl OceanScene {
             }
         }
         let water_ms = t_water.elapsed().as_secs_f32() * 1000.0;
+        if diag {
+            let e = unsafe { glGetError() };
+            eprintln!("[ocean-diag] after main-pass err=0x{e:04X}");
+        }
 
         // MSAA resolve
         if self.samples > 1 {
@@ -2983,6 +3013,10 @@ impl OceanScene {
             }
         }
 
+        if diag {
+            let e = unsafe { glGetError() };
+            eprintln!("[ocean-diag] after resolve err=0x{e:04X}");
+        }
         unsafe { glFinish() };
         let ms = t_total.elapsed().as_secs_f32() * 1000.0;
 
@@ -2991,6 +3025,10 @@ impl OceanScene {
         unsafe {
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
             glReadPixels(0, 0, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, rgba.as_mut_ptr() as *mut c_void);
+        }
+        if diag {
+            let e = unsafe { glGetError() };
+            eprintln!("[ocean-diag] after readpixels err=0x{e:04X}");
         }
         let mut big = vec![0u32; (rw * rh) as usize];
         for y in 0..rh {

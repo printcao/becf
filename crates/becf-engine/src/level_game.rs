@@ -52,6 +52,19 @@ pub struct LevelGame {
     audio_started: bool,
     /// 音频诊断日志帧计数。
     audio_trace: u64,
+    /// 进入 Play 后的场景时间（秒）：水面波纹/焦散/泡沫动画的时间基准。
+    ///
+    /// 2026-12-16 晚：`EditorSceneRenderer::scene_time` 之前全仓只有 `app.rs`（编辑器
+    /// Scene 视图）写入，`LevelGame`（正式包 Host / 编辑器 Game 视图）从不写 →
+    /// `scene_time` 恒 0 → `ocean_params.p.time` / `water_config.cfg.time` 恒 0 →
+    /// 用户实测"海浪不会动"。这里按 Play 时钟推进并写进 `render.scene_time`。
+    play_time: f32,
+    /// 内置自由相机（无脚本接管相机时的默认视角控制，见 `play_cam` 模块）。
+    free_cam: crate::play_cam::PlayCam,
+    /// `free_cam` 是否已从场景主相机实体同步过（进入/离开 Play 清零）。
+    free_cam_ready: bool,
+    /// 内置自由相机激活帧计数（`BECF_PLAY_CAM_LOG=1` 诊断日志用）。
+    free_cam_frames: u64,
 }
 
 impl LevelGame {
@@ -95,6 +108,10 @@ impl LevelGame {
             audio_dev: None,
             audio_started: false,
             audio_trace: 0,
+            play_time: 0.0,
+            free_cam: crate::play_cam::PlayCam::new([0.0, 3.0, 9.6], 0.0, 0.0),
+            free_cam_ready: false,
+            free_cam_frames: 0,
         })
     }
 
@@ -122,6 +139,11 @@ impl LevelGame {
         }
         // 新一局：清空上一局的触发重叠记忆，避免快照恢复后产生虚假 exit。
         self.phys_state.clear();
+        // 新一局：场景时间归零（水面动画从 t=0 起播）、自由相机首帧重新同步主相机实体。
+        self.play_time = 0.0;
+        self.render.scene_time = 0.0;
+        self.free_cam_ready = false;
+        self.free_cam_frames = 0;
         match self.rt.play() {
             Ok(report) => {
                 // 稳定机器可读行 `[scripts] play started=… failed=…` 已由
@@ -160,9 +182,93 @@ impl LevelGame {
         self.audio_started = false;
         self.audio_trace = 0;
         self.anim.clear_states();
+        // 离开 Play：场景时间/自由相机状态复位（下次 Play 从 t=0 起）。
+        self.play_time = 0.0;
+        self.render.scene_time = 0.0;
+        self.free_cam_ready = false;
+        self.free_cam_frames = 0;
         // 编辑器 Edit 态的世界由 app.rs 的编辑器相机渲染；这边明确跳过，
         // 防止 `draw_world_3d` 在后续接缝里用场景相机再画一层。
         self.world_drawn_this_frame = true;
+    }
+
+    /// Play 已启动后：无脚本接管相机时，用内置自由相机驱动场景主相机实体。
+    ///
+    /// * 门控：`free_cam_allowed(game_view, 正交相机, 活跃脚本数, BECF_PLAY_CAM=0)`；
+    /// * 首帧从主相机实体同步（`Transform.pos/yaw` + `CameraComp.pitch`，与
+    ///   `CameraView::from_entity` 同一数据源）；之后每帧 `PlayCam::update` 吃输入
+    ///   并把 `eye/yaw/pitch` 写回实体——`current_camera()` / 音频 / 水面相机参数自动跟随；
+    /// * 视角操作口径同编辑器 Scene 导航（见 `play_cam` 模块头注释）；
+    /// * `BECF_PLAY_CAM_LOG=1` 时打 `[play-cam] f=… eye=… yaw=… pitch=…` 诊断行。
+    fn update_free_camera(&mut self, ctx: &FrameCtx, game_view: bool) {
+        if !free_cam_allowed(
+            game_view,
+            scene_ortho_half_h(&self.rt).is_some(),
+            self.rt.live_script_count(),
+            env_off("BECF_PLAY_CAM"),
+        ) {
+            self.free_cam_ready = false;
+            return;
+        }
+        let (cam_id, cam_idx) = {
+            let world = &self.rt.model.world;
+            let Some(view) = active_scene_camera(world) else {
+                self.free_cam_ready = false;
+                return;
+            };
+            // 只写回根实体（子实体带父 yaw/scale，世界↔局部换算不在本控制器口径内）。
+            if world.get(view.entity).map_or(true, |e| e.parent.is_some()) {
+                self.free_cam_ready = false;
+                return;
+            }
+            (view.entity, view.index)
+        };
+        if !self.free_cam_ready {
+            let (pos, yaw, pitch) = match self.rt.model.world.get(cam_id) {
+                Some(e) => (
+                    e.transform.pos,
+                    e.transform.yaw,
+                    e.cameras.get(cam_idx).map_or(0.0, |c| c.pitch),
+                ),
+                None => return,
+            };
+            self.free_cam = crate::play_cam::PlayCam::new(pos, yaw, pitch);
+            self.free_cam_ready = true;
+        }
+        // 正式包（Host）：play.rs 已锁定并隐藏光标，`mouse_delta` 来自原始设备位移，
+        // 鼠标动即转视角；编辑器 Game 视图（未抓取光标时）沿用"按住右键转视角"约定。
+        let allow_look = ctx.world_source == crate::game::WorldSource::Host
+            || ctx.input.mouse_down[1];
+        let dt = if ctx.dt.is_finite() && ctx.dt > 0.0 {
+            ctx.dt
+        } else {
+            0.0
+        };
+        let changed = self.free_cam.update(dt, ctx.input, allow_look);
+        let cam = self.free_cam;
+        if let Some(e) = self.rt.model.world.get_mut(cam_id) {
+            e.transform.pos = cam.eye;
+            e.transform.yaw = cam.yaw;
+            if let Some(c) = e.cameras.get_mut(cam_idx) {
+                c.pitch = crate::entity::CameraComp::clamp_pitch(cam.pitch);
+            }
+        }
+        self.free_cam_frames += 1;
+        if std::env::var_os("BECF_PLAY_CAM_LOG").is_some()
+            && (changed || self.free_cam_frames == 1 || self.free_cam_frames % 60 == 0)
+        {
+            eprintln!(
+                "[play-cam] f={} changed={} allow_look={} eye=({:.3},{:.3},{:.3}) yaw={:.5} pitch={:.5}",
+                self.free_cam_frames,
+                changed,
+                allow_look,
+                cam.eye[0],
+                cam.eye[1],
+                cam.eye[2],
+                cam.yaw,
+                cam.pitch
+            );
+        }
     }
 }
 
@@ -222,6 +328,30 @@ fn draws_game_world(src: crate::game::WorldSource) -> bool {
     )
 }
 
+/// `BECF_*` 开关关断判定（`0/off/false/no` 视为关）——与 `editor_render::env_off` 同口径。
+fn env_off(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// 内置自由相机启用判定（纯函数，便于单测）。
+///
+/// 2026-12-16 晚：正式版 `E:\海岸\真实水面.exe` 双击后视角完全不能动——`ocean.bscene`
+/// 没有任何脚本（`[scripts] play started=0`），`play.rs` 累计的 `mouse_delta`/键集没有
+/// 消费者，相机恒停在 `Main Camera` 实体的静态位姿。约定：**只有"没有脚本接管相机"
+/// 且非 2D 正交相机（正交相机由 `camera2d` 跟随/边界驱动）时**，内置自由相机才生效；
+/// 有脚本（如 `main.bscene` 的 `cruise.becf` 每帧 `set_component("Main Camera", …)`）
+/// 时脚本全权接管，内置控制器让位。`BECF_PLAY_CAM=0` 可显式关（对比取证用）。
+fn free_cam_allowed(game_view: bool, ortho: bool, live_scripts: usize, env_disabled: bool) -> bool {
+    game_view && !ortho && live_scripts == 0 && !env_disabled
+}
+
 impl Game for LevelGame {
     fn title(&self) -> &str {
         &self.title
@@ -258,6 +388,20 @@ impl Game for LevelGame {
             self.world_drawn_this_frame = true;
             return;
         }
+
+        // ── 场景时间（水面波纹/焦散/泡沫动画的时间基准，2026-12-16 晚修）──
+        // 之前这里从不写 `render.scene_time`（全仓只有 app.rs 的编辑器 Scene 写），
+        // 正式包宿主传给 `try_gpu_scene` 的 `scene_time` 恒为 0 →
+        // `ocean_params` 的 `p.time = env_num("BECF_OCEAN_TIME", time)` = 0 →
+        // 用户实测"海浪不会动"。现在按 Play 时钟推进（进入/离开 Play 归零），
+        // `BECF_OCEAN_TIME` / `BECF_WATER_TIME` 仍只在显式设置时固定 t（复现证据用）。
+        let pdt = if ctx.dt.is_finite() && ctx.dt > 0.0 {
+            ctx.dt
+        } else {
+            0.0
+        };
+        self.play_time += pdt;
+        self.render.scene_time = self.play_time;
 
         // 只有 Game 视图消费游戏输入。Play + Scene 标签下鼠标/键盘属于编辑器
         // Scene 导航，不能传给玩家脚本，否则 Scene 里移动鼠标会带动游戏角色视角。
@@ -309,6 +453,11 @@ impl Game for LevelGame {
             ctx.dt,
             aspect,
         );
+
+        // ── 内置自由相机（2026-12-16 晚）：无脚本接管相机时的默认视角控制 ──
+        // 数据通路与脚本 `set_component("Main Camera", "Transform", …)` 相同：
+        // 把输入写回主相机实体的 `Transform.pos/yaw` + `CameraComp.pitch`。
+        self.update_free_camera(ctx, game_view);
 
         // ── 3D 资产线（2026-12-16）：Animator/Animation 组件每帧推进 ──
         // 只加调用点，不重构 scene_runtime/editor_render。组件驱动的矩阵
@@ -448,6 +597,28 @@ impl Game for LevelGame {
         "scene_camera"
     }
 
+    /// 正式版宿主帧首预测：与 `EditorSceneRenderer::try_gpu_scene` 的接管条件同口径
+    /// （透视相机 + GPU 通道未关 + 世界有 Mesh 实体，或挂了 Sky/Water/ProceduralMesh）。
+    /// 此类帧由 GPU 场景通道（ocean / SceneGl）整帧出图（自带天空），play.rs 据此
+    /// 跳过自己的天空 pass 并改走整帧纹理 swap 上屏。
+    fn host_gpu_scene_frame(&self) -> bool {
+        if !crate::scene_gpu::GpuSceneRenderer::enabled_by_env()
+            || scene_ortho_half_h(&self.rt).is_some()
+        {
+            return false;
+        }
+        let w = &self.rt.model.world;
+        crate::scene_gpu::world_has_fx(w)
+            || w.entities
+                .iter()
+                .any(|e| e.active && e.visible && e.mesh.as_ref().map_or(false, |m| m.visible))
+    }
+
+    /// 上一帧 `draw_world_3d` 是否真的由 GPU 场景通道接管出图。
+    fn gpu_scene_active(&self) -> bool {
+        self.render.gpu_active
+    }
+
     fn draw_world_3d(
         &mut self,
         fb: &mut Framebuffer,
@@ -471,7 +642,7 @@ impl Game for LevelGame {
 
 #[cfg(test)]
 mod tests {
-    use super::{draws_game_world, viewport_aspect};
+    use super::{draws_game_world, free_cam_allowed, viewport_aspect};
     use becf_core::math::Rect;
     use crate::game::WorldSource;
 
@@ -519,5 +690,19 @@ mod tests {
         assert_eq!(viewport_aspect(Rect::new(0.0, 0.0, 1600.0, 0.0)), 1.0);
         assert_eq!(viewport_aspect(Rect::new(0.0, 0.0, -1.0, 900.0)), 1.0);
         assert_eq!(viewport_aspect(Rect::new(0.0, 0.0, f32::NAN, 900.0)), 1.0);
+    }
+
+    #[test]
+    fn free_cam_gate_semantics() {
+        // 海岸正式包（Host + 无脚本 + 透视相机）→ 内置自由相机生效。
+        assert!(free_cam_allowed(true, false, 0, false));
+        // 场景有脚本（如 main.bscene 的 cruise.becf 驱动相机）→ 脚本接管，内置让位。
+        assert!(!free_cam_allowed(true, false, 1, false));
+        // 2D 正交相机由 camera2d 跟随/边界驱动 → 不抢。
+        assert!(!free_cam_allowed(true, true, 0, false));
+        // 非游戏视图（Scene / Preview）不消费游戏输入。
+        assert!(!free_cam_allowed(false, false, 0, false));
+        // BECF_PLAY_CAM=0 显式关闭（对比取证用）。
+        assert!(!free_cam_allowed(true, false, 0, true));
     }
 }

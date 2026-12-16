@@ -1740,7 +1740,37 @@ fn resolve_ssaa_to_default(
         (f.bind_framebuffer)(GL_READ_FRAMEBUFFER, 0);
         (f.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, 0);
     }
+
 }
+
+    /// 把 GL 上下文重新绑到本 raster 的 DC（`begin()` 同口径：直显且可见 DC 有效用
+    /// 可见窗 DC，否则用隐藏 DC）。供 `end_frame` 等「可能在别的 GL 上下文被
+    /// make_current 之后」调用的入口自愈：GPU 场景通道（ocean / SceneGl）有自己的
+    /// WGL 上下文，画完不负责切回；若不重绑，后续 glReadPixels 会读错上下文/FBO
+    /// （2026-12-16 海岸场景正式包实测：整帧黑 + gl_err=0x0502）。
+    fn bind_own_context(r: &mut GlFixedRaster) -> bool {
+        if r.failed {
+            return false;
+        }
+        #[cfg(target_os = "android")]
+        {
+            if let Some(e) = crate::android_egl::current() {
+                e.make_current();
+            }
+            true
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let use_visible = should_use_visible_dc(r.direct_render, !r.visible_hdc.is_null());
+            let frame_dc = if use_visible { r.visible_hdc } else { r.hdc };
+            if unsafe { wglMakeCurrent(frame_dc, r.hglrc) } == 0 {
+                log_line("[gpu] end_frame: wglMakeCurrent 失败，本帧禁用 GPU 路径");
+                r.failed = true;
+                return false;
+            }
+            true
+        }
+    }
 
 /// 帧尾动作决策（纯函数，便于无 GL 上下文单测）。
 ///
@@ -2651,6 +2681,11 @@ impl GpuRaster for GlFixedRaster {
 
     fn end_frame(&mut self, pixels: &mut [u32]) -> RfStats {
         if self.failed {
+            return RfStats::default();
+        }
+        // 上下文自愈：GPU 场景通道（ocean / SceneGl）在本线程 make_current 了自己的
+        // WGL 上下文且不回切；这里重绑本 raster 的 DC，保证 glReadPixels 读的是本上下文。
+        if !bind_own_context(self) {
             return RfStats::default();
         }
         let t0 = Instant::now();

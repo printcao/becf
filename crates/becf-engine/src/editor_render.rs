@@ -366,7 +366,10 @@ pub struct EditorSceneRenderer {
     gpu_meshes: HashMap<String, Rc<Vec<GpuPartPack>>>,
     /// 本帧 GPU 通道统计（`[frame] shadow_ms/water_ms` 用）。
     pub gpu_stats: crate::scene_gpu::GpuFrameStats,
-    /// 场景时间（秒；水面波纹/焦散的时间基准，由 app 每帧写）。
+    /// 场景时间（秒；水面波纹/焦散/泡沫动画的时间基准，宿主每帧写）。
+    /// 两个写入点：编辑器 Scene 视图 = `app.rs` 的 `self.time`；Play/Host（正式包
+    /// `LevelGame::update`）= Play 时钟累计。2026-12-16 晚之前 `LevelGame` 从不写 →
+    /// 正式包恒 0 → 海浪静止。
     pub scene_time: f32,
     /// GPU 通道是否接管了上一帧（诊断/验收回执）。
     pub gpu_active: bool,
@@ -1682,7 +1685,7 @@ impl EditorSceneRenderer {
                 bones,
             });
         }
-        // 空场景也可能要出图：`BECF_OCEAN=1` 且场景挂了 Sky/Water/ProceduralMesh 时，
+        // 空场景也可能要出图：场景挂了 Sky/Water/ProceduralMesh 组件（ocean 后端默认开）时，
         // 后端自带几何（沙滩/水面/岩石/棕榈），不能因为"没有 Mesh 实体"就把整帧退回 CPU。
         let fx_only_ok = crate::scene_gpu::GpuSceneRenderer::ocean_enabled_by_env()
             && crate::scene_gpu::world_has_fx(world);

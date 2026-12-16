@@ -308,6 +308,20 @@ pub trait Game {
     ) {
     }
 
+    /// 正式版宿主帧首预测：本帧世界是否走 **GPU 场景通道**（`try_gpu_scene`：
+    /// 有 Mesh 的世界 / 挂了 Sky·Water·ProceduralMesh 的 FX 场景）。
+    /// `play.rs` 据此跳过自己的天空 pass（GPU 通道自带天空）、关掉 framebuffer 直显
+    /// 契约（否则世界回读后的 CPU 像素写入会被丢弃），并改走整帧纹理 swap 上屏。
+    /// 默认 `false` = 维持原有软光栅/天空行为。
+    fn host_gpu_scene_frame(&self) -> bool {
+        false
+    }
+
+    /// 上一帧 `draw_world_3d` 是否真的由 GPU 场景通道接管出图（`EditorSceneRenderer::gpu_active`）。
+    fn gpu_scene_active(&self) -> bool {
+        false
+    }
+
     fn reset(&mut self) {}
 
     /// 编辑器大纲数据

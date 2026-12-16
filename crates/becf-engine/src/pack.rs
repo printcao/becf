@@ -1625,7 +1625,7 @@ pub fn build_cli(args: &[String]) -> i32 {
         // Rust 写出去的本来就是 UTF-8 无 BOM）。
         crate::guides::ensure_utf8_stdout();
         println!("{}", level_cli_help());
-        println!("打包：becf.exe --build --project <P> --out <dir> [--skip-build] [--profile release|full] [--csharp-mode il|native] [--becf-mode bytecode|native]");
+        println!("打包：becf.exe --build --project <P> --out <dir> [--skip-build] [--profile release|full] [--csharp-mode il|native] [--becf-mode bytecode|native] [--target-dir <cargo target 目录>]");
         println!("{}", diagnostic_cli_help());
         print!("{}", crate::guides::help_block());
         return 0;
@@ -1738,6 +1738,21 @@ pub fn build_cli(args: &[String]) -> i32 {
             "--no-strip" | "-NoStrip" => {
                 if let Some(o) = opts.as_mut() {
                     o.no_strip = true;
+                }
+            }
+            // cargo 构建目录（透传给 pack-project.ps1 的 -TargetDir）。不传时脚本默认
+            // target_pack（避免覆盖开发版 target\release）；要求复用仓库 target 时显式传
+            // `--target-dir E:\becf\target`（2026-12-16：海岸场景正式包只允许用 target）。
+            "--target-dir" | "-TargetDir" => {
+                i += 1;
+                let v = args.get(i).cloned().unwrap_or_default();
+                if v.is_empty() {
+                    eprintln!("[build] --target-dir 缺目录");
+                    return 2;
+                }
+                opts.get_or_insert_with(|| PackOptions::new(String::new()));
+                if let Some(o) = opts.as_mut() {
+                    o.target_dir = Some(PathBuf::from(v));
                 }
             }
             other => {

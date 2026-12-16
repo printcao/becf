@@ -30,6 +30,8 @@ pub mod editor_render;
 // GPU 3D 场景通道（Game/Play 视图）：阴影贴图 / 贴图 albedo / 环境 IBL / 水面焦散。
 pub mod scene_gpu;
 pub mod level_game;
+// 正式版/Play 宿主的内置自由相机（无脚本接管相机时的默认视角控制）。
+pub mod play_cam;
 pub mod entity;
 pub mod prefab;
 pub mod entity_ui;

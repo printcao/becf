@@ -1357,10 +1357,15 @@ try {
             New-Item -ItemType Directory -Force -Path $levelDir | Out-Null
         }
 
-        # 源模型计数（与 becf.exe --build-level 同口径）：
-        # models_expected = 合格 *.obj 数；*.mtl 仅作附属文件记 model_files_expected。
+        # 源模型计数（与 becf.exe --build-level 的 discover_models 同口径）：
+        # models_expected = 合格模型 **id** 数（按 id 去重：目录式资产 `assets/models/<id>/<id>.obj`
+        # 优先于平铺 `<id>.obj`；id = asset.json.asset_id > 目录名 > 文件主干）。
+        # *.mtl 仅作附属文件记 model_files_expected。
+        # 2026-12-16：之前这里直接数 *.obj 文件个数，项目里同时有 `cube.obj` 与 `cube/cube.obj`
+        # 时 expected=2 而 .level 去重后只有 1 → 误报 LEVEL_MODEL_MISSING（真实水面/海岸场景）。
         $modelsExpected = 0
         $modelFilesExpected = 0
+        $modelIds = @{}
         $modelRoot = Join-Path $projFull 'assets\models'
         if (Test-Path -LiteralPath $modelRoot) {
             $allModelFiles = @(Get-ChildItem -LiteralPath $modelRoot -Recurse -File -Force -ErrorAction SilentlyContinue)
@@ -1385,9 +1390,23 @@ try {
                     }
                 }
                 if ($bad) { continue }
-                if ($f.Extension -ieq '.obj') { $modelsExpected++ }
+                if ($f.Extension -ieq '.obj') {
+                    $parentName = Split-Path -Parent $f.FullName | Split-Path -Leaf
+                    $dirAsset = ($parentName -ne 'models' -and $parentName)
+                    $mid = if ($dirAsset) { $parentName } else { [System.IO.Path]::GetFileNameWithoutExtension($f.Name) }
+                    $aj2 = Join-Path $f.DirectoryName 'asset.json'
+                    if (Test-Path -LiteralPath $aj2) {
+                        try {
+                            $j2 = Get-Content -LiteralPath $aj2 -Raw -Encoding UTF8 | ConvertFrom-Json
+                            if ($j2.asset_id) { $mid = [string]$j2.asset_id }
+                        } catch { }
+                    }
+                    if (-not $modelIds.ContainsKey($mid)) { $modelIds[$mid] = [bool]$dirAsset }
+                    elseif ($dirAsset -and -not $modelIds[$mid]) { $modelIds[$mid] = $true }
+                }
                 if ($f.Extension -in @('.obj', '.mtl')) { $modelFilesExpected++ }
             }
+            $modelsExpected = $modelIds.Count
         }
 
         # 复制阶段落盘的 obj/mtl 一律删除（正式包唯一模型来源是 .level）。

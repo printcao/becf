@@ -26,6 +26,7 @@ pub struct Guide {
     pub body: &'static str,
 }
 
+#[cfg(not(feature = "game-only"))]
 pub const GUIDES: &[Guide] = &[
     Guide {
         id: "2d-editor",
@@ -109,6 +110,13 @@ pub const GUIDES: &[Guide] = &[
         body: include_str!("../../../docs/2d/2D缺口收口-20261216.md"),
     },
 ];
+
+/// 正式包（game-only）：**不内嵌** docs 教程。教程正文是写给开发者的，含「项目中心」
+/// 「E:\becf\projects」等开发期字样 —— 内嵌进 mainstream.dll 会让正式包过不了
+/// `pack-project.ps1` 的 EDITOR_DLL / MINIMAL_EXPOSURE 门禁，也白白撑大 dll。
+/// 保留空表，`--guide` CLI 与 pack.rs 的引用照常编译（无条目）。
+#[cfg(feature = "game-only")]
+pub const GUIDES: &[Guide] = &[];
 
 /// 按 id 精确查（区分大小写；id 全是小写，调用方多做一次 `to_ascii_lowercase`）。
 pub fn find(id: &str) -> Option<&'static Guide> {

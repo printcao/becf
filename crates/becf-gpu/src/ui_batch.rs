@@ -1028,4 +1028,43 @@ mod tests {
         b.sync_frame(8);
         assert_eq!(b.tris, 0, "换帧必须清零");
     }
+
+    /// 第四轮回归（编辑器 release 包文字消失）：GPU-chrome 直显路径里 chrome 底板与
+    /// 文字同属 HUD 透明层。CPU-2D 强制 + overlay 写入态下，UiBatch 的底板/字形四边形
+    /// 必须按画家序写进 overlay（文字在底板之上），主帧 pixels 保持不动。
+    #[test]
+    fn glyph_and_solid_quads_go_to_hud_overlay_above_panel_in_chrome_mode() {
+        let mut font = FontSet::load_system();
+        if !font.is_ok() {
+            return;
+        }
+        let (w, h) = (160usize, 48usize);
+        let mut fb = Framebuffer::new(w, h);
+        fb.clear(0x00000000);
+        let main_before = fb.pixels.clone();
+        fb.set_cpu_2d_force(true);
+        fb.begin_hud_overlay();
+        let mut atlas = TextAtlas::new();
+        let mut b = UiBatch::new();
+        // 先铺面板底板，再画文字（与 draw_chrome 的画家序一致）。
+        b.solid_quad(&mut fb, &mut atlas, (0.0, 0.0, w as f32, h as f32), 0x202020, 255);
+        b.text(&mut fb, &mut atlas, &mut font, 8.0, 8.0, "Hierarchy 场景对象", 15.0, 0xEFEFEF, 255, false);
+        fb.end_hud_overlay();
+        fb.set_cpu_2d_force(false);
+
+        assert_eq!(fb.pixels, main_before, "overlay 区间不得写主帧 pixels");
+        assert!(b.glyphs > 0, "应至少发出一个字形四边形");
+        let (ow, oh, rgba) = fb.hud_overlay_rgba().expect("overlay 应有内容");
+        assert_eq!((ow as usize, oh as usize), (w, h));
+        // UiBatch 把四边形 alpha 夹到 1..=254（不写深度），角落是面板底色（alpha=254）。
+        let corner = 0usize;
+        assert_eq!(&rgba[corner..corner + 3], &[0x20, 0x20, 0x20]);
+        assert!(rgba[corner + 3] >= 254);
+        // 文字区域内必须出现比底板亮的字形像素（若字形误写主帧，overlay 只剩纯色底板）。
+        let text_px = rgba
+            .chunks_exact(4)
+            .filter(|p| p[3] > 0 && (p[0] as i32 - 0x20).abs() + (p[1] as i32 - 0x20).abs() + (p[2] as i32 - 0x20).abs() > 60)
+            .count();
+        assert!(text_px > 20, "overlay 里应看到压在同一层底板上的字形像素，实际 {text_px}");
+    }
 }
